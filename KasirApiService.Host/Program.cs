@@ -1,0 +1,135 @@
+using System.Text;
+using KasirApiService.Core.Config;
+using KasirApiService.Core.Data;
+using KasirApiService.Core.Services;
+using KasirApiService.Host.Security;
+using KasirApiService.Host.Tray;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi.Models;
+
+namespace KasirApiService.Host;
+
+public partial class Program
+{
+    [STAThread]
+    public static void Main(string[] args)
+    {
+        bool isService = args.Contains("--service", StringComparer.OrdinalIgnoreCase);
+        bool isHeadless = args.Contains("--headless", StringComparer.OrdinalIgnoreCase)
+            || string.Equals(Environment.GetEnvironmentVariable("KASIR_API_HEADLESS"), "1", StringComparison.Ordinal);
+
+        var builder = WebApplication.CreateBuilder(args);
+
+        if (isService)
+            builder.Host.UseWindowsService();
+
+        var apiSettings = builder.Configuration.GetSection("ApiSettings").Get<ApiSettings>() ?? new ApiSettings();
+
+        if (!isHeadless && !isService && args.Length == 0)
+        {
+            builder.WebHost.UseUrls($"http://{apiSettings.BindAddress}:{apiSettings.Port}");
+        }
+        else if (isService || isHeadless)
+        {
+            if (string.IsNullOrEmpty(builder.Configuration["ASPNETCORE_URLS"]))
+                builder.WebHost.UseUrls($"http://{apiSettings.BindAddress}:{apiSettings.Port}");
+        }
+
+        builder.Services.AddSingleton(apiSettings);
+        builder.Services.AddSingleton(sp =>
+        {
+            var cfg = sp.GetRequiredService<IConfiguration>();
+            var fbSettings = SettingIniReader.Load(cfg["Firebird:SettingIniPath"]);
+            if (!string.IsNullOrWhiteSpace(cfg["Firebird:DatabaseLoc"]))
+                fbSettings.DatabaseLoc = cfg["Firebird:DatabaseLoc"]!;
+            if (!string.IsNullOrWhiteSpace(cfg["Firebird:ComputerName"]))
+                fbSettings.ComputerName = cfg["Firebird:ComputerName"]!;
+            if (int.TryParse(cfg["Firebird:Port"], out var cfgPort))
+                fbSettings.Port = cfgPort;
+            return fbSettings;
+        });
+        builder.Services.AddSingleton<IFirebirdDbFactory, FirebirdDbFactory>();
+        builder.Services.AddSingleton<JwtAuthService>();
+        builder.Services.AddScoped<AuthService>();
+        builder.Services.AddScoped<PricingPromoService>();
+        builder.Services.AddScoped<PosService>();
+        builder.Services.AddScoped<InventoryPurchasingService>();
+        builder.Services.AddScoped<ReportService>();
+
+        builder.Services.AddControllers();
+        builder.Services.AddEndpointsApiExplorer();
+        builder.Services.AddSwaggerGen(c =>
+        {
+            c.SwaggerDoc("v1", new OpenApiInfo
+            {
+                Title = "Kasir API Service (SIMPOS Bridge)",
+                Version = "v1",
+                Description = "REST API untuk Web & Mobile yang terhubung langsung ke Firebird 2.5 DATA.FDB"
+            });
+            c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+            {
+                Name = "Authorization",
+                Type = SecuritySchemeType.Http,
+                Scheme = "bearer",
+                BearerFormat = "JWT",
+                In = ParameterLocation.Header,
+                Description = "Masukkan JWT token hasil POST /api/auth/login"
+            });
+            c.AddSecurityRequirement(new OpenApiSecurityRequirement
+            {
+                {
+                    new OpenApiSecurityScheme
+                    {
+                        Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" }
+                    },
+                    Array.Empty<string>()
+                }
+            });
+        });
+
+        builder.Services.AddCors(opt =>
+        {
+            opt.AddDefaultPolicy(policy =>
+                policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod());
+        });
+
+        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddJwtBearer(opt =>
+            {
+                opt.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidateIssuer = true,
+                    ValidateAudience = true,
+                    ValidateLifetime = true,
+                    ValidateIssuerSigningKey = true,
+                    ValidIssuer = apiSettings.JwtIssuer,
+                    ValidAudience = apiSettings.JwtAudience,
+                    IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(apiSettings.JwtSecret))
+                };
+            });
+
+        builder.Services.AddAuthorization();
+
+        var app = builder.Build();
+
+        app.UseSwagger();
+        app.UseSwaggerUI();
+        app.UseCors();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.MapControllers();
+
+        if (!isService && !isHeadless && Environment.UserInteractive)
+        {
+            app.StartAsync().GetAwaiter().GetResult();
+            var dbFactory = app.Services.GetRequiredService<IFirebirdDbFactory>();
+            ApplicationConfiguration.Initialize();
+            Application.Run(new TrayApplicationContext(apiSettings.Port, dbFactory, () => app.StopAsync()));
+        }
+        else
+        {
+            app.Run();
+        }
+    }
+}

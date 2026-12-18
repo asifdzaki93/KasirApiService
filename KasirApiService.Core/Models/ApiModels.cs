@@ -1,0 +1,352 @@
+namespace KasirApiService.Core.Models;
+
+public sealed record ApiResponse<T>(
+    bool Success,
+    T? Data,
+    object? Meta = null,
+    string? Error = null)
+{
+    public static ApiResponse<T> Ok(T data, object? meta = null) => new(true, data, meta, null);
+    public static ApiResponse<T> Fail(string error) => new(false, default, null, error);
+}
+
+public sealed record PagedMeta(
+    int Total,
+    int Page,
+    int Limit,
+    int TotalPages,
+    bool HasMore)
+{
+    public static PagedMeta Create(int total, int page, int limit)
+    {
+        int totalPages = Math.Max(1, (int)Math.Ceiling(total / (double)limit));
+        return new PagedMeta(total, page, limit, totalPages, page * limit < total);
+    }
+}
+
+public sealed class LoginRequest
+{
+    public string UsrId { get; set; } = string.Empty;
+    public string Password { get; set; } = string.Empty;
+}
+
+public sealed class SetApiPasswordRequest
+{
+    public string NewPassword { get; set; } = string.Empty;
+}
+
+public sealed class UpsertItemRequest
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public string? NamaBarang { get; set; }
+    public string? Alias { get; set; }
+    public string? Barcode { get; set; }
+    public string? Barcode2 { get; set; }
+    public string? Satuan { get; set; }
+    public string? Divisi { get; set; }
+    public string? Kelompok { get; set; }
+    public string? Pemasok { get; set; }
+    public string? KodeRak { get; set; }
+    public decimal HrgBeli { get; set; }
+    public decimal HrgJual { get; set; }
+    public decimal StokMin { get; set; }
+    public decimal StokMaks { get; set; }
+    public string? Exp { get; set; }
+    public int Aktif { get; set; } = 1;
+}
+
+public sealed class ItemPricingRequest
+{
+    public decimal LevelHrg1 { get; set; }
+    public decimal LevelHrg2 { get; set; }
+    public decimal LevelHrg3 { get; set; }
+    public decimal LevelHrg4 { get; set; }
+    public decimal LevelHrg5 { get; set; }
+    public decimal HrgTingkat1Min { get; set; }
+    public decimal HrgTingkat1Max { get; set; }
+    public decimal HrgTingkat1 { get; set; }
+    public decimal HrgTingkat2Min { get; set; }
+    public decimal HrgTingkat2Max { get; set; }
+    public decimal HrgTingkat2 { get; set; }
+    public decimal HrgTingkat3Min { get; set; }
+    public decimal HrgTingkat3Max { get; set; }
+    public decimal HrgTingkat3 { get; set; }
+}
+
+public sealed class UnitConversionRequest
+{
+    public string KodeSatuan { get; set; } = string.Empty;
+    public int JmlKonversi { get; set; } = 1;
+    public decimal HrgPersatuan { get; set; }
+    public string? SBarcode { get; set; }
+}
+
+public sealed class BundleComponentRequest
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public decimal Jml { get; set; } = 1;
+}
+
+public sealed class SaleItemRequest
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public decimal Qty { get; set; }
+    public string? SatuanJual { get; set; }
+    public decimal? HargaJualOverride { get; set; }
+    public decimal DiskonPersen { get; set; }
+    public decimal DiskonNominal { get; set; }
+}
+
+public sealed class CreateSaleRequest
+{
+    public string? KodePelanggan { get; set; } = "Tunai";
+    public string? NamaPelanggan { get; set; } = "Tunai";
+    public string CaraBayar { get; set; } = "Tunai";
+    public string? KodeGudang { get; set; }
+    public decimal Potongan { get; set; }
+    public decimal DiskonPersen { get; set; }
+    public decimal BiayaLain { get; set; }
+    public decimal Dibayar { get; set; }
+    public string? KodeVoucher { get; set; }
+    public decimal NilaiVoucher { get; set; }
+    public string? JenisKartu { get; set; }
+    public string? KodeBank { get; set; }
+    public string? NoRefBank { get; set; }
+    public decimal NilaiKartu { get; set; }
+    public decimal AdminKartuPersen { get; set; }
+    public decimal AdminKartuNilai { get; set; }
+    public int PoinTukar { get; set; }
+    public decimal NilaiPoin { get; set; }
+    public int JmlCicilan { get; set; }
+    public DateTime? TglJatuhTempo { get; set; }
+    public List<SaleItemRequest> Items { get; set; } = [];
+}
+
+public sealed class PendingSaleRequest
+{
+    public string? Notrans { get; set; }
+    public string? KodePelanggan { get; set; } = "Tunai";
+    public string? NamaPelanggan { get; set; } = "Tunai";
+    public string CaraBayar { get; set; } = "Tunai";
+    public List<SaleItemRequest> Items { get; set; } = [];
+}
+
+public sealed class SaleReturnRequest
+{
+    public string NoRefPenjualan { get; set; } = string.Empty;
+    public string? KodeGudang { get; set; }
+    public List<SaleReturnItem> Items { get; set; } = [];
+}
+
+public sealed class SaleReturnItem
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public decimal Qty { get; set; }
+}
+
+public sealed class InstallmentPayRequest
+{
+    public int SetoranKe { get; set; } = 1;
+    public decimal JmlBayar { get; set; }
+    public decimal Potongan { get; set; }
+    public decimal Denda { get; set; }
+    public string? Keterangan { get; set; }
+}
+
+public sealed class PointOrGiftRedeemRequest
+{
+    public string KodePelanggan { get; set; } = string.Empty;
+    public string? Keterangan { get; set; }
+    public string? KodeGudang { get; set; }
+    public List<PointOrGiftItem> Items { get; set; } = [];
+}
+
+public sealed class PointOrGiftItem
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public decimal Jml { get; set; } = 1;
+    public int PoinTukar { get; set; }
+    public decimal Nilai { get; set; }
+}
+
+public sealed class ServiceOrderRequest
+{
+    public string KodeService { get; set; } = string.Empty;
+    public string KodePelanggan { get; set; } = "Tunai";
+    public string NamaPelanggan { get; set; } = "Tunai";
+    public string? Keterangan { get; set; }
+    public decimal Biaya { get; set; }
+    public int Qty { get; set; } = 1;
+    public decimal DiskonNilai { get; set; }
+    public string Status { get; set; } = "Proses";
+}
+
+public sealed class BarcodePrintRequest
+{
+    public List<BarcodePrintItem> Items { get; set; } = [];
+}
+
+public sealed class BarcodePrintItem
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public int Copies { get; set; } = 1;
+}
+
+public sealed class CreatePurchaseRequest
+{
+    public string KodePemasok { get; set; } = string.Empty;
+    public string? NoFaktur { get; set; }
+    public string CaraBayar { get; set; } = "Tunai";
+    public string? Keterangan { get; set; }
+    public string? KodeGudang { get; set; }
+    public decimal Potongan { get; set; }
+    public decimal BiayaLain { get; set; }
+    public decimal JmlBayar { get; set; }
+    public int JmlCicilan { get; set; }
+    public DateTime? TglJatuhTempo { get; set; }
+    public bool IsOrderOnly { get; set; }
+    public List<PurchaseItemRequest> Items { get; set; } = [];
+}
+
+public sealed class PurchaseItemRequest
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public decimal Qty { get; set; }
+    public decimal HargaBeli { get; set; }
+    public decimal? HargaJual { get; set; }
+    public decimal Diskon { get; set; }
+}
+
+public sealed class PurchaseReturnRequest
+{
+    public string NoRefPembelian { get; set; } = string.Empty;
+    public string? KodeGudang { get; set; }
+    public string? Keterangan { get; set; }
+    public List<SaleReturnItem> Items { get; set; } = [];
+}
+
+public sealed class StockAdjustmentRequest
+{
+    public string? KodeGudang { get; set; }
+    public string? Keterangan { get; set; }
+    public List<StockAdjustmentItem> Items { get; set; } = [];
+}
+
+public sealed class StockAdjustmentItem
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public decimal StokFisik { get; set; }
+}
+
+public sealed class WarehouseMutationRequest
+{
+    public string GudangAsal { get; set; } = string.Empty;
+    public string GudangTujuan { get; set; } = string.Empty;
+    public List<SaleReturnItem> Items { get; set; } = [];
+}
+
+public sealed class BranchMutationRequest
+{
+    public string Jenis { get; set; } = "Mutasi Keluar";
+    public string KodeGudang { get; set; } = "GD01";
+    public string CabangAsal { get; set; } = string.Empty;
+    public string CabangTujuan { get; set; } = string.Empty;
+    public string? Catatan { get; set; }
+    public string? KodeReferensi { get; set; }
+    public List<SaleReturnItem> Items { get; set; } = [];
+}
+
+public sealed class PettyCashRequest
+{
+    public string Kelompok { get; set; } = "Kantor";
+    public string Jenis { get; set; } = "Masuk";
+    public string Keterangan { get; set; } = string.Empty;
+    public decimal Nominal { get; set; }
+    public string? NoInvoice { get; set; }
+    public string? JenisBiaya { get; set; }
+}
+
+public sealed class OpenShiftRequest
+{
+    public decimal SaldoAwal { get; set; }
+    public string? Keterangan { get; set; }
+}
+
+public sealed class CloseShiftRequest
+{
+    public decimal TunaiAktual { get; set; }
+    public decimal KreditAktual { get; set; }
+    public decimal KartuKreditAktual { get; set; }
+    public decimal DebetAktual { get; set; }
+    public decimal PoinAktual { get; set; }
+    public decimal VoucherAktual { get; set; }
+    public string? Keterangan { get; set; }
+}
+
+public sealed class SetoranKasirRequest
+{
+    public decimal SaldoAwal { get; set; }
+    public decimal JmlSetor { get; set; }
+    public decimal JmlTransTunai { get; set; }
+    public string? Catatan { get; set; }
+    public List<SetoranDenomItem> Denominations { get; set; } = [];
+}
+
+public sealed class SetoranDenomItem
+{
+    public string Jenis { get; set; } = "Kertas";
+    public decimal Nominal { get; set; }
+    public int Jml { get; set; }
+}
+
+public sealed class UserCreateUpdateRequest
+{
+    public string KodeKaryawan { get; set; } = string.Empty;
+    public string UsrId { get; set; } = string.Empty;
+    public string NamaKaryawan { get; set; } = string.Empty;
+    public string UsrLevel { get; set; } = "Kasir";
+    public int Aktif { get; set; } = 1;
+    public string? ApiPassword { get; set; }
+}
+
+public sealed class UserMenuPermissionItem
+{
+    public string IdMenu { get; set; } = string.Empty;
+    public int Tampil { get; set; }
+}
+
+public sealed class VoucherRequest
+{
+    public string KodeVoucher { get; set; } = string.Empty;
+    public decimal Nilai { get; set; }
+    public DateTime TglMulai { get; set; }
+    public DateTime TglAkhir { get; set; }
+    public int Jml { get; set; } = 1;
+    public int Status { get; set; } = 1;
+}
+
+public sealed class PromoQtyRequest
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public string Operator { get; set; } = ">=";
+    public decimal Jumlah { get; set; }
+    public string JenisDiskon { get; set; } = "PERSENTASE";
+    public decimal PotonganRp { get; set; }
+    public string PotonganPersen { get; set; } = "0";
+    public decimal HargaSatuan { get; set; }
+    public string JenisPeriode { get; set; } = "Per Tanggal";
+    public DateTime DariTgl { get; set; }
+    public DateTime SampaiTgl { get; set; }
+    public string DariJam { get; set; } = "00:00:00";
+    public string SampaiJam { get; set; } = "23:59:59";
+    public int Status { get; set; } = 1;
+}
+
+public sealed class GiroRequest
+{
+    public string NoBg { get; set; } = string.Empty;
+    public decimal JmlBg { get; set; }
+    public DateTime JatuhTempo { get; set; }
+    public string? NoRef { get; set; }
+    public string? Keterangan { get; set; }
+}
