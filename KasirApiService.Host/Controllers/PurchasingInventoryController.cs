@@ -85,6 +85,16 @@ public sealed class PurchasingInventoryController : ControllerBase
         var param = new { From = dFrom, To = dTo, Q = qTrim };
 
         int total = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM TRANS_BELI WHERE {where}", param);
+        var summary = await conn.QueryFirstAsync<dynamic>($"""
+            SELECT
+                SUM(CASE WHEN COALESCE(STATUS_BELI, 1) = 0 THEN 1 ELSE 0 END) AS PO_COUNT,
+                SUM(CASE WHEN COALESCE(STATUS_BELI, 1) = 1 THEN 1 ELSE 0 END) AS RECEIVED_COUNT,
+                COALESCE(SUM(JML_BAYAR), 0) AS TOTAL_BELI
+            FROM TRANS_BELI
+            WHERE {where}
+            """, param);
+        var totalHutang = await conn.ExecuteScalarAsync<decimal>("SELECT COALESCE(SUM(JML_SALDO), 0) FROM VIEW_HUTANG");
+
         var rows = await conn.QueryAsync($"""
             SELECT FIRST {limit} SKIP {skip}
                 TRIM(NOTRANS) AS NOTRANS,
@@ -101,7 +111,18 @@ public sealed class PurchasingInventoryController : ControllerBase
             WHERE {where}
             ORDER BY TGL_TRANS DESC, NOTRANS DESC
             """, param);
-        return Ok(ApiResponse<object>.Ok(rows, PagedMeta.Create(total, page, limit)));
+        return Ok(ApiResponse<object>.Ok(rows, new
+        {
+            Total = total,
+            Page = page,
+            Limit = limit,
+            TotalPages = Math.Max(1, (int)Math.Ceiling(total / (double)limit)),
+            HasMore = page * limit < total,
+            PoCount = Convert.ToInt32(summary.PO_COUNT ?? 0),
+            ReceivedCount = Convert.ToInt32(summary.RECEIVED_COUNT ?? 0),
+            TotalBeli = Convert.ToDecimal(summary.TOTAL_BELI),
+            TotalHutang = totalHutang
+        }));
     }
 
     [HttpGet("purchasing/receipts/{notrans}")]
@@ -217,14 +238,17 @@ public sealed class PurchasingInventoryController : ControllerBase
         page = Math.Max(1, page);
         int skip = (page - 1) * limit;
 
-        var where = """
-            (@G IS NULL OR TRIM(s.KODE_GUDANG) = @G)
-            AND (@Q IS NULL OR UPPER(b.NAMA_BARANG) CONTAINING UPPER(@Q) OR UPPER(s.KODE_BARANG) CONTAINING UPPER(@Q))
-            """;
+        var whereClauses = new List<string> { "1=1" };
+        if (!string.IsNullOrWhiteSpace(gudang))
+            whereClauses.Add("TRIM(s.KODE_GUDANG) = @G");
+        if (!string.IsNullOrWhiteSpace(q))
+            whereClauses.Add("(UPPER(b.NAMA_BARANG) CONTAINING @Q OR UPPER(s.KODE_BARANG) CONTAINING @Q)");
+
+        var where = string.Join(" AND ", whereClauses);
         var param = new
         {
             G = string.IsNullOrWhiteSpace(gudang) ? null : gudang.Trim(),
-            Q = string.IsNullOrWhiteSpace(q) ? null : q.Trim()
+            Q = string.IsNullOrWhiteSpace(q) ? null : q.Trim().ToUpperInvariant()
         };
 
         int total = await conn.ExecuteScalarAsync<int>($"""
@@ -233,8 +257,35 @@ public sealed class PurchasingInventoryController : ControllerBase
             WHERE {where}
             """, param);
 
+        if (total == 0)
+        {
+            // Fallback ke BARANG.STOK_AKHIR jika tabel STOK_BARANG_GUDANG tidak aktif/kosong di database legacy
+            var bClauses = new List<string> { "COALESCE(AKTIF, 1) = 1" };
+            if (!string.IsNullOrWhiteSpace(q))
+                bClauses.Add("(UPPER(NAMA_BARANG) CONTAINING @Q OR UPPER(KODE_BARANG) CONTAINING @Q)");
+            var bWhere = string.Join(" AND ", bClauses);
+            int bTotal = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM BARANG WHERE {bWhere}", new { Q = param.Q });
+            var bRows = await conn.QueryAsync($"""
+                SELECT FIRST {limit} SKIP {skip}
+                    TRIM(KODE_BARANG) AS KODE_BARANG,
+                    TRIM(NAMA_BARANG) AS NAMA_BARANG,
+                    'UTAMA' AS KODE_GUDANG,
+                    COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
+                    TRIM(SATUAN) AS SATUAN
+                FROM BARANG
+                WHERE {bWhere}
+                ORDER BY NAMA_BARANG
+                """, new { Q = param.Q });
+            return Ok(ApiResponse<object>.Ok(bRows, PagedMeta.Create(bTotal, page, limit)));
+        }
+
         var rows = await conn.QueryAsync($"""
-            SELECT FIRST {limit} SKIP {skip} s.*, TRIM(b.NAMA_BARANG) AS NAMA_BARANG
+            SELECT FIRST {limit} SKIP {skip}
+                TRIM(s.KODE_BARANG) AS KODE_BARANG,
+                TRIM(b.NAMA_BARANG) AS NAMA_BARANG,
+                TRIM(s.KODE_GUDANG) AS KODE_GUDANG,
+                COALESCE(s.STOK_AKHIR, 0) AS STOK_AKHIR,
+                TRIM(b.SATUAN) AS SATUAN
             FROM STOK_BARANG_GUDANG s
             LEFT JOIN BARANG b ON TRIM(b.KODE_BARANG) = TRIM(s.KODE_BARANG)
             WHERE {where}

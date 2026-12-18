@@ -263,20 +263,48 @@ public sealed class ReportsAdminController : ControllerBase
 
     [HttpGet("reports/returns/sales")]
     [RequireMenu("MN0095")]
-    public async Task<IActionResult> GetSalesReturns()
+    public async Task<IActionResult> GetSalesReturns([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("SELECT * FROM VIEW_RETUR_JUAL ORDER BY TGL_TRANS DESC")));
+        var dFrom = (from ?? DateTime.Today.AddDays(-30)).Date;
+        var dTo = (to ?? DateTime.Today).Date;
+        var rows = await conn.QueryAsync("""
+            SELECT FIRST 200
+                TRIM(NOTRANS) AS NOTRANS,
+                TGL_TRANS,
+                TRIM(NOREF) AS NOREF,
+                TRIM(NAMA_PELANGGAN) AS NAMA_PELANGGAN,
+                COALESCE(TOTAL_TRANS, 0) AS TOTAL_TRANS
+            FROM TRANS_JUAL
+            WHERE UPPER(TRIM(KODE)) = 'TR'
+              AND TGL_TRANS BETWEEN @From AND @To
+            ORDER BY TGL_TRANS DESC, NOTRANS DESC
+            """, new { From = dFrom, To = dTo });
+        return Ok(ApiResponse<object>.Ok(rows));
     }
 
     [HttpGet("reports/returns/purchases")]
     [RequireMenu("MN0110")]
-    public async Task<IActionResult> GetPurchaseReturns()
+    public async Task<IActionResult> GetPurchaseReturns([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("SELECT * FROM VIEW_RETUR_BELI ORDER BY TGL_TRANS DESC")));
+        var dFrom = (from ?? DateTime.Today.AddDays(-30)).Date;
+        var dTo = (to ?? DateTime.Today).Date;
+        var rows = await conn.QueryAsync("""
+            SELECT FIRST 200
+                TRIM(NOTRANS) AS NOTRANS,
+                TGL_TRANS,
+                TRIM(NOREF) AS NOREF,
+                TRIM(NAMA_PEMASOK) AS NAMA_PEMASOK,
+                COALESCE(JML_BAYAR, 0) AS TOTAL_TRANS
+            FROM TRANS_BELI
+            WHERE UPPER(TRIM(KODE)) = 'PR'
+              AND TGL_TRANS BETWEEN @From AND @To
+            ORDER BY TGL_TRANS DESC, NOTRANS DESC
+            """, new { From = dFrom, To = dTo });
+        return Ok(ApiResponse<object>.Ok(rows));
     }
 
     // ==================== ADMINISTRATOR (MN0145–MN0152) ====================

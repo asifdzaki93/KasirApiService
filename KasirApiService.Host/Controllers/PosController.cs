@@ -74,6 +74,19 @@ public sealed class PosController : ControllerBase
         var param = new { From = dFrom, To = dTo, Q = qTrim };
 
         int total = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM TRANS_JUAL WHERE {where}", param);
+        var summary = await conn.QueryFirstAsync<dynamic>($"""
+            SELECT
+                COALESCE(SUM(TOTAL_TRANS), 0) AS TOTAL_PENJUALAN,
+                COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) = 0 AND COALESCE(NILAI_VOUCHER, 0) = 0 AND COALESCE(NILAI_POIN, 0) = 0 AND COALESCE(STATUS_TERBAYAR, 1) = 1 THEN COALESCE(TOTAL_TRANS, 0) ELSE 0 END), 0) AS TOTAL_TUNAI,
+                SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) = 0 AND COALESCE(NILAI_VOUCHER, 0) = 0 AND COALESCE(NILAI_POIN, 0) = 0 AND COALESCE(STATUS_TERBAYAR, 1) = 1 THEN 1 ELSE 0 END) AS CNT_TUNAI,
+                COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 OR COALESCE(NILAI_VOUCHER, 0) > 0 OR COALESCE(NILAI_POIN, 0) > 0 THEN COALESCE(TOTAL_TRANS, 0) ELSE 0 END), 0) AS TOTAL_NON_TUNAI,
+                SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 OR COALESCE(NILAI_VOUCHER, 0) > 0 OR COALESCE(NILAI_POIN, 0) > 0 THEN 1 ELSE 0 END) AS CNT_NON_TUNAI,
+                COALESCE(SUM(CASE WHEN COALESCE(STATUS_TERBAYAR, 1) = 0 THEN COALESCE(TOTAL_TRANS, 0) ELSE 0 END), 0) AS TOTAL_KREDIT,
+                SUM(CASE WHEN COALESCE(STATUS_TERBAYAR, 1) = 0 THEN 1 ELSE 0 END) AS CNT_KREDIT
+            FROM TRANS_JUAL
+            WHERE {where}
+            """, param);
+
         var rows = await conn.QueryAsync($"""
             SELECT FIRST {limit} SKIP {skip}
                 TRIM(NOTRANS) AS NOTRANS,
@@ -93,7 +106,21 @@ public sealed class PosController : ControllerBase
             WHERE {where}
             ORDER BY TGL_TRANS DESC, NOTRANS DESC
             """, param);
-        return Ok(ApiResponse<object>.Ok(rows, PagedMeta.Create(total, page, limit)));
+        return Ok(ApiResponse<object>.Ok(rows, new
+        {
+            Total = total,
+            Page = page,
+            Limit = limit,
+            TotalPages = Math.Max(1, (int)Math.Ceiling(total / (double)limit)),
+            HasMore = page * limit < total,
+            TotalPenjualan = Convert.ToDecimal(summary.TOTAL_PENJUALAN),
+            TotalTunai = Convert.ToDecimal(summary.TOTAL_TUNAI),
+            CountTunai = Convert.ToInt32(summary.CNT_TUNAI),
+            TotalNonTunai = Convert.ToDecimal(summary.TOTAL_NON_TUNAI),
+            CountNonTunai = Convert.ToInt32(summary.CNT_NON_TUNAI),
+            TotalKredit = Convert.ToDecimal(summary.TOTAL_KREDIT),
+            CountKredit = Convert.ToInt32(summary.CNT_KREDIT)
+        }));
     }
 
     [HttpGet("sales/{notrans}")]
