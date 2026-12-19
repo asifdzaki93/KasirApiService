@@ -516,6 +516,8 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         Assert.Equal(4m, soldRow.GetProperty("QTY_JUAL").GetDecimal());
         Assert.Equal(1m, soldRow.GetProperty("QTY_RETUR").GetDecimal());
         Assert.Equal(3m, soldRow.GetProperty("QTY_BERSIH").GetDecimal());
+        Assert.Equal(10000m, soldRow.GetProperty("HRG_BELI").GetDecimal());
+        Assert.Equal(15000m, soldRow.GetProperty("HRG_JUAL").GetDecimal());
         Assert.Equal(soldRow.GetProperty("OMZET_BERSIH").GetDecimal() - soldRow.GetProperty("HPP_BERSIH").GetDecimal(), soldRow.GetProperty("LABA_KOTOR").GetDecimal());
         Assert.DoesNotContain(defRows, r => r.GetProperty("KODE_BARANG").GetString() == zeroCode);
 
@@ -544,6 +546,8 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         Assert.Equal(4m, sum.GetProperty("qtyJual").GetDecimal());
         Assert.Equal(1m, sum.GetProperty("qtyRetur").GetDecimal());
         Assert.Equal(3m, sum.GetProperty("qtyBersih").GetDecimal());
+        Assert.Equal(10000m, sum.GetProperty("hrgBeli").GetDecimal());
+        Assert.Equal(15000m, sum.GetProperty("hrgJual").GetDecimal());
         var txs = ddDoc.GetProperty("data").GetProperty("transactions").EnumerateArray().ToList();
         Assert.Contains(txs, t => t.GetProperty("tipe").GetString() == "Jual");
         Assert.Contains(txs, t => t.GetProperty("tipe").GetString() == "Retur");

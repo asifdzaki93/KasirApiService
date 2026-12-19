@@ -634,10 +634,11 @@ public sealed class ReportsAdminController : ControllerBase
 
         ("sales-by-product", "col1") => "KODE_BARANG",
         ("sales-by-product", "col2") => "NAMA_BARANG",
-        ("sales-by-product", "col3") => "NAMA_DIVISI",
-        ("sales-by-product", "col4") => "QTY_BERSIH",
-        ("sales-by-product", "col5") => "OMZET_BERSIH",
-        ("sales-by-product", "col6") => "LABA_KOTOR",
+        ("sales-by-product", "col3") => "HRG_BELI",
+        ("sales-by-product", "col4") => "HRG_JUAL",
+        ("sales-by-product", "col5") => "QTY_BERSIH",
+        ("sales-by-product", "col6") => "OMZET_BERSIH",
+        ("sales-by-product", "col7") => "LABA_KOTOR",
         ("sales-by-product", "status") => "STATUS",
 
         ("top-items", "col1") or ("top-revenue", "col1") => "PERINGKAT",

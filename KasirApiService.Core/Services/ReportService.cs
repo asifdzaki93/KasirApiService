@@ -1516,6 +1516,8 @@ public sealed class ReportService
                 string divNama = hasMeta ? master.DivisiName(bm!.DivisiKode) : "Tanpa Divisi";
                 string satuan = hasMeta ? bm!.Satuan : "PCS";
                 decimal stokAkhir = hasMeta ? bm!.StokAkhir : 0m;
+                decimal hrgBeli = hasMeta ? bm!.HrgBeli : 0m;
+                decimal hrgJual = hasMeta ? bm!.HrgJual : 0m;
 
                 decimal qtyBersih = kv.Value.QtyJual - kv.Value.QtyRetur;
                 decimal laba = kv.Value.OmzetBersih - kv.Value.HppBersih;
@@ -1537,6 +1539,8 @@ public sealed class ReportService
                     DivNama = divNama,
                     Satuan = satuan,
                     StokAkhir = stokAkhir,
+                    HrgBeli = hrgBeli,
+                    HrgJual = hrgJual,
                     QtyJual = kv.Value.QtyJual,
                     QtyRetur = kv.Value.QtyRetur,
                     QtyBersih = qtyBersih,
@@ -1578,6 +1582,8 @@ public sealed class ReportService
             ["NAMA_BARANG"] = x.Nama,
             ["NAMA_DIVISI"] = x.DivNama,
             ["SATUAN"] = x.Satuan,
+            ["HRG_BELI"] = x.HrgBeli,
+            ["HRG_JUAL"] = x.HrgJual,
             ["QTY_JUAL"] = x.QtyJual,
             ["QTY_RETUR"] = x.QtyRetur,
             ["QTY_BERSIH"] = x.QtyBersih,
@@ -1767,6 +1773,8 @@ public sealed class ReportService
                 NamaDivisi = hasMeta ? master.DivisiName(bm!.DivisiKode) : "Tanpa Divisi",
                 Satuan = hasMeta ? bm!.Satuan : "PCS",
                 StokAkhir = hasMeta ? bm!.StokAkhir : 0m,
+                HrgBeli = hasMeta ? bm!.HrgBeli : 0m,
+                HrgJual = hasMeta ? bm!.HrgJual : 0m,
                 QtyJual = qtyJual,
                 QtyRetur = qtyRetur,
                 QtyBersih = qtyJual - qtyRetur,
