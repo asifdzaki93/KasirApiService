@@ -684,4 +684,74 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         (await _fx.Client.GetAsync("/api/reports/dead-stock?days=30&divisi=DPIE&sortBy=col3&sortDir=desc")).EnsureSuccessStatusCode();
         (await _fx.Client.GetAsync("/api/reports/stock-valuation?divisi=DPIE&sortBy=col3&sortDir=desc")).EnsureSuccessStatusCode();
     }
+
+    [Fact]
+    public async Task All_15_Pdf_Reports_Return_Valid_Pdf_And_Enforce_Rbac()
+    {
+        var adminToken = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+
+        string today = DateTime.Today.ToString("yyyy-MM-dd");
+        string[] pdfEndpoints =
+        [
+            $"/api/reports/pdf/sales-detail?from={today}&to={today}",
+            $"/api/reports/pdf/profit-loss?from={today}&to={today}",
+            "/api/reports/pdf/posisi-stok",
+            $"/api/reports/pdf/sales-by-hour?from={today}&to={today}",
+            $"/api/reports/pdf/sales-by-division?from={today}&to={today}",
+            $"/api/reports/pdf/sales-by-payment?from={today}&to={today}",
+            $"/api/reports/pdf/sales-by-card?from={today}&to={today}",
+            $"/api/reports/pdf/sales-by-product?from={today}&to={today}",
+            $"/api/reports/pdf/top-items?from={today}&to={today}",
+            $"/api/reports/pdf/top-revenue?from={today}&to={today}",
+            "/api/reports/pdf/low-stock",
+            "/api/reports/pdf/over-stock",
+            "/api/reports/pdf/zero-stock",
+            "/api/reports/pdf/dead-stock?days=30",
+            "/api/reports/pdf/stock-valuation"
+        ];
+
+        foreach (var ep in pdfEndpoints)
+        {
+            var resp = await _fx.Client.GetAsync(ep);
+            resp.EnsureSuccessStatusCode();
+            Assert.Equal("application/pdf", resp.Content.Headers.ContentType?.MediaType);
+            var bytes = await resp.Content.ReadAsByteArrayAsync();
+            Assert.True(bytes.Length > 500, $"PDF too small for {ep}: {bytes.Length} bytes");
+            // Magic header %PDF-
+            Assert.Equal((byte)'%', bytes[0]);
+            Assert.Equal((byte)'P', bytes[1]);
+            Assert.Equal((byte)'D', bytes[2]);
+            Assert.Equal((byte)'F', bytes[3]);
+            Assert.Equal((byte)'-', bytes[4]);
+        }
+
+        // Verify unknown report key returns 404
+        var notFound = await _fx.Client.GetAsync("/api/reports/pdf/does-not-exist");
+        Assert.Equal(HttpStatusCode.NotFound, notFound.StatusCode);
+
+        // Verify RBAC denies unauthorized user on PDF endpoints
+        (await _fx.Client.PostAsJsonAsync("/api/admin/users", new
+        {
+            kodeKaryawan = "K98",
+            usrId = "no_pdf",
+            namaKaryawan = "No PDF Access",
+            usrLevel = "Kasir",
+            aktif = 1,
+            apiPassword = "pass123"
+        })).EnsureSuccessStatusCode();
+        (await _fx.Client.PutAsJsonAsync("/api/admin/users/no_pdf/menus", new[]
+        {
+            new { idMenu = "MN0126", tampil = 1 }
+        })).EnsureSuccessStatusCode();
+
+        var limitedToken = await LoginAsync("no_pdf", "pass123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", limitedToken);
+
+        Assert.Equal(HttpStatusCode.OK, (await _fx.Client.GetAsync("/api/reports/pdf/posisi-stok")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await _fx.Client.GetAsync($"/api/reports/pdf/sales-detail?from={today}&to={today}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await _fx.Client.GetAsync($"/api/reports/pdf/profit-loss?from={today}&to={today}")).StatusCode);
+
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+    }
 }

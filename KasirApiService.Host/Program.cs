@@ -7,6 +7,7 @@ using KasirApiService.Host.Tray;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using QuestPDF.Infrastructure;
 
 namespace KasirApiService.Host;
 
@@ -18,6 +19,8 @@ public partial class Program
         bool isService = args.Contains("--service", StringComparer.OrdinalIgnoreCase);
         bool isHeadless = args.Contains("--headless", StringComparer.OrdinalIgnoreCase)
             || string.Equals(Environment.GetEnvironmentVariable("KASIR_API_HEADLESS"), "1", StringComparison.Ordinal);
+
+        QuestPDF.Settings.License = LicenseType.Community;
 
         var builder = WebApplication.CreateBuilder(args);
 
@@ -56,6 +59,7 @@ public partial class Program
         builder.Services.AddScoped<PosService>();
         builder.Services.AddScoped<InventoryPurchasingService>();
         builder.Services.AddScoped<ReportService>();
+        builder.Services.AddScoped<ReportPdfService>();
 
         builder.Services.AddControllers();
         builder.Services.AddEndpointsApiExplorer();

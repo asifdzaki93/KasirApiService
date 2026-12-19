@@ -17,13 +17,15 @@ namespace KasirApiService.Host.Controllers;
 public sealed class ReportsAdminController : ControllerBase
 {
     private readonly ReportService _reports;
+    private readonly ReportPdfService _pdf;
     private readonly InventoryPurchasingService _inv;
     private readonly AuthService _auth;
     private readonly IFirebirdDbFactory _db;
 
-    public ReportsAdminController(ReportService reports, InventoryPurchasingService inv, AuthService auth, IFirebirdDbFactory db)
+    public ReportsAdminController(ReportService reports, ReportPdfService pdf, InventoryPurchasingService inv, AuthService auth, IFirebirdDbFactory db)
     {
         _reports = reports;
+        _pdf = pdf;
         _inv = inv;
         _auth = auth;
         _db = db;
@@ -49,6 +51,116 @@ public sealed class ReportsAdminController : ControllerBase
     [HttpGet("reports/reminders")]
     public async Task<IActionResult> GetReminders() =>
         Ok(ApiResponse<object>.Ok(await _reports.GetRemindersAsync()));
+
+    // ==================== CETAK PDF (QuestPDF, A4 Portrait) ====================
+    [HttpGet("reports/pdf/sales-detail")]
+    [RequireMenu("MN0052")]
+    public async Task<IActionResult> GetSalesDetailPdf(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
+        [FromQuery] string? q = null,
+        [FromQuery] bool download = false)
+    {
+        var printedBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "Admin";
+        var (bytes, fileName) = await _pdf.BuildSalesDetailPdfAsync(from, to, divisi, kelompok, q, printedBy);
+        Response.Headers.ContentDisposition = $"{(download ? "attachment" : "inline")}; filename=\"{fileName}\"";
+        return File(bytes, "application/pdf");
+    }
+
+    [HttpGet("reports/pdf/{reportKey}")]
+    public async Task<IActionResult> GetReportPdf(
+        string reportKey,
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
+        [FromQuery] string? q = null,
+        [FromQuery] bool includeZeroSales = false,
+        [FromQuery] int days = 30,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
+        [FromQuery] bool download = false)
+    {
+        var key = (reportKey ?? string.Empty).Trim().ToLowerInvariant();
+        string? requiredMenu = ResolveReportMenuCode(key);
+        if (requiredMenu is null)
+            return NotFound(ApiResponse<object>.Fail($"Jenis laporan PDF '{reportKey}' tidak dikenal."));
+
+        if (!await HasMenuPermissionAsync(requiredMenu))
+            return StatusCode(StatusCodes.Status403Forbidden, ApiResponse<object>.Fail($"Akses ditolak untuk menu {requiredMenu}."));
+
+        var dataset = await LoadReportDatasetForPdfAsync(key, from, to, divisi, kelompok, q, includeZeroSales, days, refresh);
+        var orderedRows = string.IsNullOrWhiteSpace(sortBy)
+            ? dataset.Rows
+            : SortReportRows(dataset.Rows, key, sortBy, sortDir);
+
+        var printedBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "Admin";
+        var (bytes, fileName) = await _pdf.BuildGenericReportPdfAsync(key, dataset, orderedRows, printedBy);
+        Response.Headers.ContentDisposition = $"{(download ? "attachment" : "inline")}; filename=\"{fileName}\"";
+        return File(bytes, "application/pdf");
+    }
+
+    private static string? ResolveReportMenuCode(string key) => key switch
+    {
+        "posisi-stok" => "MN0126",
+        "profit-loss" => "MN0139",
+        "sales-by-hour" => "MN0086",
+        "sales-by-division" => "MN0085",
+        "sales-by-payment" => "MN0090",
+        "sales-by-card" => "MN0091",
+        "sales-by-product" => "MN0089",
+        "top-items" => "MN0123",
+        "top-revenue" => "MN0124",
+        "low-stock" => "MN0121",
+        "over-stock" => "MN0120",
+        "zero-stock" => "MN0122",
+        "dead-stock" => "MN0125",
+        "stock-valuation" => "MN0129",
+        _ => null
+    };
+
+    private async Task<bool> HasMenuPermissionAsync(string idMenu)
+    {
+        if (User.IsInRole("Administrator")) return true;
+        var usrId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? string.Empty;
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var tampil = await conn.ExecuteScalarAsync<int?>(
+            "SELECT FIRST 1 TAMPIL FROM USR_MENU WHERE UPPER(TRIM(USR_ID)) = UPPER(@U) AND UPPER(TRIM(IDMENU)) = UPPER(@M)",
+            new { U = usrId.Trim(), M = idMenu.Trim() });
+        return tampil == 1;
+    }
+
+    private Task<ReportDataset> LoadReportDatasetForPdfAsync(
+        string key,
+        DateTime? from,
+        DateTime? to,
+        string? divisi,
+        string? kelompok,
+        string? q,
+        bool includeZeroSales,
+        int days,
+        bool refresh) => key switch
+    {
+        "posisi-stok" => _reports.GetCachedOrComputeAsync($"posisi-stok|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetPosisiStokReportAsync(divisi, kelompok)),
+        "profit-loss" => _reports.GetCachedOrComputeAsync($"profit-loss|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetProfitLossReportAsync(from, to, divisi, kelompok)),
+        "sales-by-hour" => _reports.GetCachedOrComputeAsync($"sales-by-hour|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByHourReportAsync(from, to)),
+        "sales-by-division" => _reports.GetCachedOrComputeAsync($"sales-by-division|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByDivisionReportAsync(from, to)),
+        "sales-by-payment" => _reports.GetCachedOrComputeAsync($"sales-by-payment|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByPaymentReportAsync(from, to)),
+        "sales-by-card" => _reports.GetCachedOrComputeAsync($"sales-by-card|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByCardReportAsync(from, to)),
+        "sales-by-product" => _reports.GetCachedOrComputeAsync($"sales-by-product|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}|{q?.Trim().ToUpperInvariant()}|{includeZeroSales}", refresh, () => _reports.GetSalesByProductReportAsync(from, to, divisi, kelompok, q, includeZeroSales, refresh)),
+        "top-items" => _reports.GetCachedOrComputeAsync($"top-items|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetTopItemsReportAsync(from, to, divisi, kelompok)),
+        "top-revenue" => _reports.GetCachedOrComputeAsync($"top-revenue|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetTopRevenueReportAsync(from, to, divisi, kelompok)),
+        "low-stock" => _reports.GetCachedOrComputeAsync($"low-stock|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetLowStockReportAsync(divisi, kelompok)),
+        "over-stock" => _reports.GetCachedOrComputeAsync($"over-stock|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetOverStockReportAsync(divisi, kelompok)),
+        "zero-stock" => _reports.GetCachedOrComputeAsync($"zero-stock|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetZeroStockReportAsync(divisi, kelompok)),
+        "dead-stock" => _reports.GetCachedOrComputeAsync($"dead-stock|{Math.Abs(days)}|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetDeadStockReportAsync(days, divisi, kelompok)),
+        "stock-valuation" => _reports.GetCachedOrComputeAsync($"stock-valuation|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetStockValuationReportAsync(divisi, kelompok)),
+        _ => throw new ArgumentException($"Unknown report key: {key}")
+    };
 
     private static bool IsCsv(string? format) =>
         string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase);
