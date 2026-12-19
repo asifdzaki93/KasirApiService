@@ -1,6 +1,7 @@
 using System.Data;
 using FirebirdSql.Data.FirebirdClient;
 using KasirApiService.Core.Config;
+using KasirApiService.Core.Services;
 
 namespace KasirApiService.Core.Data;
 
@@ -35,6 +36,7 @@ public sealed class FirebirdDbFactory : IFirebirdDbFactory
         {
             var result = await action(conn, tx);
             await tx.CommitAsync();
+            MasterCatalogService.InvalidateGlobal();
             return result;
         }
         catch

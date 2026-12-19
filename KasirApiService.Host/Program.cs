@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text;
 using KasirApiService.Core.Config;
 using KasirApiService.Core.Data;
@@ -5,6 +6,7 @@ using KasirApiService.Core.Services;
 using KasirApiService.Host.Security;
 using KasirApiService.Host.Tray;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 using QuestPDF.Infrastructure;
@@ -28,15 +30,17 @@ public partial class Program
             builder.Host.UseWindowsService();
 
         var apiSettings = builder.Configuration.GetSection("ApiSettings").Get<ApiSettings>() ?? new ApiSettings();
+        // Dual-stack bind (IPv4 LAN Android + 127.0.0.1 + IPv6 [::1]) agar http://localhost tidak kena jeda 2 detik
+        string bindHost = apiSettings.BindAddress is "0.0.0.0" or "*" ? "*" : apiSettings.BindAddress;
 
         if (!isHeadless && !isService && args.Length == 0)
         {
-            builder.WebHost.UseUrls($"http://{apiSettings.BindAddress}:{apiSettings.Port}");
+            builder.WebHost.UseUrls($"http://{bindHost}:{apiSettings.Port}");
         }
         else if (isService || isHeadless)
         {
             if (string.IsNullOrEmpty(builder.Configuration["ASPNETCORE_URLS"]))
-                builder.WebHost.UseUrls($"http://{apiSettings.BindAddress}:{apiSettings.Port}");
+                builder.WebHost.UseUrls($"http://{bindHost}:{apiSettings.Port}");
         }
 
         builder.Services.AddSingleton(apiSettings);
@@ -53,6 +57,7 @@ public partial class Program
             return fbSettings;
         });
         builder.Services.AddSingleton<IFirebirdDbFactory, FirebirdDbFactory>();
+        builder.Services.AddSingleton<MasterCatalogService>();
         builder.Services.AddSingleton<JwtAuthService>();
         builder.Services.AddScoped<AuthService>();
         builder.Services.AddScoped<PricingPromoService>();
@@ -60,6 +65,16 @@ public partial class Program
         builder.Services.AddScoped<InventoryPurchasingService>();
         builder.Services.AddScoped<ReportService>();
         builder.Services.AddScoped<ReportPdfService>();
+
+        builder.Services.AddResponseCompression(opts =>
+        {
+            opts.EnableForHttps = true;
+            opts.MimeTypes = ResponseCompressionDefaults.MimeTypes.Concat(["application/json", "text/csv"]);
+            opts.Providers.Add<BrotliCompressionProvider>();
+            opts.Providers.Add<GzipCompressionProvider>();
+        });
+        builder.Services.Configure<BrotliCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
+        builder.Services.Configure<GzipCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
 
         builder.Services.AddControllers();
         builder.Services.AddEndpointsApiExplorer();
@@ -119,10 +134,27 @@ public partial class Program
 
         app.UseSwagger();
         app.UseSwaggerUI();
+        app.UseResponseCompression();
         app.UseCors();
         app.UseAuthentication();
         app.UseAuthorization();
         app.MapControllers();
+
+        // Warm-up pool koneksi Firebird & cache katalog secara non-blocking
+        var warmDb = app.Services.GetRequiredService<IFirebirdDbFactory>();
+        var warmCat = app.Services.GetRequiredService<MasterCatalogService>();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await warmDb.PingAsync();
+                await warmCat.GetLookupsAsync();
+            }
+            catch
+            {
+                // Jangan blok startup bila Firebird belum menyala
+            }
+        });
 
         if (!isService && !isHeadless && Environment.UserInteractive)
         {

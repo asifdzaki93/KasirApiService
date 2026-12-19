@@ -1,0 +1,554 @@
+using Dapper;
+using KasirApiService.Core.Data;
+using KasirApiService.Core.Models;
+
+namespace KasirApiService.Core.Services;
+
+/// <summary>
+/// Cache katalog master barang di memori API untuk respons 1–5 ms tanpa menambah DDL index
+/// ke database Firebird 2.5 milik KASIR.exe. Otomatis di-invalidate setiap kali ada mutasi via
+/// API dan di-refresh berkala (TTL 3 detik) agar perubahan langsung dari KASIR.exe tetap sinkron.
+/// </summary>
+public sealed class MasterCatalogService
+{
+    private static readonly TimeSpan SnapshotTtl = TimeSpan.FromSeconds(3);
+    private static long _globalEpoch = 1;
+
+    private readonly IFirebirdDbFactory _db;
+    private readonly SemaphoreSlim _reloadLock = new(1, 1);
+    private CatalogSnapshot? _snapshot;
+
+    public MasterCatalogService(IFirebirdDbFactory db) => _db = db;
+
+    public static void InvalidateGlobal() => Interlocked.Increment(ref _globalEpoch);
+
+    public void Invalidate() => InvalidateGlobal();
+
+    private sealed class CatalogItem
+    {
+        public int Bid { get; init; }
+        public string KodeBarang { get; init; } = string.Empty;
+        public string KodeCari { get; init; } = string.Empty;
+        public string Barcode { get; init; } = string.Empty;
+        public string Barcode2 { get; init; } = string.Empty;
+        public string NamaBarang { get; init; } = string.Empty;
+        public string Alias { get; init; } = string.Empty;
+        public string Satuan { get; init; } = string.Empty;
+        public string Divisi { get; init; } = string.Empty;
+        public string Kelompok { get; init; } = string.Empty;
+        public string Pemasok { get; init; } = string.Empty;
+        public string KodeRak { get; init; } = string.Empty;
+        public string Jenis { get; init; } = "Barang";
+        public string ThnProduksi { get; init; } = string.Empty;
+        public decimal StokMin { get; init; }
+        public decimal StokMaks { get; init; }
+        public decimal JmlReorder { get; init; }
+        public decimal StokAwal { get; init; }
+        public decimal StokMasuk { get; init; }
+        public decimal StokKeluar { get; init; }
+        public decimal StokOpname { get; init; }
+        public decimal StokAkhir { get; init; }
+        public decimal HrgBeli { get; init; }
+        public decimal Margin { get; init; }
+        public decimal HrgJual { get; init; }
+        public decimal Hpp { get; init; }
+        public decimal HrgTingkat1 { get; init; }
+        public decimal NilaiStok { get; init; }
+        public int CekFisik { get; init; }
+        public int DptVoucher { get; init; }
+        public int StPoin { get; init; }
+        public int Poin { get; init; }
+        public int PoinPenukaran { get; init; }
+        public int Komisi { get; init; }
+        public int Konsinyasi { get; init; }
+        public string Keterangan { get; init; } = string.Empty;
+        public DateTime? TglBeliAkhir { get; init; }
+        public DateTime? TglJualAkhir { get; init; }
+        public int Aktif { get; init; } = 1;
+        public string? Gambar { get; init; }
+        public DateTime? ExpDate { get; init; }
+
+        public List<PriceLevelDto> Levels { get; init; } = [];
+        public List<PriceTierDto> Tiers { get; init; } = [];
+        public List<UnitConversionDto> Units { get; init; } = [];
+
+        public Dictionary<string, object?> ToApiRow() => new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["BID"] = Bid,
+            ["KODE_BARANG"] = KodeBarang,
+            ["KODE_CARI"] = KodeCari,
+            ["BARCODE"] = Barcode,
+            ["BARCODE2"] = Barcode2,
+            ["NAMA_BARANG"] = NamaBarang,
+            ["ALIAS"] = Alias,
+            ["SATUAN"] = Satuan,
+            ["DIVISI"] = Divisi,
+            ["KELOMPOK"] = Kelompok,
+            ["PEMASOK"] = Pemasok,
+            ["KODE_RAK"] = KodeRak,
+            ["JENIS"] = Jenis,
+            ["THN_PRODUKSI"] = ThnProduksi,
+            ["STOK_MIN"] = StokMin,
+            ["STOK_MAKS"] = StokMaks,
+            ["JML_REORDER"] = JmlReorder,
+            ["STOK_AWAL"] = StokAwal,
+            ["STOK_MASUK"] = StokMasuk,
+            ["STOK_KELUAR"] = StokKeluar,
+            ["STOK_OPNAME"] = StokOpname,
+            ["STOK_AKHIR"] = StokAkhir,
+            ["HRG_BELI"] = HrgBeli,
+            ["MARGIN"] = Margin,
+            ["HRG_JUAL"] = HrgJual,
+            ["HPP"] = Hpp,
+            ["HRGTINGKAT1"] = HrgTingkat1,
+            ["NILAI_STOK"] = NilaiStok,
+            ["CEKFISIK"] = CekFisik,
+            ["DPT_VOUCHER"] = DptVoucher,
+            ["STPOIN"] = StPoin,
+            ["POIN"] = Poin,
+            ["POIN_PENUKARAN"] = PoinPenukaran,
+            ["KOMISI"] = Komisi,
+            ["KONSINYASI"] = Konsinyasi,
+            ["KETERANGAN"] = Keterangan,
+            ["TGL_BELI_AKHIR"] = TglBeliAkhir,
+            ["TGL_JUAL_AKHIR"] = TglJualAkhir,
+            ["AKTIF"] = Aktif,
+            ["GAMBAR"] = Gambar,
+            ["EXP_DATE"] = ExpDate
+        };
+    }
+
+    private sealed class CatalogSnapshot
+    {
+        public required long Epoch { get; init; }
+        public required DateTime LoadedAtUtc { get; init; }
+        public required List<CatalogItem> Items { get; init; }
+        public required Dictionary<string, CatalogItem> ByKode { get; init; }
+        public required Dictionary<string, CatalogItem> ByBarcode { get; init; }
+        public required Dictionary<string, CatalogItem> ByBarcode2 { get; init; }
+        public required Dictionary<string, (CatalogItem Item, UnitConversionDto Unit)> ByUnitBarcode { get; init; }
+        public required MasterLookupsResponse Lookups { get; init; }
+    }
+
+    private async Task<CatalogSnapshot> GetSnapshotAsync(bool forceRefresh = false)
+    {
+        var current = Volatile.Read(ref _snapshot);
+        long epoch = Volatile.Read(ref _globalEpoch);
+        if (!forceRefresh && current is not null && current.Epoch == epoch && (DateTime.UtcNow - current.LoadedAtUtc) <= SnapshotTtl)
+            return current;
+
+        await _reloadLock.WaitAsync();
+        try
+        {
+            current = _snapshot;
+            epoch = Volatile.Read(ref _globalEpoch);
+            if (!forceRefresh && current is not null && current.Epoch == epoch && (DateTime.UtcNow - current.LoadedAtUtc) <= SnapshotTtl)
+                return current;
+
+            var loaded = await LoadSnapshotFromDbAsync(epoch);
+            Volatile.Write(ref _snapshot, loaded);
+            return loaded;
+        }
+        finally
+        {
+            _reloadLock.Release();
+        }
+    }
+
+    private async Task<CatalogSnapshot> LoadSnapshotFromDbAsync(long epoch)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        // Query berurutan pada 1 koneksi Firebird (FbConnection tidak thread-safe untuk query paralel)
+        var rawUnits = await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
+                   TRIM(KODE_SATUAN) AS KODE_SATUAN,
+                   COALESCE(JML_KONVERSI, 1) AS JML_KONVERSI,
+                   COALESCE(HRG_PERSATUAN, 0) AS HRG_PERSATUAN,
+                   TRIM(COALESCE(SBARCODE, '')) AS SBARCODE
+            FROM KONVERSI_SATUAN
+            ORDER BY JML_KONVERSI
+            """);
+
+        var unitsByItem = new Dictionary<string, List<UnitConversionDto>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var u in rawUnits)
+        {
+            string kb = Str(u.KODE_BARANG);
+            if (string.IsNullOrEmpty(kb)) continue;
+            var dto = new UnitConversionDto(
+                KodeSatuan: Str(u.KODE_SATUAN),
+                JmlKonversi: Math.Max(1, Int(u.JML_KONVERSI, 1)),
+                HrgPersatuan: Dec(u.HRG_PERSATUAN),
+                SBarcode: Str(u.SBARCODE));
+            if (!unitsByItem.TryGetValue(kb, out var list))
+                unitsByItem[kb] = list = [];
+            list.Add(dto);
+        }
+
+        var rawItems = await conn.QueryAsync<dynamic>("""
+            SELECT
+                BID, TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(COALESCE(KODE_CARI, '')) AS KODE_CARI,
+                TRIM(COALESCE(BARCODE, '')) AS BARCODE, TRIM(COALESCE(BARCODE2, '')) AS BARCODE2,
+                TRIM(COALESCE(NAMA_BARANG, '')) AS NAMA_BARANG, TRIM(COALESCE(ALIAS, '')) AS ALIAS,
+                TRIM(COALESCE(SATUAN, '')) AS SATUAN, TRIM(COALESCE(DIVISI, '')) AS DIVISI,
+                TRIM(COALESCE(KELOMPOK, '')) AS KELOMPOK, TRIM(COALESCE(PEMASOK, '')) AS PEMASOK,
+                TRIM(COALESCE(KODE_RAK, '')) AS KODE_RAK,
+                COALESCE(NULLIF(TRIM(JENIS), ''), 'Barang') AS JENIS,
+                TRIM(COALESCE(THN_PRODUKSI, '')) AS THN_PRODUKSI,
+                COALESCE(STOK_MIN, 0) AS STOK_MIN, COALESCE(STOK_MAKS, 0) AS STOK_MAKS,
+                COALESCE(JML_REORDER, 0) AS JML_REORDER,
+                COALESCE(STOK_AWAL, 0) AS STOK_AWAL, COALESCE(STOK_MASUK, 0) AS STOK_MASUK,
+                COALESCE(STOK_KELUAR, 0) AS STOK_KELUAR, COALESCE(STOK_OPNAME, 0) AS STOK_OPNAME,
+                COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
+                COALESCE(HRG_BELI, 0) AS HRG_BELI, COALESCE(MARGIN, 0) AS MARGIN,
+                COALESCE(HRG_JUAL, 0) AS HRG_JUAL, COALESCE(HPP, 0) AS HPP,
+                COALESCE(MARGIN1, 0) AS MARGIN1, COALESCE(MARGIN2, 0) AS MARGIN2,
+                COALESCE(MARGIN3, 0) AS MARGIN3, COALESCE(MARGIN4, 0) AS MARGIN4, COALESCE(MARGIN5, 0) AS MARGIN5,
+                COALESCE(LEVELHRG1, 0) AS LEVELHRG1, COALESCE(LEVELHRG2, 0) AS LEVELHRG2,
+                COALESCE(LEVELHRG3, 0) AS LEVELHRG3, COALESCE(LEVELHRG4, 0) AS LEVELHRG4, COALESCE(LEVELHRG5, 0) AS LEVELHRG5,
+                COALESCE(HTINGKAT1MIN, 0) AS HTINGKAT1MIN, COALESCE(HTINGKAT1MAX, 0) AS HTINGKAT1MAX, COALESCE(HRGTINGKAT1, 0) AS HRGTINGKAT1,
+                COALESCE(HTINGKAT2MIN, 0) AS HTINGKAT2MIN, COALESCE(HTINGKAT2MAX, 0) AS HTINGKAT2MAX, COALESCE(HRGTINGKAT2, 0) AS HRGTINGKAT2,
+                COALESCE(HTINGKAT3MIN, 0) AS HTINGKAT3MIN, COALESCE(HTINGKAT3MAX, 0) AS HTINGKAT3MAX, COALESCE(HRGTINGKAT3, 0) AS HRGTINGKAT3,
+                COALESCE(HTINGKAT4MIN, 0) AS HTINGKAT4MIN, COALESCE(HTINGKAT4MAX, 0) AS HTINGKAT4MAX, COALESCE(HRGTINGKAT4, 0) AS HRGTINGKAT4,
+                COALESCE(HTINGKAT5MIN, 0) AS HTINGKAT5MIN, COALESCE(HTINGKAT5MAX, 0) AS HTINGKAT5MAX, COALESCE(HRGTINGKAT5, 0) AS HRGTINGKAT5,
+                COALESCE(CEKFISIK, 0) AS CEKFISIK, COALESCE(DPT_VOUCHER, 0) AS DPT_VOUCHER,
+                COALESCE(STPOIN, 0) AS STPOIN, COALESCE(POIN, 0) AS POIN,
+                COALESCE(POIN_PENUKARAN, 0) AS POIN_PENUKARAN, COALESCE(KOMISI, 0) AS KOMISI,
+                COALESCE(KONSINYASI, 0) AS KONSINYASI, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN,
+                TGL_BELI_AKHIR, TGL_JUAL_AKHIR,
+                COALESCE(AKTIF, 1) AS AKTIF,
+                CASE WHEN GAMBAR IS NOT NULL THEN 1 ELSE 0 END AS HAS_GAMBAR,
+                "EXP" AS EXP_DATE
+            FROM BARANG
+            """);
+
+        var items = new List<CatalogItem>();
+        var byKode = new Dictionary<string, CatalogItem>(StringComparer.OrdinalIgnoreCase);
+        var byBarcode = new Dictionary<string, CatalogItem>(StringComparer.OrdinalIgnoreCase);
+        var byBarcode2 = new Dictionary<string, CatalogItem>(StringComparer.OrdinalIgnoreCase);
+        var byUnitBarcode = new Dictionary<string, (CatalogItem, UnitConversionDto)>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var r in rawItems)
+        {
+            string kb = Str(r.KODE_BARANG);
+            if (string.IsNullOrEmpty(kb)) continue;
+            string bc = Str(r.BARCODE);
+            string bc2 = Str(r.BARCODE2);
+            decimal stokAkhir = Dec(r.STOK_AKHIR);
+            decimal hrgBeli = Dec(r.HRG_BELI);
+            decimal hpp = Dec(r.HPP);
+            decimal unitCost = hpp > 0m ? hpp : hrgBeli;
+            bool hasGambar = Int(r.HAS_GAMBAR) == 1;
+
+            var itemUnits = unitsByItem.TryGetValue(kb, out var ul) ? ul : [];
+            var item = new CatalogItem
+            {
+                Bid = Int(r.BID),
+                KodeBarang = kb,
+                KodeCari = Str(r.KODE_CARI),
+                Barcode = bc,
+                Barcode2 = bc2,
+                NamaBarang = Str(r.NAMA_BARANG),
+                Alias = Str(r.ALIAS),
+                Satuan = Str(r.SATUAN),
+                Divisi = Str(r.DIVISI),
+                Kelompok = Str(r.KELOMPOK),
+                Pemasok = Str(r.PEMASOK),
+                KodeRak = Str(r.KODE_RAK),
+                Jenis = string.IsNullOrWhiteSpace(Str(r.JENIS)) ? "Barang" : Str(r.JENIS),
+                ThnProduksi = Str(r.THN_PRODUKSI),
+                StokMin = Dec(r.STOK_MIN),
+                StokMaks = Dec(r.STOK_MAKS),
+                JmlReorder = Dec(r.JML_REORDER),
+                StokAwal = Dec(r.STOK_AWAL),
+                StokMasuk = Dec(r.STOK_MASUK),
+                StokKeluar = Dec(r.STOK_KELUAR),
+                StokOpname = Dec(r.STOK_OPNAME),
+                StokAkhir = stokAkhir,
+                HrgBeli = hrgBeli,
+                Margin = Dec(r.MARGIN),
+                HrgJual = Dec(r.HRG_JUAL),
+                Hpp = hpp,
+                HrgTingkat1 = Dec(r.HRGTINGKAT1),
+                NilaiStok = stokAkhir * unitCost,
+                CekFisik = Int(r.CEKFISIK),
+                DptVoucher = Int(r.DPT_VOUCHER),
+                StPoin = Int(r.STPOIN),
+                Poin = Int(r.POIN),
+                PoinPenukaran = Int(r.POIN_PENUKARAN),
+                Komisi = Int(r.KOMISI),
+                Konsinyasi = Int(r.KONSINYASI),
+                Keterangan = Str(r.KETERANGAN),
+                TglBeliAkhir = Date(r.TGL_BELI_AKHIR),
+                TglJualAkhir = Date(r.TGL_JUAL_AKHIR),
+                Aktif = Int(r.AKTIF, 1),
+                Gambar = hasGambar ? $"/api/master/items/{Uri.EscapeDataString(kb)}/image" : null,
+                ExpDate = Date(r.EXP_DATE),
+                Levels =
+                [
+                    new(1, Dec(r.MARGIN1), Dec(r.LEVELHRG1)),
+                    new(2, Dec(r.MARGIN2), Dec(r.LEVELHRG2)),
+                    new(3, Dec(r.MARGIN3), Dec(r.LEVELHRG3)),
+                    new(4, Dec(r.MARGIN4), Dec(r.LEVELHRG4)),
+                    new(5, Dec(r.MARGIN5), Dec(r.LEVELHRG5))
+                ],
+                Tiers =
+                [
+                    new(1, Int(r.HTINGKAT1MIN), Int(r.HTINGKAT1MAX), Dec(r.HRGTINGKAT1)),
+                    new(2, Int(r.HTINGKAT2MIN), Int(r.HTINGKAT2MAX), Dec(r.HRGTINGKAT2)),
+                    new(3, Int(r.HTINGKAT3MIN), Int(r.HTINGKAT3MAX), Dec(r.HRGTINGKAT3)),
+                    new(4, Int(r.HTINGKAT4MIN), Int(r.HTINGKAT4MAX), Dec(r.HRGTINGKAT4)),
+                    new(5, Int(r.HTINGKAT5MIN), Int(r.HTINGKAT5MAX), Dec(r.HRGTINGKAT5))
+                ],
+                Units = itemUnits
+            };
+
+            items.Add(item);
+            byKode.TryAdd(kb, item);
+            if (!string.IsNullOrEmpty(bc)) byBarcode.TryAdd(bc, item);
+            if (!string.IsNullOrEmpty(bc2)) byBarcode2.TryAdd(bc2, item);
+            foreach (var unit in itemUnits)
+            {
+                if (!string.IsNullOrEmpty(unit.SBarcode))
+                    byUnitBarcode.TryAdd(unit.SBarcode, (item, unit));
+            }
+        }
+
+        var divisions = (await conn.QueryAsync<dynamic>(
+            "SELECT TRIM(KODE_DIVISI) AS KODE, TRIM(COALESCE(NAMA_DIVISI, '')) AS NAMA FROM DIVISI ORDER BY NAMA_DIVISI"))
+            .Select(r => { var k = Str(r.KODE); var n = Str(r.NAMA); return new LookupRefDto(k, string.IsNullOrEmpty(n) ? k : n); })
+            .Where(x => !string.IsNullOrEmpty(x.Kode))
+            .ToList();
+
+        var groups = (await conn.QueryAsync<dynamic>(
+            "SELECT TRIM(KODE_KELOMPOK) AS KODE, TRIM(COALESCE(NAMA_KELOMPOK, '')) AS NAMA, TRIM(COALESCE(KODE_DIVISI, '')) AS PARENT FROM KELOMPOK ORDER BY NAMA_KELOMPOK"))
+            .Select(r => { var k = Str(r.KODE); var n = Str(r.NAMA); return new LookupRefDto(k, string.IsNullOrEmpty(n) ? k : n, Str(r.PARENT)); })
+            .Where(x => !string.IsNullOrEmpty(x.Kode))
+            .ToList();
+
+        var units = (await conn.QueryAsync<dynamic>(
+            "SELECT TRIM(KODE_SATUAN) AS KODE, TRIM(COALESCE(NAMA_SATUAN, '')) AS NAMA FROM SATUAN ORDER BY NAMA_SATUAN"))
+            .Select(r => { var k = Str(r.KODE); var n = Str(r.NAMA); return new LookupRefDto(k, string.IsNullOrEmpty(n) ? k : n); })
+            .Where(x => !string.IsNullOrEmpty(x.Kode))
+            .ToList();
+
+        var racks = (await conn.QueryAsync<dynamic>(
+            "SELECT TRIM(KODE_RAK) AS KODE, TRIM(COALESCE(NAMA_RAK, '')) AS NAMA FROM RAK ORDER BY NAMA_RAK"))
+            .Select(r => { var k = Str(r.KODE); var n = Str(r.NAMA); return new LookupRefDto(k, string.IsNullOrEmpty(n) ? k : n); })
+            .Where(x => !string.IsNullOrEmpty(x.Kode))
+            .ToList();
+
+        var suppliers = (await conn.QueryAsync<dynamic>(
+            "SELECT TRIM(KODE_PEMASOK) AS KODE, TRIM(COALESCE(NAMA_PEMASOK, '')) AS NAMA FROM PEMASOK WHERE COALESCE(AKTIF, 1) = 1 ORDER BY NAMA_PEMASOK"))
+            .Select(r => { var k = Str(r.KODE); var n = Str(r.NAMA); return new LookupRefDto(k, string.IsNullOrEmpty(n) ? k : n); })
+            .Where(x => !string.IsNullOrEmpty(x.Kode))
+            .ToList();
+
+        int barcodeSameAsCode = await conn.ExecuteScalarAsync<int?>(
+            "SELECT FIRST 1 COALESCE(BARCODE_SM_KODE, 1) FROM SETING") ?? 1;
+
+        var now = DateTime.UtcNow;
+        var lookups = new MasterLookupsResponse(divisions, groups, units, racks, suppliers, barcodeSameAsCode, now);
+
+        return new CatalogSnapshot
+        {
+            Epoch = epoch,
+            LoadedAtUtc = now,
+            Items = items,
+            ByKode = byKode,
+            ByBarcode = byBarcode,
+            ByBarcode2 = byBarcode2,
+            ByUnitBarcode = byUnitBarcode,
+            Lookups = lookups
+        };
+    }
+
+    public async Task<(List<Dictionary<string, object?>> Rows, PagedMeta Meta)> QueryItemsAsync(
+        string? q,
+        int limit,
+        int offset,
+        int? page,
+        bool includeInactive,
+        string? divisi,
+        string? kelompok,
+        string? jenis,
+        string? konsinyasi,
+        string? stockStatus,
+        string? sortBy,
+        string? sortDir,
+        bool forceRefresh = false)
+    {
+        var snap = await GetSnapshotAsync(forceRefresh);
+        limit = Math.Clamp(limit, 1, 200);
+        int currentPage = page.HasValue ? Math.Max(1, page.Value) : (offset / limit) + 1;
+        int skip = page.HasValue ? (currentPage - 1) * limit : Math.Max(0, offset);
+
+        var filtered = ApplyFilter(snap.Items, q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus).ToList();
+        bool desc = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase);
+
+        IOrderedEnumerable<CatalogItem> sorted = (sortBy?.ToLowerInvariant()) switch
+        {
+            "kode" or "col1" => desc ? filtered.OrderByDescending(i => i.KodeBarang, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.KodeBarang, StringComparer.OrdinalIgnoreCase),
+            "barcode" or "col2" => desc ? filtered.OrderByDescending(i => i.Barcode, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.Barcode, StringComparer.OrdinalIgnoreCase),
+            "divisi" or "col4" => desc ? filtered.OrderByDescending(i => i.Divisi, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.Divisi, StringComparer.OrdinalIgnoreCase),
+            "satuan" or "col5" => desc ? filtered.OrderByDescending(i => i.Satuan, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.Satuan, StringComparer.OrdinalIgnoreCase),
+            "hrg_beli" or "beli" => desc ? filtered.OrderByDescending(i => i.HrgBeli) : filtered.OrderBy(i => i.HrgBeli),
+            "stok" or "col6" => desc ? filtered.OrderByDescending(i => i.StokAkhir) : filtered.OrderBy(i => i.StokAkhir),
+            "harga" or "col7" => desc ? filtered.OrderByDescending(i => i.HrgJual) : filtered.OrderBy(i => i.HrgJual),
+            "nilai_stok" or "nilai" => desc ? filtered.OrderByDescending(i => i.NilaiStok) : filtered.OrderBy(i => i.NilaiStok),
+            "status" or "col8" => desc ? filtered.OrderByDescending(i => i.Aktif) : filtered.OrderBy(i => i.Aktif),
+            _ => desc ? filtered.OrderByDescending(i => i.NamaBarang, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.NamaBarang, StringComparer.OrdinalIgnoreCase)
+        };
+
+        var pageRows = sorted.Skip(skip).Take(limit).Select(i => i.ToApiRow()).ToList();
+        return (pageRows, PagedMeta.Create(filtered.Count, currentPage, limit));
+    }
+
+    public async Task<ItemsSummaryResponse> GetSummaryAsync(
+        string? q,
+        bool includeInactive,
+        string? divisi,
+        string? kelompok,
+        string? jenis,
+        string? konsinyasi,
+        string? stockStatus,
+        bool forceRefresh = false)
+    {
+        var snap = await GetSnapshotAsync(forceRefresh);
+        int totalSku = 0, totalAktif = 0, lowStock = 0, zeroStock = 0, konsinyasiCnt = 0;
+        decimal valHpp = 0m, valBeli = 0m, valPosHpp = 0m;
+
+        foreach (var item in ApplyFilter(snap.Items, q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus))
+        {
+            totalSku++;
+            if (item.Aktif == 1) totalAktif++;
+            if (item.StokMin > 0m && item.StokAkhir > 0m && item.StokAkhir <= item.StokMin) lowStock++;
+            if (item.StokAkhir <= 0m) zeroStock++;
+            if (item.Konsinyasi == 1) konsinyasiCnt++;
+
+            decimal unitCost = item.Hpp > 0m ? item.Hpp : item.HrgBeli;
+            valHpp += item.StokAkhir * unitCost;
+            valBeli += item.StokAkhir * item.HrgBeli;
+            if (item.StokAkhir > 0m) valPosHpp += item.StokAkhir * unitCost;
+        }
+
+        return new ItemsSummaryResponse(totalSku, totalAktif, lowStock, zeroStock, konsinyasiCnt, valHpp, valBeli, valPosHpp);
+    }
+
+    public async Task<MasterLookupsResponse> GetLookupsAsync(bool forceRefresh = false) =>
+        (await GetSnapshotAsync(forceRefresh)).Lookups;
+
+    public async Task<ScannedItemResponse?> ScanByCodeAsync(string code, bool forceRefresh = false)
+    {
+        var key = code?.Trim();
+        if (string.IsNullOrEmpty(key)) return null;
+
+        var snap = await GetSnapshotAsync(forceRefresh);
+        if (snap.ByKode.TryGetValue(key, out var byKode))
+            return BuildScanned(byKode, key, "PLU", byKode.Satuan, 1, byKode.HrgJual);
+        if (snap.ByBarcode2.TryGetValue(key, out var byBc2))
+            return BuildScanned(byBc2, key, "BARCODE2", byBc2.Satuan, 1, byBc2.HrgJual);
+        if (snap.ByBarcode.TryGetValue(key, out var byBc))
+            return BuildScanned(byBc, key, "BARCODE", byBc.Satuan, 1, byBc.HrgJual);
+        if (snap.ByUnitBarcode.TryGetValue(key, out var byUnit))
+        {
+            var (item, unit) = byUnit;
+            decimal unitPrice = unit.HrgPersatuan > 0m
+                ? unit.HrgPersatuan * unit.JmlKonversi
+                : item.HrgJual * unit.JmlKonversi;
+            return BuildScanned(item, key, "SBARCODE", unit.KodeSatuan, unit.JmlKonversi, unitPrice);
+        }
+
+        return null;
+    }
+
+    private static ScannedItemResponse BuildScanned(
+        CatalogItem item,
+        string matchedCode,
+        string matchSource,
+        string satuanJual,
+        int jmlKonversi,
+        decimal hrgJualSatuan) => new(
+        KodeBarang: item.KodeBarang,
+        NamaBarang: item.NamaBarang,
+        MatchedCode: matchedCode,
+        MatchSource: matchSource,
+        SatuanDasar: item.Satuan,
+        SatuanJual: satuanJual,
+        JmlKonversi: jmlKonversi,
+        HrgBeli: item.HrgBeli,
+        HrgJualDasar: item.HrgJual,
+        HrgJualSatuan: hrgJualSatuan,
+        StokAkhir: item.StokAkhir,
+        Aktif: item.Aktif,
+        Gambar: item.Gambar,
+        Levels: item.Levels,
+        Tiers: item.Tiers,
+        Units: item.Units);
+
+    private static IEnumerable<CatalogItem> ApplyFilter(
+        IEnumerable<CatalogItem> source,
+        string? q,
+        bool includeInactive,
+        string? divisi,
+        string? kelompok,
+        string? jenis,
+        string? konsinyasi,
+        string? stockStatus)
+    {
+        var query = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        var div = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim();
+        var kel = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim();
+        var jns = string.IsNullOrWhiteSpace(jenis) || string.Equals(jenis.Trim(), "all", StringComparison.OrdinalIgnoreCase) ? null : jenis.Trim();
+        int? konsi = konsinyasi?.Trim().ToLowerInvariant() switch
+        {
+            "1" or "true" or "konsinyasi" => 1,
+            "0" or "false" or "bukan" => 0,
+            _ => null
+        };
+        var st = string.IsNullOrWhiteSpace(stockStatus) ? "all" : stockStatus.Trim().ToLowerInvariant();
+        var expLimit = DateTime.Today.AddDays(60);
+
+        foreach (var item in source)
+        {
+            if (!includeInactive && item.Aktif != 1) continue;
+            if (div is not null && !string.Equals(item.Divisi, div, StringComparison.OrdinalIgnoreCase)) continue;
+            if (kel is not null && !string.Equals(item.Kelompok, kel, StringComparison.OrdinalIgnoreCase)) continue;
+            if (jns is not null && !string.Equals(item.Jenis, jns, StringComparison.OrdinalIgnoreCase)) continue;
+            if (konsi.HasValue && item.Konsinyasi != konsi.Value) continue;
+
+            if (query is not null &&
+                !item.NamaBarang.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.KodeBarang.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.Barcode.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.Barcode2.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            switch (st)
+            {
+                case "low":
+                    if (!(item.StokMin > 0m && item.StokAkhir > 0m && item.StokAkhir <= item.StokMin)) continue;
+                    break;
+                case "zero":
+                    if (item.StokAkhir > 0m) continue;
+                    break;
+                case "over":
+                    if (!(item.StokMaks > 0m && item.StokAkhir > item.StokMaks)) continue;
+                    break;
+                case "expiring":
+                    if (!item.ExpDate.HasValue || item.ExpDate.Value.Date > expLimit) continue;
+                    break;
+            }
+
+            yield return item;
+        }
+    }
+
+    private static string Str(object? v) => v is null or DBNull ? string.Empty : Convert.ToString(v)?.Trim() ?? string.Empty;
+    private static int Int(object? v, int fallback = 0) => v is null or DBNull ? fallback : Convert.ToInt32(v);
+    private static decimal Dec(object? v) => v is null or DBNull ? 0m : Convert.ToDecimal(v);
+    private static DateTime? Date(object? v) => v is null or DBNull ? null : Convert.ToDateTime(v);
+}

@@ -67,6 +67,9 @@ public sealed class UpsertItemRequest
     public int Komisi { get; set; }
     public int Konsinyasi { get; set; }
     public int Aktif { get; set; } = 1;
+    public ItemPricingRequest? Pricing { get; set; }
+    public List<UnitConversionRequest>? Units { get; set; }
+    public List<BundleComponentRequest>? BundleComponents { get; set; }
 }
 
 public sealed class ItemPricingRequest
@@ -114,6 +117,42 @@ public sealed record ItemsSummaryResponse(
     decimal TotalAssetHpp,
     decimal TotalAssetBeli,
     decimal TotalAssetPositiveHpp);
+
+public sealed record LookupRefDto(
+    string Kode,
+    string Nama,
+    string? ParentKode = null);
+
+public sealed record MasterLookupsResponse(
+    List<LookupRefDto> Divisions,
+    List<LookupRefDto> Groups,
+    List<LookupRefDto> Units,
+    List<LookupRefDto> Racks,
+    List<LookupRefDto> Suppliers,
+    int BarcodeSameAsCode,
+    DateTime CatalogTimestampUtc);
+
+public sealed record PriceLevelDto(int Level, decimal DiscountPercent, decimal Price);
+public sealed record PriceTierDto(int Tier, int MinQty, int MaxQty, decimal Price);
+public sealed record UnitConversionDto(string KodeSatuan, int JmlKonversi, decimal HrgPersatuan, string SBarcode);
+
+public sealed record ScannedItemResponse(
+    string KodeBarang,
+    string NamaBarang,
+    string MatchedCode,
+    string MatchSource,
+    string SatuanDasar,
+    string SatuanJual,
+    int JmlKonversi,
+    decimal HrgBeli,
+    decimal HrgJualDasar,
+    decimal HrgJualSatuan,
+    decimal StokAkhir,
+    int Aktif,
+    string? Gambar,
+    List<PriceLevelDto> Levels,
+    List<PriceTierDto> Tiers,
+    List<UnitConversionDto> Units);
 
 public sealed class UnitConversionRequest
 {

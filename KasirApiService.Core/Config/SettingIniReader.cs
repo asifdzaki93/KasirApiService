@@ -11,8 +11,14 @@ public sealed class FirebirdSettings
     public string BackUpDataLoc { get; set; } = @"C:\Program Files (x86)\Software Kasir\_backup";
     public string LokasiGbrProduk { get; set; } = @"C:\Program Files (x86)\Software Kasir\_image";
 
-    public string BuildConnectionString() =>
-        $"User={UserId};Password={Password};Database={DatabaseLoc};DataSource={ComputerName};Port={Port};Dialect=3;Charset=NONE;Role=;Connection lifetime=15;Pooling=true;MinPoolSize=2;MaxPoolSize=20;Packet Size=8192;ServerType=0;";
+    public string BuildConnectionString()
+    {
+        // Hindari timeout TCP SYN 2 detik IPv6 [::1]:3050 pada Windows saat Firebird hanya listen IPv4
+        var host = string.Equals(ComputerName?.Trim(), "localhost", StringComparison.OrdinalIgnoreCase)
+            ? "127.0.0.1"
+            : ComputerName?.Trim();
+        return $"User={UserId};Password={Password};Database={DatabaseLoc};DataSource={host};Port={Port};Dialect=3;Charset=NONE;Role=;Connection lifetime=300;Pooling=true;MinPoolSize=4;MaxPoolSize=32;Packet Size=8192;ServerType=0;";
+    }
 }
 
 public static class SettingIniReader

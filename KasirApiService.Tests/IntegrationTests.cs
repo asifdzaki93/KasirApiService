@@ -970,4 +970,123 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         Assert.Equal(HttpStatusCode.OK, (await _fx.Client.DeleteAsync("/api/master/groups/999")).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await _fx.Client.DeleteAsync("/api/master/divisions/99")).StatusCode);
     }
+
+    [Fact]
+    public async Task MasterCatalog_Lookups_AtomicSave_Scanner_ETag_Compression_And_SaleInvalidation_Work()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        // 1. /api/master/lookups returns all 5 reference collections & invalidates instantly on write
+        var lookupDoc1 = await (await _fx.Client.GetAsync("/api/master/lookups")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(lookupDoc1.GetProperty("success").GetBoolean());
+        Assert.True(lookupDoc1.GetProperty("data").TryGetProperty("divisions", out _));
+        Assert.True(lookupDoc1.GetProperty("data").TryGetProperty("groups", out _));
+        Assert.True(lookupDoc1.GetProperty("data").TryGetProperty("units", out _));
+        Assert.True(lookupDoc1.GetProperty("data").TryGetProperty("racks", out _));
+        Assert.True(lookupDoc1.GetProperty("data").TryGetProperty("suppliers", out _));
+
+        (await _fx.Client.PostAsJsonAsync("/api/master/racks", new { kodeRak = "R88", namaRak = "Rak Android" })).EnsureSuccessStatusCode();
+        var lookupDoc2 = await (await _fx.Client.GetAsync("/api/master/lookups")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Contains(lookupDoc2.GetProperty("data").GetProperty("racks").EnumerateArray(),
+            x => x.GetProperty("kode").GetString() == "R88");
+
+        // 2. Atomic 1-request save (item + 5 levels + 5 tiers + units + bundleComponents)
+        const string code = "TEST-ATOMIC-01";
+        var saveResp = await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = code,
+            namaBarang = "Produk Atomik Uji",
+            barcode = code,
+            barcode2 = "8997777000011",
+            satuan = "PCS",
+            kodeRak = "R88",
+            jenis = "Barang Gabungan",
+            hrgBeli = 5000m,
+            hrgJual = 10000m,
+            pricing = new
+            {
+                margin1 = 5m, levelHrg1 = 9500m,
+                margin2 = 10m, levelHrg2 = 9000m,
+                margin3 = 0m, levelHrg3 = 0m,
+                margin4 = 0m, levelHrg4 = 0m,
+                margin5 = 0m, levelHrg5 = 0m,
+                hrgTingkat1Min = 6, hrgTingkat1Max = 11, hrgTingkat1 = 9200,
+                hrgTingkat2Min = 12, hrgTingkat2Max = 99, hrgTingkat2 = 8800
+            },
+            units = new[]
+            {
+                new { kodeSatuan = "DUS", jmlKonversi = 12, hrgPersatuan = 8500m, sBarcode = "8997777000123" }
+            },
+            bundleComponents = new[]
+            {
+                new { kodeBarang = "TEST-API-001", jml = 1m }
+            }
+        });
+        saveResp.EnsureSuccessStatusCode();
+
+        // 3. Scanner O(1): PLU, BARCODE2, SBARCODE (DUS), and 404
+        var scanPlu = await (await _fx.Client.GetAsync($"/api/master/items/scan/{code}")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("PLU", scanPlu.GetProperty("data").GetProperty("matchSource").GetString());
+        Assert.Equal(9500m, scanPlu.GetProperty("data").GetProperty("levels")[0].GetProperty("price").GetDecimal());
+
+        var scanEan = await (await _fx.Client.GetAsync("/api/master/items/scan/8997777000011")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("BARCODE2", scanEan.GetProperty("data").GetProperty("matchSource").GetString());
+        Assert.Equal(code, scanEan.GetProperty("data").GetProperty("kodeBarang").GetString());
+
+        var scanUnit = await (await _fx.Client.GetAsync("/api/master/items/scan/8997777000123")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("SBARCODE", scanUnit.GetProperty("data").GetProperty("matchSource").GetString());
+        Assert.Equal("DUS", scanUnit.GetProperty("data").GetProperty("satuanJual").GetString());
+        Assert.Equal(12, scanUnit.GetProperty("data").GetProperty("jmlKonversi").GetInt32());
+
+        Assert.Equal(HttpStatusCode.NotFound, (await _fx.Client.GetAsync("/api/master/items/scan/NO-SUCH-CODE")).StatusCode);
+
+        // 4. ETag & 304 Not Modified on image endpoint
+        byte[] pngBytes = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        using (var form = new MultipartFormDataContent())
+        {
+            var fc = new ByteArrayContent(pngBytes);
+            fc.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            form.Add(fc, "file", "a.png");
+            (await _fx.Client.PostAsync($"/api/master/items/{code}/image", form)).EnsureSuccessStatusCode();
+        }
+
+        var img1 = await _fx.Client.GetAsync($"/api/master/items/{code}/image");
+        img1.EnsureSuccessStatusCode();
+        Assert.NotNull(img1.Headers.ETag);
+        using (var req304 = new HttpRequestMessage(HttpMethod.Get, $"/api/master/items/{code}/image"))
+        {
+            req304.Headers.IfNoneMatch.Add(img1.Headers.ETag);
+            var img2 = await _fx.Client.SendAsync(req304);
+            Assert.Equal(HttpStatusCode.NotModified, img2.StatusCode);
+        }
+
+        // 5. Response compression request succeeds
+        using (var compReq = new HttpRequestMessage(HttpMethod.Get, "/api/master/items?page=1&limit=30"))
+        {
+            compReq.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("br"));
+            compReq.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("gzip"));
+            var compResp = await _fx.Client.SendAsync(compReq);
+            compResp.EnsureSuccessStatusCode();
+        }
+
+        // 6. POS sale immediately invalidates catalog cache without ?refresh=true
+        var beforeSale = await (await _fx.Client.GetAsync($"/api/master/items?q={code}")).Content.ReadFromJsonAsync<JsonElement>();
+        decimal stokBefore = beforeSale.GetProperty("data")[0].GetProperty("STOK_AKHIR").GetDecimal();
+
+        (await _fx.Client.PostAsJsonAsync("/api/pos/sales", new
+        {
+            caraBayar = "Tunai",
+            dibayar = 20000m,
+            items = new[] { new { kodeBarang = code, qty = 2m } }
+        })).EnsureSuccessStatusCode();
+
+        var afterSale = await (await _fx.Client.GetAsync($"/api/master/items?q={code}")).Content.ReadFromJsonAsync<JsonElement>();
+        decimal stokAfter = afterSale.GetProperty("data")[0].GetProperty("STOK_AKHIR").GetDecimal();
+        Assert.Equal(stokBefore - 2m, stokAfter);
+
+        // Cleanup rack (soft-deleted item remains for POS history)
+        Assert.Equal(HttpStatusCode.OK, (await _fx.Client.DeleteAsync($"/api/master/items/{code}")).StatusCode);
+    }
 }
