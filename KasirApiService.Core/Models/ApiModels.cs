@@ -38,6 +38,7 @@ public sealed class SetApiPasswordRequest
 public sealed class UpsertItemRequest
 {
     public string KodeBarang { get; set; } = string.Empty;
+    public string? KodeCari { get; set; }
     public string? NamaBarang { get; set; }
     public string? Alias { get; set; }
     public string? Barcode { get; set; }
@@ -47,16 +48,34 @@ public sealed class UpsertItemRequest
     public string? Kelompok { get; set; }
     public string? Pemasok { get; set; }
     public string? KodeRak { get; set; }
+    public string? Jenis { get; set; } = "Barang";
+    public string? ThnProduksi { get; set; }
+    public decimal JmlReorder { get; set; }
     public decimal HrgBeli { get; set; }
+    public decimal? Margin { get; set; }
     public decimal HrgJual { get; set; }
+    public decimal? Hpp { get; set; }
     public decimal StokMin { get; set; }
     public decimal StokMaks { get; set; }
     public string? Exp { get; set; }
+    public string? Keterangan { get; set; }
+    public int CekFisik { get; set; }
+    public int DptVoucher { get; set; } = 1;
+    public int StPoin { get; set; }
+    public int Poin { get; set; }
+    public int PoinPenukaran { get; set; }
+    public int Komisi { get; set; }
+    public int Konsinyasi { get; set; }
     public int Aktif { get; set; } = 1;
 }
 
 public sealed class ItemPricingRequest
 {
+    public decimal Margin1 { get; set; }
+    public decimal Margin2 { get; set; }
+    public decimal Margin3 { get; set; }
+    public decimal Margin4 { get; set; }
+    public decimal Margin5 { get; set; }
     public decimal LevelHrg1 { get; set; }
     public decimal LevelHrg2 { get; set; }
     public decimal LevelHrg3 { get; set; }
@@ -71,7 +90,30 @@ public sealed class ItemPricingRequest
     public decimal HrgTingkat3Min { get; set; }
     public decimal HrgTingkat3Max { get; set; }
     public decimal HrgTingkat3 { get; set; }
+    public decimal HrgTingkat4Min { get; set; }
+    public decimal HrgTingkat4Max { get; set; }
+    public decimal HrgTingkat4 { get; set; }
+    public decimal HrgTingkat5Min { get; set; }
+    public decimal HrgTingkat5Max { get; set; }
+    public decimal HrgTingkat5 { get; set; }
 }
+
+public sealed record NextPluResponse(
+    string KodeBarang,
+    string KodeCari,
+    string Barcode,
+    string Divisi,
+    string Kelompok);
+
+public sealed record ItemsSummaryResponse(
+    int TotalSku,
+    int TotalAktif,
+    int LowStockCount,
+    int ZeroStockCount,
+    int KonsinyasiCount,
+    decimal TotalAssetHpp,
+    decimal TotalAssetBeli,
+    decimal TotalAssetPositiveHpp);
 
 public sealed class UnitConversionRequest
 {

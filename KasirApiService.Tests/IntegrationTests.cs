@@ -804,5 +804,170 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         var storedBlob = await conn.ExecuteScalarAsync<byte[]>(
             "SELECT FIRST 1 GAMBAR FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = code });
         Assert.Equal(pngBytes, storedBlob);
+
+        // DELETE /api/master/items/{kode}/image clears BLOB
+        var delImg = await _fx.Client.DeleteAsync($"/api/master/items/{code}/image");
+        delImg.EnsureSuccessStatusCode();
+        var afterDel = await conn.ExecuteScalarAsync<byte[]?>(
+            "SELECT FIRST 1 GAMBAR FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = code });
+        Assert.Null(afterDel);
+    }
+
+    [Fact]
+    public async Task MasterItem_FullParity_Plu_Pricing_Units_Guards_Summary()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        // Setup divisi, kelompok, satuan, rak uji
+        (await _fx.Client.PostAsJsonAsync("/api/master/divisions", new { kodeDivisi = "99", namaDivisi = "Divisi Uji" })).EnsureSuccessStatusCode();
+        (await _fx.Client.PostAsJsonAsync("/api/master/groups", new { kodeKelompok = "999", namaKelompok = "Kelompok Uji", kodeDivisi = "99" })).EnsureSuccessStatusCode();
+        (await _fx.Client.PostAsJsonAsync("/api/master/units", new { kodeSatuan = "TUJI", namaSatuan = "Satuan Uji" })).EnsureSuccessStatusCode();
+        (await _fx.Client.PostAsJsonAsync("/api/master/racks", new { kodeRak = "R99", namaRak = "Rak Uji" })).EnsureSuccessStatusCode();
+
+        // Next PLU must follow 2+3+5 = 10-digit KASIR.exe format
+        var pluDoc = await (await _fx.Client.GetAsync("/api/master/items/next-plu?divisi=99&kelompok=999")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("9999900001", pluDoc.GetProperty("data").GetProperty("kodeBarang").GetString());
+        Assert.Equal("00001", pluDoc.GetProperty("data").GetProperty("kodeCari").GetString());
+
+        // Create item with empty KodeBarang -> auto-PLU + full metadata + flags
+        var createResp = await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = "",
+            namaBarang = "Barang Paritas Uji",
+            barcode2 = "8991234567890",
+            divisi = "99",
+            kelompok = "999",
+            satuan = "TUJI",
+            kodeRak = "R99",
+            jenis = "Barang Gabungan",
+            thnProduksi = "2026",
+            jmlReorder = 5m,
+            hrgBeli = 10000m,
+            hrgJual = 12500m,
+            stokMin = 2m,
+            stokMaks = 50m,
+            cekFisik = 1,
+            dptVoucher = 1,
+            stPoin = 1,
+            poin = 2,
+            poinPenukaran = 10,
+            komisi = 500,
+            konsinyasi = 1,
+            keterangan = "Catatan uji paritas"
+        });
+        createResp.EnsureSuccessStatusCode();
+        var createJson = await createResp.Content.ReadFromJsonAsync<JsonElement>();
+        string plu = createJson.GetProperty("data").GetProperty("kodeBarang").GetString()!;
+        Assert.Equal("9999900001", plu);
+
+        // Verify BID > 0, MARGIN == 25.00, HPP == 10000, flags in Firebird
+        var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
+        await using var conn = new FbConnection(fb.BuildConnectionString());
+        await conn.OpenAsync();
+        var dbRow = await conn.QueryFirstAsync<dynamic>(
+            "SELECT BID, KODE_CARI, MARGIN, HPP, JENIS, CEKFISIK, DPT_VOUCHER, STPOIN, KONSINYASI, STOK_AWAL, STOK_AKHIR, TGLUPDATE, JAMUPDATE FROM BARANG WHERE TRIM(KODE_BARANG) = @K",
+            new { K = plu });
+        Assert.True(Convert.ToInt32(dbRow.BID) > 0);
+        Assert.Equal("00001", Convert.ToString(dbRow.KODE_CARI)?.Trim());
+        Assert.Equal(25m, Convert.ToDecimal(dbRow.MARGIN));
+        Assert.Equal(10000m, Convert.ToDecimal(dbRow.HPP));
+        Assert.Equal("Barang Gabungan", Convert.ToString(dbRow.JENIS)?.Trim());
+        Assert.Equal(1, Convert.ToInt32(dbRow.CEKFISIK));
+        Assert.Equal(1, Convert.ToInt32(dbRow.KONSINYASI));
+        Assert.NotNull(dbRow.TGLUPDATE);
+        Assert.NotNull(dbRow.JAMUPDATE);
+
+        // Update must NOT overwrite STOK_AWAL/STOK_AKHIR/HPP
+        await conn.ExecuteAsync("UPDATE BARANG SET STOK_AWAL = 7, STOK_AKHIR = 7, HPP = 9800 WHERE TRIM(KODE_BARANG) = @K", new { K = plu });
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = plu,
+            namaBarang = "Barang Paritas Uji Update",
+            barcode = plu,
+            barcode2 = "8991234567890",
+            divisi = "99",
+            kelompok = "999",
+            satuan = "TUJI",
+            kodeRak = "R99",
+            jenis = "Barang Gabungan",
+            hrgBeli = 11000m,
+            hrgJual = 13200m,
+            konsinyasi = 1
+        })).EnsureSuccessStatusCode();
+        var afterUpd = await conn.QueryFirstAsync<dynamic>(
+            "SELECT STOK_AWAL, STOK_AKHIR, HPP, MARGIN FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = plu });
+        Assert.Equal(7m, Convert.ToDecimal(afterUpd.STOK_AWAL));
+        Assert.Equal(7m, Convert.ToDecimal(afterUpd.STOK_AKHIR));
+        Assert.Equal(9800m, Convert.ToDecimal(afterUpd.HPP));
+        Assert.Equal(20m, Convert.ToDecimal(afterUpd.MARGIN));
+
+        // Duplicate barcode across items -> 409 Conflict
+        var dupResp = await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = "TEST-DUP-BC",
+            namaBarang = "Dup Barcode",
+            barcode2 = "8991234567890"
+        });
+        Assert.Equal(HttpStatusCode.Conflict, dupResp.StatusCode);
+
+        // Save full 5-level & 5-tier pricing
+        (await _fx.Client.PutAsJsonAsync($"/api/master/items/{plu}/pricing", new
+        {
+            margin1 = 5m, levelHrg1 = 12540m,
+            margin2 = 10m, levelHrg2 = 11880m,
+            margin3 = 12m, levelHrg3 = 11616m,
+            margin4 = 15m, levelHrg4 = 11220m,
+            margin5 = 18m, levelHrg5 = 10824m,
+            hrgTingkat1Min = 1, hrgTingkat1Max = 5, hrgTingkat1 = 13000,
+            hrgTingkat2Min = 6, hrgTingkat2Max = 11, hrgTingkat2 = 12500,
+            hrgTingkat3Min = 12, hrgTingkat3Max = 23, hrgTingkat3 = 12000,
+            hrgTingkat4Min = 24, hrgTingkat4Max = 47, hrgTingkat4 = 11500,
+            hrgTingkat5Min = 48, hrgTingkat5Max = 999, hrgTingkat5 = 11000
+        })).EnsureSuccessStatusCode();
+        var priceRow = await conn.QueryFirstAsync<dynamic>(
+            "SELECT MARGIN5, LEVELHRG5, HTINGKAT4MIN, HRGTINGKAT4, HTINGKAT5MAX, HRGTINGKAT5 FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = plu });
+        Assert.Equal(18m, Convert.ToDecimal(priceRow.MARGIN5));
+        Assert.Equal(10824m, Convert.ToDecimal(priceRow.LEVELHRG5));
+        Assert.Equal(24, Convert.ToInt32(priceRow.HTINGKAT4MIN));
+        Assert.Equal(11500, Convert.ToInt32(priceRow.HRGTINGKAT4));
+        Assert.Equal(999, Convert.ToInt32(priceRow.HTINGKAT5MAX));
+        Assert.Equal(11000, Convert.ToInt32(priceRow.HRGTINGKAT5));
+
+        // Multi-unit add + duplicate barcode conflict + delete
+        (await _fx.Client.PostAsJsonAsync($"/api/master/items/{plu}/units", new
+        {
+            kodeSatuan = "DUS",
+            jmlKonversi = 12,
+            hrgPersatuan = 11500m,
+            sBarcode = "8990000099999"
+        })).EnsureSuccessStatusCode();
+        var dupUnit = await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = "TEST-DUP-SBAR",
+            namaBarang = "Dup SBarcode",
+            barcode2 = "8990000099999"
+        });
+        Assert.Equal(HttpStatusCode.Conflict, dupUnit.StatusCode);
+
+        // Summary KPI matches filter
+        var sumDoc = await (await _fx.Client.GetAsync("/api/master/items/summary?divisi=99&konsinyasi=1")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, sumDoc.GetProperty("data").GetProperty("totalSku").GetInt32());
+        Assert.Equal(1, sumDoc.GetProperty("data").GetProperty("konsinyasiCount").GetInt32());
+        Assert.Equal(68600m, sumDoc.GetProperty("data").GetProperty("totalAssetHpp").GetDecimal()); // 7 * 9800
+
+        // Reference delete guards reject while used by BARANG
+        Assert.Equal(HttpStatusCode.Conflict, (await _fx.Client.DeleteAsync("/api/master/divisions/99")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await _fx.Client.DeleteAsync("/api/master/groups/999")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await _fx.Client.DeleteAsync("/api/master/units/TUJI")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await _fx.Client.DeleteAsync("/api/master/racks/R99")).StatusCode);
+
+        // Hard delete item cleans up units, bundle, stok_barang_gudang, then refs can be deleted
+        (await _fx.Client.DeleteAsync($"/api/master/items/{plu}")).EnsureSuccessStatusCode();
+        Assert.Equal(0, await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM KONVERSI_SATUAN WHERE TRIM(KODE_BARANG) = @K", new { K = plu }));
+        Assert.Equal(HttpStatusCode.OK, (await _fx.Client.DeleteAsync("/api/master/racks/R99")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await _fx.Client.DeleteAsync("/api/master/units/TUJI")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await _fx.Client.DeleteAsync("/api/master/groups/999")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await _fx.Client.DeleteAsync("/api/master/divisions/99")).StatusCode);
     }
 }

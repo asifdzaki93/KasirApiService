@@ -16,6 +16,11 @@ public sealed class MasterController : ControllerBase
 
     public MasterController(IFirebirdDbFactory db) => _db = db;
 
+    private static readonly HashSet<string> ValidItemTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Barang", "BHP", "Barang Gabungan", "Jasa"
+    };
+
     // ==================== BARANG (MN0066) ====================
     [HttpGet("items")]
     public async Task<IActionResult> GetItems(
@@ -26,6 +31,8 @@ public sealed class MasterController : ControllerBase
         [FromQuery] bool includeInactive = false,
         [FromQuery] string? divisi = null,
         [FromQuery] string? kelompok = null,
+        [FromQuery] string? jenis = null,
+        [FromQuery] string? konsinyasi = null,
         [FromQuery] string? stockStatus = null,
         [FromQuery] string? sortBy = null,
         [FromQuery] string? sortDir = null)
@@ -43,51 +50,41 @@ public sealed class MasterController : ControllerBase
             "nama" or "col3" => "NAMA_BARANG",
             "divisi" or "col4" => "COALESCE(DIVISI, '')",
             "satuan" or "col5" => "COALESCE(SATUAN, '')",
+            "hrg_beli" or "beli" => "COALESCE(HRG_BELI, 0)",
             "stok" or "col6" => "COALESCE(STOK_AKHIR, 0)",
             "harga" or "col7" => "COALESCE(HRG_JUAL, 0)",
+            "nilai_stok" or "nilai" => "(COALESCE(STOK_AKHIR, 0) * COALESCE(NULLIF(HPP, 0), HRG_BELI, 0))",
             "status" or "col8" => "COALESCE(AKTIF, 1)",
             _ => "NAMA_BARANG"
         };
         string dir = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase) ? "DESC" : "ASC";
 
-        var st = string.IsNullOrWhiteSpace(stockStatus) ? "all" : stockStatus.Trim().ToLowerInvariant();
-        var stockClause = st switch
-        {
-            "low" => "AND COALESCE(STOK_MIN, 0) > 0 AND COALESCE(STOK_AKHIR, 0) > 0 AND COALESCE(STOK_AKHIR, 0) <= COALESCE(STOK_MIN, 0)",
-            "zero" => "AND COALESCE(STOK_AKHIR, 0) <= 0",
-            "over" => "AND COALESCE(STOK_MAKS, 0) > 0 AND COALESCE(STOK_AKHIR, 0) > COALESCE(STOK_MAKS, 0)",
-            "expiring" => "AND \"EXP\" IS NOT NULL AND \"EXP\" <= DATEADD(60 DAY TO CURRENT_DATE)",
-            _ => ""
-        };
-
-        var where = $"""
-            (@Inc = 1 OR COALESCE(AKTIF, 1) = 1)
-            AND (@Q IS NULL
-                 OR UPPER(NAMA_BARANG) CONTAINING UPPER(@Q)
-                 OR UPPER(KODE_BARANG) CONTAINING UPPER(@Q)
-                 OR UPPER(BARCODE) = UPPER(@Q))
-            AND (@Div IS NULL OR TRIM(DIVISI) = @Div)
-            AND (@Kel IS NULL OR TRIM(KELOMPOK) = @Kel)
-            {stockClause}
-            """;
-
-        var param = new
-        {
-            Q = string.IsNullOrWhiteSpace(q) ? null : q.Trim(),
-            Inc = includeInactive ? 1 : 0,
-            Div = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim(),
-            Kel = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim()
-        };
+        var (where, param) = BuildItemFilter(q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus);
 
         int total = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM BARANG WHERE {where}", param);
 
         var sql = $"""
             SELECT FIRST {limit} SKIP {skip}
-                BID, TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(BARCODE) AS BARCODE, TRIM(BARCODE2) AS BARCODE2,
+                BID, TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(KODE_CARI) AS KODE_CARI,
+                TRIM(BARCODE) AS BARCODE, TRIM(BARCODE2) AS BARCODE2,
                 TRIM(NAMA_BARANG) AS NAMA_BARANG, TRIM(ALIAS) AS ALIAS, TRIM(SATUAN) AS SATUAN,
                 TRIM(DIVISI) AS DIVISI, TRIM(KELOMPOK) AS KELOMPOK, TRIM(PEMASOK) AS PEMASOK,
-                COALESCE(STOK_MIN, 0) AS STOK_MIN, COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
-                COALESCE(HRG_BELI, 0) AS HRG_BELI, COALESCE(HRG_JUAL, 0) AS HRG_JUAL,
+                TRIM(KODE_RAK) AS KODE_RAK, COALESCE(NULLIF(TRIM(JENIS), ''), 'Barang') AS JENIS,
+                TRIM(THN_PRODUKSI) AS THN_PRODUKSI,
+                COALESCE(STOK_MIN, 0) AS STOK_MIN, COALESCE(STOK_MAKS, 0) AS STOK_MAKS,
+                COALESCE(JML_REORDER, 0) AS JML_REORDER,
+                COALESCE(STOK_AWAL, 0) AS STOK_AWAL, COALESCE(STOK_MASUK, 0) AS STOK_MASUK,
+                COALESCE(STOK_KELUAR, 0) AS STOK_KELUAR, COALESCE(STOK_OPNAME, 0) AS STOK_OPNAME,
+                COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
+                COALESCE(HRG_BELI, 0) AS HRG_BELI, COALESCE(MARGIN, 0) AS MARGIN,
+                COALESCE(HRG_JUAL, 0) AS HRG_JUAL, COALESCE(HPP, 0) AS HPP,
+                COALESCE(HRGTINGKAT1, 0) AS HRGTINGKAT1,
+                (COALESCE(STOK_AKHIR, 0) * COALESCE(NULLIF(HPP, 0), HRG_BELI, 0)) AS NILAI_STOK,
+                COALESCE(CEKFISIK, 0) AS CEKFISIK, COALESCE(DPT_VOUCHER, 0) AS DPT_VOUCHER,
+                COALESCE(STPOIN, 0) AS STPOIN, COALESCE(POIN, 0) AS POIN,
+                COALESCE(POIN_PENUKARAN, 0) AS POIN_PENUKARAN, COALESCE(KOMISI, 0) AS KOMISI,
+                COALESCE(KONSINYASI, 0) AS KONSINYASI, TRIM(KETERANGAN) AS KETERANGAN,
+                TGL_BELI_AKHIR, TGL_JUAL_AKHIR,
                 COALESCE(AKTIF, 1) AS AKTIF,
                 CASE WHEN GAMBAR IS NOT NULL THEN '/api/master/items/' || TRIM(KODE_BARANG) || '/image' ELSE NULL END AS GAMBAR,
                 "EXP" AS EXP_DATE
@@ -98,6 +95,58 @@ public sealed class MasterController : ControllerBase
 
         var rows = await conn.QueryAsync(sql, param);
         return Ok(ApiResponse<object>.Ok(rows, PagedMeta.Create(total, currentPage, limit)));
+    }
+
+    [HttpGet("items/summary")]
+    public async Task<IActionResult> GetItemsSummary(
+        [FromQuery] string? q = null,
+        [FromQuery] bool includeInactive = false,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
+        [FromQuery] string? jenis = null,
+        [FromQuery] string? konsinyasi = null,
+        [FromQuery] string? stockStatus = null)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var (where, param) = BuildItemFilter(q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus);
+
+        var row = await conn.QueryFirstAsync<dynamic>($"""
+            SELECT
+                COUNT(*) AS TOTAL_SKU,
+                COALESCE(SUM(CASE WHEN COALESCE(AKTIF, 1) = 1 THEN 1 ELSE 0 END), 0) AS TOTAL_AKTIF,
+                COALESCE(SUM(CASE WHEN COALESCE(STOK_MIN, 0) > 0 AND COALESCE(STOK_AKHIR, 0) > 0 AND COALESCE(STOK_AKHIR, 0) <= COALESCE(STOK_MIN, 0) THEN 1 ELSE 0 END), 0) AS LOW_STOCK,
+                COALESCE(SUM(CASE WHEN COALESCE(STOK_AKHIR, 0) <= 0 THEN 1 ELSE 0 END), 0) AS ZERO_STOCK,
+                COALESCE(SUM(CASE WHEN COALESCE(KONSINYASI, 0) = 1 THEN 1 ELSE 0 END), 0) AS KONSINYASI_CNT,
+                COALESCE(SUM(COALESCE(STOK_AKHIR, 0) * COALESCE(NULLIF(HPP, 0), HRG_BELI, 0)), 0) AS VAL_HPP,
+                COALESCE(SUM(COALESCE(STOK_AKHIR, 0) * COALESCE(HRG_BELI, 0)), 0) AS VAL_BELI,
+                COALESCE(SUM(CASE WHEN COALESCE(STOK_AKHIR, 0) > 0 THEN STOK_AKHIR * COALESCE(NULLIF(HPP, 0), HRG_BELI, 0) ELSE 0 END), 0) AS VAL_POS_HPP
+            FROM BARANG
+            WHERE {where}
+            """, param);
+
+        var summary = new ItemsSummaryResponse(
+            TotalSku: Convert.ToInt32(row.TOTAL_SKU ?? 0),
+            TotalAktif: Convert.ToInt32(row.TOTAL_AKTIF ?? 0),
+            LowStockCount: Convert.ToInt32(row.LOW_STOCK ?? 0),
+            ZeroStockCount: Convert.ToInt32(row.ZERO_STOCK ?? 0),
+            KonsinyasiCount: Convert.ToInt32(row.KONSINYASI_CNT ?? 0),
+            TotalAssetHpp: Convert.ToDecimal(row.VAL_HPP ?? 0),
+            TotalAssetBeli: Convert.ToDecimal(row.VAL_BELI ?? 0),
+            TotalAssetPositiveHpp: Convert.ToDecimal(row.VAL_POS_HPP ?? 0));
+
+        return Ok(ApiResponse<ItemsSummaryResponse>.Ok(summary));
+    }
+
+    [HttpGet("items/next-plu")]
+    public async Task<IActionResult> GetNextPlu(
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var next = await ComputeNextPluAsync(conn, divisi, kelompok);
+        return Ok(ApiResponse<NextPluResponse>.Ok(next));
     }
 
     [HttpGet("items/{kode}")]
@@ -121,51 +170,186 @@ public sealed class MasterController : ControllerBase
             && (gbrVal is not string s || !string.IsNullOrWhiteSpace(s));
         dict["GAMBAR"] = hasGambar ? $"/api/master/items/{Uri.EscapeDataString(kb)}/image" : null;
 
-        var konversi = await conn.QueryAsync("SELECT * FROM KONVERSI_SATUAN WHERE TRIM(KODE_BARANG) = @K", new { K = kb });
-        var bundle = await conn.QueryAsync("SELECT * FROM BARANG_GABUNGAN WHERE TRIM(KODE_GABUNGAN) = @K", new { K = kb });
-        return Ok(ApiResponse<object>.Ok(new { Item = dict, KonversiSatuan = konversi, BundleComponents = bundle }));
+        var konversi = await conn.QueryAsync("""
+            SELECT TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(KODE_SATUAN) AS KODE_SATUAN,
+                   COALESCE(JML_KONVERSI, 1) AS JML_KONVERSI,
+                   COALESCE(HRG_PERSATUAN, 0) AS HRG_PERSATUAN,
+                   TRIM(SBARCODE) AS SBARCODE
+            FROM KONVERSI_SATUAN
+            WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
+            ORDER BY JML_KONVERSI
+            """, new { K = kb });
+
+        var bundle = await conn.QueryAsync("""
+            SELECT TRIM(bg.KODE_GABUNGAN) AS KODE_GABUNGAN,
+                   TRIM(bg.KODE_BARANG) AS KODE_BARANG,
+                   COALESCE(bg.JML, 1) AS JML,
+                   TRIM(b.NAMA_BARANG) AS NAMA_BARANG,
+                   TRIM(b.SATUAN) AS SATUAN,
+                   COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL
+            FROM BARANG_GABUNGAN bg
+            LEFT JOIN BARANG b ON UPPER(TRIM(b.KODE_BARANG)) = UPPER(TRIM(bg.KODE_BARANG))
+            WHERE UPPER(TRIM(bg.KODE_GABUNGAN)) = UPPER(@K)
+            ORDER BY bg.KODE_BARANG
+            """, new { K = kb });
+
+        var promos = await conn.QueryAsync("""
+            SELECT TID, TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(OPERATOR) AS OPERATOR,
+                   COALESCE(JUMLAH, 0) AS JUMLAH, TRIM(JENIS_DISKON) AS JENIS_DISKON,
+                   COALESCE(POTONGAN_RP, 0) AS POTONGAN_RP, TRIM(POTONGAN_PERSEN) AS POTONGAN_PERSEN,
+                   COALESCE(HARGA_SATUAN, 0) AS HARGA_SATUAN, TRIM(JENIS_PERIODE) AS JENIS_PERIODE,
+                   DARI_TGL, SAMPAI_TGL, DARI_JAM, SAMPAI_JAM, COALESCE(STATUS, 1) AS STATUS
+            FROM BARANG_DISKON_JUMLAH
+            WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
+            ORDER BY TID DESC
+            """, new { K = kb });
+
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            Item = dict,
+            KonversiSatuan = konversi,
+            BundleComponents = bundle,
+            ActivePromos = promos
+        }));
     }
 
     [HttpPost("items")]
     [RequireMenu("MN0066")]
     public async Task<IActionResult> UpsertItem([FromBody] UpsertItemRequest req)
     {
-        if (string.IsNullOrWhiteSpace(req.KodeBarang))
-            return BadRequest(ApiResponse<object>.Fail("kodeBarang wajib diisi."));
+        if (req.HrgBeli < 0 || req.HrgJual < 0)
+            return BadRequest(ApiResponse<object>.Fail("Harga beli dan harga jual tidak boleh bernilai negatif."));
+        if (req.StokMin < 0 || req.StokMaks < 0)
+            return BadRequest(ApiResponse<object>.Fail("Stok minimal dan maksimal tidak boleh bernilai negatif."));
 
-        string kode = req.KodeBarang.Trim();
-        string nama = string.IsNullOrWhiteSpace(req.NamaBarang) ? kode : req.NamaBarang.Trim();
-        string alias = string.IsNullOrWhiteSpace(req.Alias) ? nama : req.Alias.Trim();
-        string barcode = string.IsNullOrWhiteSpace(req.Barcode) ? kode : req.Barcode.Trim();
-        string barcode2 = req.Barcode2?.Trim() ?? "";
-        string satuan = string.IsNullOrWhiteSpace(req.Satuan) ? "PCS" : req.Satuan.Trim();
-        string divisi = req.Divisi?.Trim() ?? "";
-        string kelompok = req.Kelompok?.Trim() ?? "";
-        string pemasok = req.Pemasok?.Trim() ?? "";
-        string rak = req.KodeRak?.Trim() ?? "";
+        string jenis = string.IsNullOrWhiteSpace(req.Jenis) ? "Barang" : req.Jenis.Trim();
+        if (!ValidItemTypes.Contains(jenis))
+            return BadRequest(ApiResponse<object>.Fail("Jenis barang tidak valid (gunakan Barang, BHP, Barang Gabungan, atau Jasa)."));
+        // Normalisasi kapitalisasi sesuai data KASIR.exe
+        jenis = ValidItemTypes.First(t => string.Equals(t, jenis, StringComparison.OrdinalIgnoreCase));
 
-        DateTime? expDate = DateTime.TryParse(req.Exp, out var parsedExp) ? parsedExp.Date : null;
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var exists = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = kode });
+
+        string divisi = req.Divisi?.Trim() ?? "";
+        string kelompok = req.Kelompok?.Trim() ?? "";
+        string kode = req.KodeBarang?.Trim() ?? "";
+        string kodeCari = req.KodeCari?.Trim() ?? "";
+
+        if (string.IsNullOrWhiteSpace(kode))
+        {
+            var next = await ComputeNextPluAsync(conn, divisi, kelompok);
+            kode = next.KodeBarang;
+            kodeCari = next.KodeCari;
+            if (string.IsNullOrWhiteSpace(divisi)) divisi = next.Divisi;
+            if (string.IsNullOrWhiteSpace(kelompok)) kelompok = next.Kelompok;
+        }
+        else if (string.IsNullOrWhiteSpace(kodeCari))
+        {
+            kodeCari = kode.Length >= 5 ? kode[^5..] : kode;
+        }
+
+        int barcodeSameAsCode = await conn.ExecuteScalarAsync<int?>(
+            "SELECT FIRST 1 COALESCE(BARCODE_SM_KODE, 1) FROM SETING") ?? 1;
+
+        string nama = string.IsNullOrWhiteSpace(req.NamaBarang) ? kode : req.NamaBarang.Trim();
+        string alias = string.IsNullOrWhiteSpace(req.Alias) ? nama : req.Alias.Trim();
+        if (alias.Length > 30) alias = alias[..30];
+        string barcode = string.IsNullOrWhiteSpace(req.Barcode)
+            ? (barcodeSameAsCode == 1 ? kode : "")
+            : req.Barcode.Trim();
+        if (string.IsNullOrEmpty(barcode)) barcode = kode;
+        string barcode2 = req.Barcode2?.Trim() ?? "";
+        string satuan = string.IsNullOrWhiteSpace(req.Satuan) ? "PCS" : req.Satuan.Trim();
+        string pemasok = req.Pemasok?.Trim() ?? "";
+        string rak = req.KodeRak?.Trim() ?? "";
+        string thnProd = req.ThnProduksi?.Trim() ?? DateTime.Today.Year.ToString();
+        if (thnProd.Length > 4) thnProd = thnProd[..4];
+        string keterangan = req.Keterangan?.Trim() ?? "";
+
+        decimal margin = req.Margin ?? (req.HrgBeli > 0
+            ? Math.Round((req.HrgJual - req.HrgBeli) / req.HrgBeli * 100m, 2)
+            : 0m);
+
+        // Validasi keunikan BARCODE & BARCODE2 lintas BARANG dan KONVERSI_SATUAN.SBARCODE
+        var conflict = await FindBarcodeConflictAsync(conn, kode, barcode, barcode2);
+        if (conflict is not null)
+            return Conflict(ApiResponse<object>.Fail(conflict));
+
+        DateTime? expDate = DateTime.TryParse(req.Exp, out var parsedExp) ? parsedExp.Date : null;
+
+        var exists = await conn.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+            new { K = kode });
+
         if (exists > 0)
         {
+            // Paritas KASIR.exe: UPDATE tidak boleh menimpa STOK_AWAL/MASUK/KELUAR/OPNAME/AKHIR, HPP, atau TGL_BELI_AKHIR
             await conn.ExecuteAsync("""
-                UPDATE BARANG SET NAMA_BARANG = @Nm, ALIAS = @Alias, BARCODE = @Bc, BARCODE2 = @Bc2,
-                    SATUAN = @Sat, DIVISI = @Div, KELOMPOK = @Kel, PEMASOK = @Pem, KODE_RAK = @Rak,
-                    HRG_BELI = @Hb, HRG_JUAL = @Hj, STOK_MIN = @Min, STOK_MAKS = @Max, "EXP" = @Exp, AKTIF = @Aktif, TGLUPDATE = CURRENT_DATE
-                WHERE TRIM(KODE_BARANG) = @K
-                """, new { K = kode, Nm = nama, Alias = alias, Bc = barcode, Bc2 = barcode2, Sat = satuan, Div = divisi, Kel = kelompok, Pem = pemasok, Rak = rak, Hb = req.HrgBeli, Hj = req.HrgJual, Min = req.StokMin, Max = req.StokMaks, Exp = expDate, req.Aktif });
+                UPDATE BARANG SET
+                    KODE_CARI = @Kc, NAMA_BARANG = @Nm, ALIAS = @Alias,
+                    BARCODE = @Bc, BARCODE2 = @Bc2, SATUAN = @Sat,
+                    DIVISI = @Div, KELOMPOK = @Kel, PEMASOK = @Pem, KODE_RAK = @Rak,
+                    JENIS = @Jenis, THN_PRODUKSI = @Thn, JML_REORDER = @Reorder,
+                    HRG_BELI = @Hb, MARGIN = @Margin, HRG_JUAL = @Hj,
+                    STOK_MIN = @Min, STOK_MAKS = @Max, "EXP" = @Exp, KETERANGAN = @Ket,
+                    CEKFISIK = @CekFisik, DPT_VOUCHER = @DptVcr, STPOIN = @StPoin,
+                    POIN = @Poin, POIN_PENUKARAN = @PoinTukar, KOMISI = @Komisi,
+                    KONSINYASI = @Konsi, AKTIF = @Aktif,
+                    TGLUPDATE = CURRENT_DATE, JAMUPDATE = CURRENT_TIME
+                WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
+                """, new
+            {
+                K = kode, Kc = kodeCari, Nm = nama, Alias = alias, Bc = barcode, Bc2 = barcode2,
+                Sat = satuan, Div = divisi, Kel = kelompok, Pem = pemasok, Rak = rak,
+                Jenis = jenis, Thn = thnProd, Reorder = req.JmlReorder,
+                Hb = req.HrgBeli, Margin = margin, Hj = req.HrgJual,
+                Min = req.StokMin, Max = (int)Math.Round(req.StokMaks), Exp = expDate, Ket = keterangan,
+                CekFisik = req.CekFisik != 0 ? 1 : 0,
+                DptVcr = req.DptVoucher != 0 ? 1 : 0,
+                StPoin = req.StPoin != 0 ? 1 : 0,
+                req.Poin, PoinTukar = req.PoinPenukaran, req.Komisi,
+                Konsi = req.Konsinyasi != 0 ? 1 : 0,
+                Aktif = req.Aktif != 0 ? 1 : 0
+            });
         }
         else
         {
+            // Kirim BID = NULL agar trigger BARANG_BI mengisi dari GEN_BARANG_ID (bukan DEFAULT 0)
+            decimal hppInit = req.Hpp.HasValue && req.Hpp.Value > 0 ? req.Hpp.Value : req.HrgBeli;
             await conn.ExecuteAsync("""
-                INSERT INTO BARANG (KODE_BARANG, BARCODE, BARCODE2, NAMA_BARANG, ALIAS, SATUAN, DIVISI, KELOMPOK, PEMASOK, KODE_RAK, HRG_BELI, HRG_JUAL, STOK_MIN, STOK_MAKS, "EXP", STOK_AWAL, STOK_MASUK, STOK_KELUAR, STOK_OPNAME, STOK_AKHIR, AKTIF)
-                VALUES (@K, @Bc, @Bc2, @Nm, @Alias, @Sat, @Div, @Kel, @Pem, @Rak, @Hb, @Hj, @Min, @Max, @Exp, 0, 0, 0, 0, 0, @Aktif)
-                """, new { K = kode, Bc = barcode, Bc2 = barcode2, Nm = nama, Alias = alias, Sat = satuan, Div = divisi, Kel = kelompok, Pem = pemasok, Rak = rak, Hb = req.HrgBeli, Hj = req.HrgJual, Min = req.StokMin, Max = req.StokMaks, Exp = expDate, req.Aktif });
+                INSERT INTO BARANG (
+                    BID, KODE_BARANG, KODE_CARI, BARCODE, BARCODE2, NAMA_BARANG, ALIAS,
+                    SATUAN, DIVISI, KELOMPOK, PEMASOK, KODE_RAK, JENIS, THN_PRODUKSI, JML_REORDER,
+                    HRG_BELI, MARGIN, HRG_JUAL, HPP,
+                    STOK_MIN, STOK_MAKS, STOK_AWAL, STOK_MASUK, STOK_KELUAR, STOK_OPNAME, STOK_AKHIR,
+                    "EXP", KETERANGAN, CEKFISIK, DPT_VOUCHER, STPOIN, POIN, POIN_PENUKARAN, KOMISI,
+                    KONSINYASI, STATUS_TRANS, AKTIF, TGLUPDATE, JAMUPDATE
+                ) VALUES (
+                    NULL, @K, @Kc, @Bc, @Bc2, @Nm, @Alias,
+                    @Sat, @Div, @Kel, @Pem, @Rak, @Jenis, @Thn, @Reorder,
+                    @Hb, @Margin, @Hj, @Hpp,
+                    @Min, @Max, 0, 0, 0, 0, 0,
+                    @Exp, @Ket, @CekFisik, @DptVcr, @StPoin, @Poin, @PoinTukar, @Komisi,
+                    @Konsi, 0, @Aktif, CURRENT_DATE, CURRENT_TIME
+                )
+                """, new
+            {
+                K = kode, Kc = kodeCari, Bc = barcode, Bc2 = barcode2, Nm = nama, Alias = alias,
+                Sat = satuan, Div = divisi, Kel = kelompok, Pem = pemasok, Rak = rak,
+                Jenis = jenis, Thn = thnProd, Reorder = req.JmlReorder,
+                Hb = req.HrgBeli, Margin = margin, Hj = req.HrgJual, Hpp = hppInit,
+                Min = req.StokMin, Max = (int)Math.Round(req.StokMaks), Exp = expDate, Ket = keterangan,
+                CekFisik = req.CekFisik != 0 ? 1 : 0,
+                DptVcr = req.DptVoucher != 0 ? 1 : 0,
+                StPoin = req.StPoin != 0 ? 1 : 0,
+                req.Poin, PoinTukar = req.PoinPenukaran, req.Komisi,
+                Konsi = req.Konsinyasi != 0 ? 1 : 0,
+                Aktif = req.Aktif != 0 ? 1 : 0
+            });
         }
 
-        return Ok(ApiResponse<object>.Ok(new { KodeBarang = kode, Saved = true }));
+        return Ok(ApiResponse<object>.Ok(new { KodeBarang = kode, KodeCari = kodeCari, Barcode = barcode, Saved = true, Created = exists == 0 }));
     }
 
     [HttpDelete("items/{kode}")]
@@ -176,20 +360,27 @@ public sealed class MasterController : ControllerBase
         await conn.OpenAsync();
         string k = kode.Trim();
         var used = await conn.ExecuteScalarAsync<int>("""
-            SELECT (SELECT COUNT(*) FROM TRANS_JUAL_DETIL WHERE TRIM(KODE_BARANG) = @K) +
-                   (SELECT COUNT(*) FROM TRANS_BELI_DETIL WHERE TRIM(KODE_BARANG) = @K) +
-                   (SELECT COUNT(*) FROM BARANG WHERE TRIM(KODE_BARANG) = @K AND COALESCE(STATUS_TRANS, 0) = 1)
+            SELECT (SELECT COUNT(*) FROM TRANS_JUAL_DETIL WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)) +
+                   (SELECT COUNT(*) FROM TRANS_BELI_DETIL WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)) +
+                   (SELECT COUNT(*) FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K) AND COALESCE(STATUS_TRANS, 0) = 1)
             FROM RDB$DATABASE
             """, new { K = k });
 
         if (used > 0)
         {
-            await conn.ExecuteAsync("UPDATE BARANG SET AKTIF = 0 WHERE TRIM(KODE_BARANG) = @K", new { K = k });
+            await conn.ExecuteAsync(
+                "UPDATE BARANG SET AKTIF = 0, TGLUPDATE = CURRENT_DATE, JAMUPDATE = CURRENT_TIME WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+                new { K = k });
             return Ok(ApiResponse<object>.Ok(new { KodeBarang = k, SoftDeleted = true }));
         }
 
-        await conn.ExecuteAsync("DELETE FROM KONVERSI_SATUAN WHERE TRIM(KODE_BARANG) = @K", new { K = k });
-        await conn.ExecuteAsync("DELETE FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = k });
+        await _db.ExecuteInTransactionAsync(async (txConn, tx) =>
+        {
+            await txConn.ExecuteAsync("DELETE FROM KONVERSI_SATUAN WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", new { K = k }, tx);
+            await txConn.ExecuteAsync("DELETE FROM BARANG_GABUNGAN WHERE UPPER(TRIM(KODE_GABUNGAN)) = UPPER(@K)", new { K = k }, tx);
+            await txConn.ExecuteAsync("DELETE FROM STOK_BARANG_GUDANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", new { K = k }, tx);
+            await txConn.ExecuteAsync("DELETE FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", new { K = k }, tx);
+        });
         return Ok(ApiResponse<object>.Ok(new { KodeBarang = k, SoftDeleted = false }));
     }
 
@@ -201,18 +392,25 @@ public sealed class MasterController : ControllerBase
         await conn.OpenAsync();
         await conn.ExecuteAsync("""
             UPDATE BARANG SET
+                MARGIN1 = @M1, MARGIN2 = @M2, MARGIN3 = @M3, MARGIN4 = @M4, MARGIN5 = @M5,
                 LEVELHRG1 = @L1, LEVELHRG2 = @L2, LEVELHRG3 = @L3, LEVELHRG4 = @L4, LEVELHRG5 = @L5,
                 HTINGKAT1MIN = @T1Min, HTINGKAT1MAX = @T1Max, HRGTINGKAT1 = @T1,
                 HTINGKAT2MIN = @T2Min, HTINGKAT2MAX = @T2Max, HRGTINGKAT2 = @T2,
-                HTINGKAT3MIN = @T3Min, HTINGKAT3MAX = @T3Max, HRGTINGKAT3 = @T3
-            WHERE TRIM(KODE_BARANG) = @K
+                HTINGKAT3MIN = @T3Min, HTINGKAT3MAX = @T3Max, HRGTINGKAT3 = @T3,
+                HTINGKAT4MIN = @T4Min, HTINGKAT4MAX = @T4Max, HRGTINGKAT4 = @T4,
+                HTINGKAT5MIN = @T5Min, HTINGKAT5MAX = @T5Max, HRGTINGKAT5 = @T5,
+                TGLUPDATE = CURRENT_DATE, JAMUPDATE = CURRENT_TIME
+            WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
             """, new
         {
             K = kode.Trim(),
+            M1 = req.Margin1, M2 = req.Margin2, M3 = req.Margin3, M4 = req.Margin4, M5 = req.Margin5,
             L1 = req.LevelHrg1, L2 = req.LevelHrg2, L3 = req.LevelHrg3, L4 = req.LevelHrg4, L5 = req.LevelHrg5,
-            T1Min = req.HrgTingkat1Min, T1Max = req.HrgTingkat1Max, T1 = req.HrgTingkat1,
-            T2Min = req.HrgTingkat2Min, T2Max = req.HrgTingkat2Max, T2 = req.HrgTingkat2,
-            T3Min = req.HrgTingkat3Min, T3Max = req.HrgTingkat3Max, T3 = req.HrgTingkat3
+            T1Min = (int)Math.Round(req.HrgTingkat1Min), T1Max = (int)Math.Round(req.HrgTingkat1Max), T1 = (int)Math.Round(req.HrgTingkat1),
+            T2Min = (int)Math.Round(req.HrgTingkat2Min), T2Max = (int)Math.Round(req.HrgTingkat2Max), T2 = (int)Math.Round(req.HrgTingkat2),
+            T3Min = (int)Math.Round(req.HrgTingkat3Min), T3Max = (int)Math.Round(req.HrgTingkat3Max), T3 = (int)Math.Round(req.HrgTingkat3),
+            T4Min = (int)Math.Round(req.HrgTingkat4Min), T4Max = (int)Math.Round(req.HrgTingkat4Max), T4 = (int)Math.Round(req.HrgTingkat4),
+            T5Min = (int)Math.Round(req.HrgTingkat5Min), T5Max = (int)Math.Round(req.HrgTingkat5Max), T5 = (int)Math.Round(req.HrgTingkat5)
         });
         return Ok(ApiResponse<object>.Ok(new { KodeBarang = kode.Trim(), Updated = true }));
     }
@@ -221,15 +419,221 @@ public sealed class MasterController : ControllerBase
     [RequireMenu("MN0066")]
     public async Task<IActionResult> UpsertItemUnit(string kode, [FromBody] UnitConversionRequest req)
     {
+        string cleanKode = kode.Trim();
+        string cleanSat = req.KodeSatuan?.Trim() ?? "";
+        string cleanBc = req.SBarcode?.Trim() ?? "";
+        if (string.IsNullOrEmpty(cleanSat))
+            return BadRequest(ApiResponse<object>.Fail("Kode satuan wajib diisi."));
+        if (req.JmlKonversi < 1)
+            return BadRequest(ApiResponse<object>.Fail("Isi konversi minimal 1."));
+
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        await conn.ExecuteAsync("DELETE FROM KONVERSI_SATUAN WHERE TRIM(KODE_BARANG) = @K AND UPPER(TRIM(KODE_SATUAN)) = UPPER(@S)",
-            new { K = kode.Trim(), S = req.KodeSatuan.Trim() });
+
+        if (!string.IsNullOrEmpty(cleanBc))
+        {
+            var conflict = await FindUnitBarcodeConflictAsync(conn, cleanKode, cleanSat, cleanBc);
+            if (conflict is not null)
+                return Conflict(ApiResponse<object>.Fail(conflict));
+        }
+
+        await conn.ExecuteAsync(
+            "DELETE FROM KONVERSI_SATUAN WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K) AND UPPER(TRIM(KODE_SATUAN)) = UPPER(@S)",
+            new { K = cleanKode, S = cleanSat });
         await conn.ExecuteAsync("""
             INSERT INTO KONVERSI_SATUAN (KODE_BARANG, KODE_SATUAN, JML_KONVERSI, HRG_PERSATUAN, SBARCODE)
             VALUES (@K, @S, @Jml, @Hrg, @Bc)
-            """, new { K = kode.Trim(), S = req.KodeSatuan.Trim(), Jml = req.JmlKonversi, Hrg = req.HrgPersatuan, Bc = req.SBarcode ?? "" });
-        return Ok(ApiResponse<object>.Ok(new { KodeBarang = kode.Trim(), req.KodeSatuan }));
+            """, new { K = cleanKode, S = cleanSat, Jml = req.JmlKonversi, Hrg = req.HrgPersatuan, Bc = cleanBc });
+        return Ok(ApiResponse<object>.Ok(new { KodeBarang = cleanKode, KodeSatuan = cleanSat }));
+    }
+
+    [HttpDelete("items/{kode}/units/{satuan}")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> DeleteItemUnit(string kode, string satuan)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await conn.ExecuteAsync(
+            "DELETE FROM KONVERSI_SATUAN WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K) AND UPPER(TRIM(KODE_SATUAN)) = UPPER(@S)",
+            new { K = kode.Trim(), S = satuan.Trim() });
+        return Ok(ApiResponse<object>.Ok(new { KodeBarang = kode.Trim(), KodeSatuan = satuan.Trim(), Deleted = true }));
+    }
+
+    [HttpDelete("items/{kode}/image")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> DeleteItemImage(string kode)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await conn.ExecuteAsync(
+            "UPDATE BARANG SET GAMBAR = NULL, TGLUPDATE = CURRENT_DATE, JAMUPDATE = CURRENT_TIME WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+            new { K = kode.Trim() });
+        return Ok(ApiResponse<object>.Ok(new { KodeBarang = kode.Trim(), Deleted = true }));
+    }
+
+    private static (string Where, object Param) BuildItemFilter(
+        string? q,
+        bool includeInactive,
+        string? divisi,
+        string? kelompok,
+        string? jenis,
+        string? konsinyasi,
+        string? stockStatus)
+    {
+        var st = string.IsNullOrWhiteSpace(stockStatus) ? "all" : stockStatus.Trim().ToLowerInvariant();
+        var stockClause = st switch
+        {
+            "low" => "AND COALESCE(STOK_MIN, 0) > 0 AND COALESCE(STOK_AKHIR, 0) > 0 AND COALESCE(STOK_AKHIR, 0) <= COALESCE(STOK_MIN, 0)",
+            "zero" => "AND COALESCE(STOK_AKHIR, 0) <= 0",
+            "over" => "AND COALESCE(STOK_MAKS, 0) > 0 AND COALESCE(STOK_AKHIR, 0) > COALESCE(STOK_MAKS, 0)",
+            "expiring" => "AND \"EXP\" IS NOT NULL AND \"EXP\" <= DATEADD(60 DAY TO CURRENT_DATE)",
+            _ => ""
+        };
+
+        var konsiFilter = konsinyasi?.Trim().ToLowerInvariant() switch
+        {
+            "1" or "true" or "konsinyasi" => (int?)1,
+            "0" or "false" or "bukan" => (int?)0,
+            _ => null
+        };
+
+        var where = $"""
+            (@Inc = 1 OR COALESCE(AKTIF, 1) = 1)
+            AND (@Q IS NULL
+                 OR UPPER(NAMA_BARANG) CONTAINING UPPER(@Q)
+                 OR UPPER(KODE_BARANG) CONTAINING UPPER(@Q)
+                 OR UPPER(BARCODE) CONTAINING UPPER(@Q)
+                 OR UPPER(COALESCE(BARCODE2, '')) CONTAINING UPPER(@Q))
+            AND (@Div IS NULL OR TRIM(DIVISI) = @Div)
+            AND (@Kel IS NULL OR TRIM(KELOMPOK) = @Kel)
+            AND (@Jns IS NULL OR UPPER(COALESCE(NULLIF(TRIM(JENIS), ''), 'Barang')) = UPPER(@Jns))
+            AND (@Konsi IS NULL OR COALESCE(KONSINYASI, 0) = @Konsi)
+            {stockClause}
+            """;
+
+        var param = new
+        {
+            Q = string.IsNullOrWhiteSpace(q) ? null : q.Trim(),
+            Inc = includeInactive ? 1 : 0,
+            Div = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim(),
+            Kel = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim(),
+            Jns = string.IsNullOrWhiteSpace(jenis) || string.Equals(jenis.Trim(), "all", StringComparison.OrdinalIgnoreCase) ? null : jenis.Trim(),
+            Konsi = konsiFilter
+        };
+
+        return (where, param);
+    }
+
+    private static async Task<NextPluResponse> ComputeNextPluAsync(System.Data.Common.DbConnection conn, string? divisi, string? kelompok)
+    {
+        string divKode = string.IsNullOrWhiteSpace(divisi)
+            ? (await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_DIVISI) FROM DIVISI ORDER BY KODE_DIVISI") ?? "01")
+            : divisi.Trim();
+        string kelKode = string.IsNullOrWhiteSpace(kelompok)
+            ? (await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_KELOMPOK) FROM KELOMPOK WHERE TRIM(KODE_DIVISI) = @D ORDER BY KODE_KELOMPOK", new { D = divKode })
+                ?? await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_KELOMPOK) FROM KELOMPOK ORDER BY KODE_KELOMPOK")
+                ?? "001")
+            : kelompok.Trim();
+
+        string divIdx = (await conn.ExecuteScalarAsync<string?>(
+            "SELECT FIRST 1 COALESCE(NULLIF(TRIM(KODE_INDEX), ''), TRIM(KODE_DIVISI)) FROM DIVISI WHERE TRIM(KODE_DIVISI) = @D",
+            new { D = divKode })) ?? divKode;
+        string kelIdx = (await conn.ExecuteScalarAsync<string?>(
+            "SELECT FIRST 1 COALESCE(NULLIF(TRIM(KODE_INDEX), ''), TRIM(KODE_KELOMPOK)) FROM KELOMPOK WHERE TRIM(KODE_KELOMPOK) = @K",
+            new { K = kelKode })) ?? kelKode;
+
+        divIdx = divIdx.Trim().PadLeft(2, '0');
+        if (divIdx.Length > 2) divIdx = divIdx[^2..];
+        kelIdx = kelIdx.Trim().PadLeft(3, '0');
+        if (kelIdx.Length > 3) kelIdx = kelIdx[^3..];
+
+        string prefix = $"{divIdx}{kelIdx}";
+        var existingCodes = await conn.QueryAsync<string>(
+            "SELECT TRIM(KODE_BARANG) FROM BARANG WHERE KODE_BARANG STARTING WITH @P",
+            new { P = prefix });
+
+        int maxSeq = 0;
+        foreach (var c in existingCodes)
+        {
+            if (c.Length >= prefix.Length + 1 && int.TryParse(c[prefix.Length..], out int seq) && seq > maxSeq)
+                maxSeq = seq;
+        }
+
+        // Juga cek KODE_CARI maksimum di divisi+kelompok yang sama
+        var existingCari = await conn.QueryAsync<string?>(
+            "SELECT TRIM(KODE_CARI) FROM BARANG WHERE TRIM(DIVISI) = @D AND TRIM(KELOMPOK) = @K AND KODE_CARI IS NOT NULL",
+            new { D = divKode, K = kelKode });
+        foreach (var c in existingCari)
+        {
+            if (!string.IsNullOrWhiteSpace(c) && int.TryParse(c, out int seq) && seq > maxSeq)
+                maxSeq = seq;
+        }
+
+        int nextSeq = maxSeq + 1;
+        string kodeCari = nextSeq.ToString("D5");
+        string kodeBarang = $"{prefix}{kodeCari}";
+
+        int barcodeSameAsCode = await conn.ExecuteScalarAsync<int?>(
+            "SELECT FIRST 1 COALESCE(BARCODE_SM_KODE, 1) FROM SETING") ?? 1;
+
+        return new NextPluResponse(kodeBarang, kodeCari, barcodeSameAsCode == 1 ? kodeBarang : "", divKode, kelKode);
+    }
+
+    private static async Task<string?> FindBarcodeConflictAsync(System.Data.Common.DbConnection conn, string selfKode, string barcode, string barcode2)
+    {
+        var checks = new List<string>();
+        if (!string.IsNullOrWhiteSpace(barcode)) checks.Add(barcode.Trim());
+        if (!string.IsNullOrWhiteSpace(barcode2) && !string.Equals(barcode2.Trim(), barcode.Trim(), StringComparison.OrdinalIgnoreCase))
+            checks.Add(barcode2.Trim());
+
+        foreach (var bc in checks)
+        {
+            var otherBarang = await conn.ExecuteScalarAsync<string?>("""
+                SELECT FIRST 1 TRIM(KODE_BARANG) || ' (' || TRIM(COALESCE(NAMA_BARANG, '')) || ')'
+                FROM BARANG
+                WHERE UPPER(TRIM(KODE_BARANG)) <> UPPER(@Self)
+                  AND (UPPER(TRIM(COALESCE(BARCODE, ''))) = UPPER(@Bc)
+                    OR UPPER(TRIM(COALESCE(BARCODE2, ''))) = UPPER(@Bc))
+                """, new { Self = selfKode, Bc = bc });
+
+            if (!string.IsNullOrWhiteSpace(otherBarang))
+                return $"Barcode '{bc}' sudah digunakan oleh barang {otherBarang}.";
+
+            var otherUnit = await conn.ExecuteScalarAsync<string?>("""
+                SELECT FIRST 1 TRIM(KODE_BARANG) || ' [' || TRIM(KODE_SATUAN) || ']'
+                FROM KONVERSI_SATUAN
+                WHERE UPPER(TRIM(COALESCE(SBARCODE, ''))) = UPPER(@Bc)
+                """, new { Bc = bc });
+
+            if (!string.IsNullOrWhiteSpace(otherUnit))
+                return $"Barcode '{bc}' sudah digunakan pada satuan konversi barang {otherUnit}.";
+        }
+        return null;
+    }
+
+    private static async Task<string?> FindUnitBarcodeConflictAsync(System.Data.Common.DbConnection conn, string selfKode, string selfSatuan, string sBarcode)
+    {
+        var otherBarang = await conn.ExecuteScalarAsync<string?>("""
+            SELECT FIRST 1 TRIM(KODE_BARANG) || ' (' || TRIM(COALESCE(NAMA_BARANG, '')) || ')'
+            FROM BARANG
+            WHERE UPPER(TRIM(COALESCE(BARCODE, ''))) = UPPER(@Bc)
+               OR UPPER(TRIM(COALESCE(BARCODE2, ''))) = UPPER(@Bc)
+            """, new { Bc = sBarcode });
+
+        if (!string.IsNullOrWhiteSpace(otherBarang))
+            return $"Barcode satuan '{sBarcode}' sudah digunakan oleh barang {otherBarang}.";
+
+        var otherUnit = await conn.ExecuteScalarAsync<string?>("""
+            SELECT FIRST 1 TRIM(KODE_BARANG) || ' [' || TRIM(KODE_SATUAN) || ']'
+            FROM KONVERSI_SATUAN
+            WHERE UPPER(TRIM(COALESCE(SBARCODE, ''))) = UPPER(@Bc)
+              AND NOT (UPPER(TRIM(KODE_BARANG)) = UPPER(@Self) AND UPPER(TRIM(KODE_SATUAN)) = UPPER(@Sat))
+            """, new { Bc = sBarcode, Self = selfKode, Sat = selfSatuan });
+
+        if (!string.IsNullOrWhiteSpace(otherUnit))
+            return $"Barcode satuan '{sBarcode}' sudah digunakan pada satuan konversi barang {otherUnit}.";
+
+        return null;
     }
 
     [HttpPut("items/{kode}/bundle")]
@@ -521,8 +925,13 @@ public sealed class MasterController : ControllerBase
     [HttpPost("divisions")]
     [RequireMenu("MN0071")]
     public async Task<IActionResult> UpsertDivision([FromBody] Dictionary<string, string?> body) =>
-        await ExecUpsertAsync("UPDATE OR INSERT INTO DIVISI (KODE_DIVISI, NAMA_DIVISI) VALUES (@K, @Nm) MATCHING (KODE_DIVISI)",
+        await ExecUpsertAsync("UPDATE OR INSERT INTO DIVISI (KODE_DIVISI, NAMA_DIVISI, KODE_INDEX) VALUES (@K, @Nm, @K) MATCHING (KODE_DIVISI)",
             body.GetValueOrDefault("kodeDivisi"), body.GetValueOrDefault("namaDivisi"));
+
+    [HttpDelete("divisions/{kode}")]
+    [RequireMenu("MN0071")]
+    public async Task<IActionResult> DeleteDivision(string kode) =>
+        await DeleteRefWithBarangGuardAsync("DIVISI", "KODE_DIVISI", "DIVISI", "Divisi", kode);
 
     [HttpGet("groups")]
     public async Task<IActionResult> GetGroups() =>
@@ -536,10 +945,15 @@ public sealed class MasterController : ControllerBase
         if (string.IsNullOrEmpty(k)) return BadRequest(ApiResponse<object>.Fail("kodeKelompok wajib diisi."));
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        await conn.ExecuteAsync("UPDATE OR INSERT INTO KELOMPOK (KODE_KELOMPOK, NAMA_KELOMPOK, KODE_DIVISI) VALUES (@K, @Nm, @Div) MATCHING (KODE_KELOMPOK)",
+        await conn.ExecuteAsync("UPDATE OR INSERT INTO KELOMPOK (KODE_KELOMPOK, NAMA_KELOMPOK, KODE_INDEX, KODE_DIVISI) VALUES (@K, @Nm, @K, @Div) MATCHING (KODE_KELOMPOK)",
             new { K = k, Nm = body.GetValueOrDefault("namaKelompok") ?? k, Div = body.GetValueOrDefault("kodeDivisi") ?? "" });
         return Ok(ApiResponse<object>.Ok(new { Kode = k }));
     }
+
+    [HttpDelete("groups/{kode}")]
+    [RequireMenu("MN0072")]
+    public async Task<IActionResult> DeleteGroup(string kode) =>
+        await DeleteRefWithBarangGuardAsync("KELOMPOK", "KODE_KELOMPOK", "KELOMPOK", "Kelompok", kode);
 
     [HttpGet("units")]
     public async Task<IActionResult> GetUnits() =>
@@ -550,6 +964,11 @@ public sealed class MasterController : ControllerBase
     public async Task<IActionResult> UpsertUnit([FromBody] Dictionary<string, string?> body) =>
         await ExecUpsertAsync("UPDATE OR INSERT INTO SATUAN (KODE_SATUAN, NAMA_SATUAN) VALUES (@K, @Nm) MATCHING (KODE_SATUAN)",
             body.GetValueOrDefault("kodeSatuan"), body.GetValueOrDefault("namaSatuan"));
+
+    [HttpDelete("units/{kode}")]
+    [RequireMenu("MN0073")]
+    public async Task<IActionResult> DeleteUnit(string kode) =>
+        await DeleteRefWithBarangGuardAsync("SATUAN", "KODE_SATUAN", "SATUAN", "Satuan", kode);
 
     [HttpGet("warehouses")]
     public async Task<IActionResult> GetWarehouses() =>
@@ -570,6 +989,11 @@ public sealed class MasterController : ControllerBase
     public async Task<IActionResult> UpsertRack([FromBody] Dictionary<string, string?> body) =>
         await ExecUpsertAsync("UPDATE OR INSERT INTO RAK (KODE_RAK, NAMA_RAK) VALUES (@K, @Nm) MATCHING (KODE_RAK)",
             body.GetValueOrDefault("kodeRak"), body.GetValueOrDefault("namaRak"));
+
+    [HttpDelete("racks/{kode}")]
+    [RequireMenu("MN0075")]
+    public async Task<IActionResult> DeleteRack(string kode) =>
+        await DeleteRefWithBarangGuardAsync("RAK", "KODE_RAK", "KODE_RAK", "Rak", kode);
 
     [HttpGet("banks")]
     public async Task<IActionResult> GetBanks() =>
@@ -607,5 +1031,20 @@ public sealed class MasterController : ControllerBase
         await conn.OpenAsync();
         await conn.ExecuteAsync(sql, new { K = kode.Trim(), Nm = string.IsNullOrWhiteSpace(nama) ? kode.Trim() : nama.Trim() });
         return Ok(ApiResponse<object>.Ok(new { Kode = kode.Trim(), Saved = true }));
+    }
+
+    private async Task<IActionResult> DeleteRefWithBarangGuardAsync(string table, string pkCol, string barangCol, string label, string kode)
+    {
+        string k = kode.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var used = await conn.ExecuteScalarAsync<int>(
+            $"SELECT COUNT(*) FROM BARANG WHERE UPPER(TRIM({barangCol})) = UPPER(@K)",
+            new { K = k });
+        if (used > 0)
+            return Conflict(ApiResponse<object>.Fail($"Maaf {label} [{k}] tidak dapat dihapus karena masih terpakai pada {used} item barang."));
+
+        await conn.ExecuteAsync($"DELETE FROM {table} WHERE UPPER(TRIM({pkCol})) = UPPER(@K)", new { K = k });
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Deleted = true }));
     }
 }
