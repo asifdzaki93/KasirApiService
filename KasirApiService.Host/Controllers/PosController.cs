@@ -53,7 +53,9 @@ public sealed class PosController : ControllerBase
         [FromQuery] DateTime? to = null,
         [FromQuery] string? q = null,
         [FromQuery] int page = 1,
-        [FromQuery] int limit = 25)
+        [FromQuery] int limit = 25,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -87,6 +89,18 @@ public sealed class PosController : ControllerBase
             WHERE {where}
             """, param);
 
+        string dir = string.Equals(sortDir, "asc", StringComparison.OrdinalIgnoreCase) ? "ASC" : "DESC";
+        string orderBy = sortBy?.ToLowerInvariant() switch
+        {
+            "col1" or "notrans" => $"NOTRANS {dir}",
+            "col2" or "tanggal" => $"TGL_TRANS {dir}, NOTRANS {dir}",
+            "col3" or "pelanggan" => $"COALESCE(NAMA_PELANGGAN, '') {dir}, NOTRANS DESC",
+            "col4" or "metode" => $"COALESCE(CARA_BAYAR, '') {dir}, NOTRANS DESC",
+            "col5" or "total" => $"COALESCE(TOTAL_TRANS, 0) {dir}, NOTRANS DESC",
+            "col6" or "saldo" => $"COALESCE(TOTAL_KREDIT, 0) {dir}, NOTRANS DESC",
+            _ => "TGL_TRANS DESC, NOTRANS DESC"
+        };
+
         var rows = await conn.QueryAsync($"""
             SELECT FIRST {limit} SKIP {skip}
                 TRIM(NOTRANS) AS NOTRANS,
@@ -104,7 +118,7 @@ public sealed class PosController : ControllerBase
                 COALESCE(STATUS_TERBAYAR, 1) AS STATUS_TERBAYAR
             FROM TRANS_JUAL
             WHERE {where}
-            ORDER BY TGL_TRANS DESC, NOTRANS DESC
+            ORDER BY {orderBy}
             """, param);
         return Ok(ApiResponse<object>.Ok(rows, new
         {

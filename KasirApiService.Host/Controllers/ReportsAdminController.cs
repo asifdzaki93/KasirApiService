@@ -59,11 +59,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] string? divisi = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"posisi-stok|{divisi?.Trim()}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetPosisiStokReportAsync(divisi));
-        return RespondReport(ds, page, limit, format, "posisi_stok.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetPosisiStokReportAsync(divisi));
+        return RespondReport(ds, "posisi-stok", page, limit, sortBy, sortDir, format, "posisi_stok.csv");
     }
 
     [HttpGet("reports/profit-loss")]
@@ -73,11 +77,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] DateTime? to = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"profit-loss|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetProfitLossReportAsync(from, to));
-        return RespondReport(ds, page, limit, format, "laba_rugi_harian.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetProfitLossReportAsync(from, to));
+        return RespondReport(ds, "profit-loss", page, limit, sortBy, sortDir, format, "laba_rugi_harian.csv");
     }
 
     [HttpGet("reports/sales-by-hour")]
@@ -87,11 +95,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] DateTime? to = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"sales-by-hour|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetSalesByHourReportAsync(from, to));
-        return RespondReport(ds, page, limit, format, "penjualan_per_jam.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetSalesByHourReportAsync(from, to));
+        return RespondReport(ds, "sales-by-hour", page, limit, sortBy, sortDir, format, "penjualan_per_jam.csv");
     }
 
     [HttpGet("reports/sales-by-division")]
@@ -101,11 +113,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] DateTime? to = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"sales-by-division|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetSalesByDivisionReportAsync(from, to));
-        return RespondReport(ds, page, limit, format, "penjualan_per_divisi.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetSalesByDivisionReportAsync(from, to));
+        return RespondReport(ds, "sales-by-division", page, limit, sortBy, sortDir, format, "penjualan_per_divisi.csv");
     }
 
     [HttpGet("reports/sales-by-payment")]
@@ -115,11 +131,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] DateTime? to = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"sales-by-payment|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetSalesByPaymentReportAsync(from, to));
-        return RespondReport(ds, page, limit, format, "penjualan_per_cara_bayar.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetSalesByPaymentReportAsync(from, to));
+        return RespondReport(ds, "sales-by-payment", page, limit, sortBy, sortDir, format, "penjualan_per_cara_bayar.csv");
     }
 
     [HttpGet("reports/sales-by-card")]
@@ -129,11 +149,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] DateTime? to = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"sales-by-card|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetSalesByCardReportAsync(from, to));
-        return RespondReport(ds, page, limit, format, "penjualan_per_kartu.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetSalesByCardReportAsync(from, to));
+        return RespondReport(ds, "sales-by-card", page, limit, sortBy, sortDir, format, "penjualan_per_kartu.csv");
     }
 
     [HttpGet("reports/top-items")]
@@ -143,11 +167,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] DateTime? to = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"top-items|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetTopItemsReportAsync(from, to));
-        return RespondReport(ds, page, limit, format, "barang_terlaris_qty.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetTopItemsReportAsync(from, to));
+        return RespondReport(ds, "top-items", page, limit, sortBy, sortDir, format, "barang_terlaris_qty.csv");
     }
 
     [HttpGet("reports/top-revenue")]
@@ -157,11 +185,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] DateTime? to = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"top-revenue|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetTopRevenueReportAsync(from, to));
-        return RespondReport(ds, page, limit, format, "barang_omzet_tertinggi.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetTopRevenueReportAsync(from, to));
+        return RespondReport(ds, "top-revenue", page, limit, sortBy, sortDir, format, "barang_omzet_tertinggi.csv");
     }
 
     [HttpGet("reports/low-stock")]
@@ -170,11 +202,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] string? divisi = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"low-stock|{divisi?.Trim()}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetLowStockReportAsync(divisi));
-        return RespondReport(ds, page, limit, format, "stok_minimum.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetLowStockReportAsync(divisi));
+        return RespondReport(ds, "low-stock", page, limit, sortBy, sortDir, format, "stok_minimum.csv");
     }
 
     [HttpGet("reports/over-stock")]
@@ -183,11 +219,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] string? divisi = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"over-stock|{divisi?.Trim()}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetOverStockReportAsync(divisi));
-        return RespondReport(ds, page, limit, format, "over_stok.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetOverStockReportAsync(divisi));
+        return RespondReport(ds, "over-stock", page, limit, sortBy, sortDir, format, "over_stok.csv");
     }
 
     [HttpGet("reports/zero-stock")]
@@ -196,11 +236,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] string? divisi = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"zero-stock|{divisi?.Trim()}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetZeroStockReportAsync(divisi));
-        return RespondReport(ds, page, limit, format, "stok_kosong.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetZeroStockReportAsync(divisi));
+        return RespondReport(ds, "zero-stock", page, limit, sortBy, sortDir, format, "stok_kosong.csv");
     }
 
     [HttpGet("reports/dead-stock")]
@@ -210,11 +254,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] string? divisi = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"dead-stock|{Math.Abs(days)}|{divisi?.Trim()}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetDeadStockReportAsync(days, divisi));
-        return RespondReport(ds, page, limit, format, $"dead_stock_{Math.Abs(days)}h.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetDeadStockReportAsync(days, divisi));
+        return RespondReport(ds, "dead-stock", page, limit, sortBy, sortDir, format, $"dead_stock_{Math.Abs(days)}h.csv");
     }
 
     [HttpGet("reports/stock-valuation")]
@@ -223,11 +271,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] string? divisi = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
         var key = $"stock-valuation|{divisi?.Trim()}";
-        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetStockValuationReportAsync(divisi));
-        return RespondReport(ds, page, limit, format, "nilai_persediaan.csv");
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetStockValuationReportAsync(divisi));
+        return RespondReport(ds, "stock-valuation", page, limit, sortBy, sortDir, format, "nilai_persediaan.csv");
     }
 
     [HttpGet("reports/returns/sales")]
@@ -359,7 +411,12 @@ public sealed class ReportsAdminController : ControllerBase
 
     [HttpGet("admin/logs")]
     [RequireMenu("MN0150")]
-    public async Task<IActionResult> GetUserLogs([FromQuery] string? q = null, [FromQuery] int page = 1, [FromQuery] int limit = 25)
+    public async Task<IActionResult> GetUserLogs(
+        [FromQuery] string? q = null,
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 25,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -369,7 +426,18 @@ public sealed class ReportsAdminController : ControllerBase
         var where = "(@Q IS NULL OR UPPER(IDUSER) CONTAINING UPPER(@Q) OR UPPER(ACTIVITY) CONTAINING UPPER(@Q) OR UPPER(NOREF) CONTAINING UPPER(@Q))";
         var param = new { Q = string.IsNullOrWhiteSpace(q) ? null : q.Trim() };
         int total = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM USR_LOG WHERE {where}", param);
-        var rows = await conn.QueryAsync($"SELECT FIRST {limit} SKIP {skip} * FROM USR_LOG WHERE {where} ORDER BY IDLOG DESC", param);
+
+        string dir = string.Equals(sortDir, "asc", StringComparison.OrdinalIgnoreCase) ? "ASC" : "DESC";
+        string orderBy = sortBy?.ToLowerInvariant() switch
+        {
+            "col1" => $"DATELOG {dir}, IDLOG {dir}",
+            "col2" => $"IDUSER {dir}, IDLOG DESC",
+            "col3" => $"NOREF {dir}, IDLOG DESC",
+            "col4" => $"ACTIVITY {dir}, IDLOG DESC",
+            _ => "IDLOG DESC"
+        };
+
+        var rows = await conn.QueryAsync($"SELECT FIRST {limit} SKIP {skip} * FROM USR_LOG WHERE {where} ORDER BY {orderBy}", param);
         return Ok(ApiResponse<object>.Ok(rows, PagedMeta.Create(total, page, limit)));
     }
 
@@ -439,17 +507,188 @@ public sealed class ReportsAdminController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { FileName = fileName, Bytes = new FileInfo(outPath).Length }));
     }
 
-    private IActionResult RespondReport(ReportDataset dataset, int page, int limit, string? format, string csvFileName)
+    private IActionResult RespondReport(
+        ReportDataset dataset,
+        string reportKey,
+        int page,
+        int limit,
+        string? sortBy,
+        string? sortDir,
+        string? format,
+        string csvFileName)
     {
+        var orderedRows = string.IsNullOrWhiteSpace(sortBy)
+            ? dataset.Rows
+            : SortReportRows(dataset.Rows, reportKey, sortBy, sortDir);
+
         if (IsCsv(format))
-            return CsvFile(dataset.Rows, csvFileName);
+            return CsvFile(orderedRows, csvFileName);
 
         int safePage = Math.Max(1, page);
         int safeLimit = Math.Clamp(limit, 1, 5000);
         int skip = (safePage - 1) * safeLimit;
-        var pageRows = skip >= dataset.Rows.Count ? [] : dataset.Rows.Skip(skip).Take(safeLimit).ToList();
-        int cumulative = Math.Min(dataset.Rows.Count, skip + pageRows.Count);
+        var pageRows = skip >= orderedRows.Count ? [] : orderedRows.Skip(skip).Take(safeLimit).ToList();
+        int cumulative = Math.Min(orderedRows.Count, skip + pageRows.Count);
         return Ok(ApiResponse<object>.Ok(pageRows, dataset.Meta.CreatePageMeta(safePage, safeLimit, cumulative)));
+    }
+
+    private static List<Dictionary<string, object?>> SortReportRows(
+        IReadOnlyList<Dictionary<string, object?>> rows,
+        string reportKey,
+        string sortBy,
+        string? sortDir)
+    {
+        string? field = ResolveReportSortField(reportKey, sortBy.Trim().ToLowerInvariant());
+        if (field is null) return rows.ToList();
+
+        bool desc = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase);
+        var comparer = ReportValueComparer.Instance;
+        return desc
+            ? rows.OrderByDescending(r => r.TryGetValue(field, out var v) ? v : null, comparer).ToList()
+            : rows.OrderBy(r => r.TryGetValue(field, out var v) ? v : null, comparer).ToList();
+    }
+
+    private static string? ResolveReportSortField(string reportKey, string col) => (reportKey, col) switch
+    {
+        ("profit-loss", "col1") => "TGL_TRANS",
+        ("profit-loss", "col2") => "JML_TRANSAKSI",
+        ("profit-loss", "col3") => "MARGIN_PERSEN",
+        ("profit-loss", "col4") => "OMZET_BERSIH",
+        ("profit-loss", "col5") => "TOTAL_HPP",
+        ("profit-loss", "col6") => "LABA_KOTOR",
+
+        ("posisi-stok", "col1") => "KODE_BARANG",
+        ("posisi-stok", "col2") => "NAMA_BARANG",
+        ("posisi-stok", "col3") => "NAMA_DIVISI",
+        ("posisi-stok", "col4") => "STOK_AKHIR",
+        ("posisi-stok", "col5") => "HRG_JUAL",
+        ("posisi-stok", "status") => "STATUS_STOK",
+
+        ("sales-by-hour", "col1") => "JAM",
+        ("sales-by-hour", "col2") => "SEGMEN",
+        ("sales-by-hour", "col3") => "JML_TRANSAKSI",
+        ("sales-by-hour", "col4") => "TOTAL_OMZET",
+        ("sales-by-hour", "col5") => "RATA_STRUK",
+        ("sales-by-hour", "col6") => "PORSI_PERSEN",
+
+        ("sales-by-division", "col1") => "KODE_DIVISI",
+        ("sales-by-division", "col2") => "NAMA_DIVISI",
+        ("sales-by-division", "col3") => "JML_TRANSAKSI",
+        ("sales-by-division", "col4") => "TOTAL",
+        ("sales-by-division", "col5") => "LABA_KOTOR",
+        ("sales-by-division", "col6") => "PORSI_PERSEN",
+
+        ("sales-by-payment", "col1") => "CARA_BAYAR",
+        ("sales-by-payment", "col2") => "JML_TRANSAKSI",
+        ("sales-by-payment", "col3") => "PORSI_PERSEN",
+        ("sales-by-payment", "col4") => "TOTAL",
+        ("sales-by-payment", "col5") => "RATA_NILAI",
+        ("sales-by-payment", "status") => "KATEGORI",
+
+        ("sales-by-card", "col1") => "NAMA_BANK",
+        ("sales-by-card", "col2") => "JENIS_KARTU",
+        ("sales-by-card", "col3") => "JML_TRANSAKSI",
+        ("sales-by-card", "col4") => "BIAYA_ADMIN",
+        ("sales-by-card", "col5") => "TOTAL_NILAI",
+        ("sales-by-card", "col6") => "PORSI_PERSEN",
+
+        ("top-items", "col1") or ("top-revenue", "col1") => "PERINGKAT",
+        ("top-items", "col2") or ("top-revenue", "col2") => "NAMA_BARANG",
+        ("top-items", "col3") or ("top-revenue", "col3") => "NAMA_DIVISI",
+        ("top-items", "col4") or ("top-revenue", "col4") => "QTY_TERJUAL",
+        ("top-items", "col5") or ("top-revenue", "col5") => "TOTAL_OMZET",
+        ("top-items", "col6") or ("top-revenue", "col6") => "LABA_KOTOR",
+
+        ("low-stock", "col1") => "KODE_BARANG",
+        ("low-stock", "col2") => "NAMA_BARANG",
+        ("low-stock", "col3") => "NAMA_DIVISI",
+        ("low-stock", "col4") => "STOK_AKHIR",
+        ("low-stock", "col5") => "REKOMENDASI_PO",
+        ("low-stock", "col6") => "ESTIMASI_MODAL",
+        ("low-stock", "status") => "STATUS",
+
+        ("over-stock", "col1") => "KODE_BARANG",
+        ("over-stock", "col2") => "NAMA_BARANG",
+        ("over-stock", "col3") => "NAMA_DIVISI",
+        ("over-stock", "col4") => "STOK_AKHIR",
+        ("over-stock", "col5") => "KELEBIHAN_QTY",
+        ("over-stock", "col6") => "NILAI_OVER_STOK",
+
+        ("zero-stock", "col1") => "KODE_BARANG",
+        ("zero-stock", "col2") => "NAMA_BARANG",
+        ("zero-stock", "col3") => "NAMA_DIVISI",
+        ("zero-stock", "col4") => "TGL_JUAL_AKHIR",
+        ("zero-stock", "col5") => "STOK_AKHIR",
+        ("zero-stock", "status") => "STATUS",
+
+        ("dead-stock", "col1") => "KODE_BARANG",
+        ("dead-stock", "col2") => "NAMA_BARANG",
+        ("dead-stock", "col3") => "NAMA_DIVISI",
+        ("dead-stock", "col4") => "TGL_JUAL_AKHIR",
+        ("dead-stock", "col5") => "STOK_AKHIR",
+        ("dead-stock", "col6") => "NILAI_MENGENDAP",
+
+        ("stock-valuation", "col1") => "KODE_BARANG",
+        ("stock-valuation", "col2") => "NAMA_BARANG",
+        ("stock-valuation", "col3") => "NAMA_DIVISI",
+        ("stock-valuation", "col4") => "STOK_AKHIR",
+        ("stock-valuation", "col5") => "HRG_BELI",
+        ("stock-valuation", "col6") => "NILAI_PERSEDIAAN",
+
+        _ => null
+    };
+
+    private sealed class ReportValueComparer : IComparer<object?>
+    {
+        public static readonly ReportValueComparer Instance = new();
+
+        public int Compare(object? x, object? y)
+        {
+            bool xEmpty = IsEmptySentinel(x);
+            bool yEmpty = IsEmptySentinel(y);
+            if (xEmpty && yEmpty) return 0;
+            if (xEmpty) return -1;
+            if (yEmpty) return 1;
+
+            if (TryToDecimal(x!, out var dx) && TryToDecimal(y!, out var dy))
+                return dx.CompareTo(dy);
+
+            if (x is DateTime dtx && y is DateTime dty)
+                return dtx.CompareTo(dty);
+
+            var sx = Convert.ToString(x, System.Globalization.CultureInfo.InvariantCulture)?.Trim() ?? string.Empty;
+            var sy = Convert.ToString(y, System.Globalization.CultureInfo.InvariantCulture)?.Trim() ?? string.Empty;
+
+            if (TryParseDays(sx, out var daysX) && TryParseDays(sy, out var daysY))
+                return daysX.CompareTo(daysY);
+
+            return StringComparer.OrdinalIgnoreCase.Compare(sx, sy);
+        }
+
+        private static bool IsEmptySentinel(object? v) =>
+            v is null || (v is string s && (string.IsNullOrWhiteSpace(s) || s is "-" or "Belum pernah"));
+
+        private static bool TryToDecimal(object v, out decimal result)
+        {
+            switch (v)
+            {
+                case decimal d: result = d; return true;
+                case int i: result = i; return true;
+                case long l: result = l; return true;
+                case double db: result = (decimal)db; return true;
+                case float f: result = (decimal)f; return true;
+                default: result = 0m; return false;
+            }
+        }
+
+        private static bool TryParseDays(string s, out int days)
+        {
+            if (s.EndsWith(" hari", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(s[..^5].Trim().Replace(".", ""), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out days))
+                return true;
+            days = 0;
+            return false;
+        }
     }
 
     private FileContentResult CsvFile(IReadOnlyList<Dictionary<string, object?>> rows, string fileName)

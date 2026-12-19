@@ -38,9 +38,14 @@ public sealed class MasterController : ControllerBase
 
         string orderCol = sortBy?.ToLowerInvariant() switch
         {
-            "stok" => "COALESCE(STOK_AKHIR, 0)",
-            "harga" => "COALESCE(HRG_JUAL, 0)",
-            "kode" => "KODE_BARANG",
+            "kode" or "col1" => "KODE_BARANG",
+            "barcode" or "col2" => "COALESCE(BARCODE, '')",
+            "nama" or "col3" => "NAMA_BARANG",
+            "divisi" or "col4" => "COALESCE(DIVISI, '')",
+            "satuan" or "col5" => "COALESCE(SATUAN, '')",
+            "stok" or "col6" => "COALESCE(STOK_AKHIR, 0)",
+            "harga" or "col7" => "COALESCE(HRG_JUAL, 0)",
+            "status" or "col8" => "COALESCE(AKTIF, 1)",
             _ => "NAMA_BARANG"
         };
         string dir = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase) ? "DESC" : "ASC";

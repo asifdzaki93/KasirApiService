@@ -60,7 +60,9 @@ public sealed class PurchasingInventoryController : ControllerBase
         [FromQuery] string? q = null,
         [FromQuery] string? status = null,
         [FromQuery] int page = 1,
-        [FromQuery] int limit = 25)
+        [FromQuery] int limit = 25,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -95,6 +97,18 @@ public sealed class PurchasingInventoryController : ControllerBase
             """, param);
         var totalHutang = await conn.ExecuteScalarAsync<decimal>("SELECT COALESCE(SUM(JML_SALDO), 0) FROM VIEW_HUTANG");
 
+        string pDir = string.Equals(sortDir, "asc", StringComparison.OrdinalIgnoreCase) ? "ASC" : "DESC";
+        string pOrderBy = sortBy?.ToLowerInvariant() switch
+        {
+            "col1" => $"NOTRANS {pDir}",
+            "col2" => $"TGL_TRANS {pDir}, NOTRANS {pDir}",
+            "col3" => $"COALESCE(NAMA_PEMASOK, '') {pDir}, NOTRANS DESC",
+            "col4" => $"COALESCE(CARA_BAYAR, '') {pDir}, NOTRANS DESC",
+            "col5" => $"COALESCE(JML_BAYAR, 0) {pDir}, NOTRANS DESC",
+            "col6" => $"COALESCE(STATUS_BELI, 1) {pDir}, NOTRANS DESC",
+            _ => "TGL_TRANS DESC, NOTRANS DESC"
+        };
+
         var rows = await conn.QueryAsync($"""
             SELECT FIRST {limit} SKIP {skip}
                 TRIM(NOTRANS) AS NOTRANS,
@@ -109,7 +123,7 @@ public sealed class PurchasingInventoryController : ControllerBase
                 COALESCE(STATUS_TERBAYAR, 1) AS STATUS_TERBAYAR
             FROM TRANS_BELI
             WHERE {where}
-            ORDER BY TGL_TRANS DESC, NOTRANS DESC
+            ORDER BY {pOrderBy}
             """, param);
         return Ok(ApiResponse<object>.Ok(rows, new
         {
@@ -213,7 +227,12 @@ public sealed class PurchasingInventoryController : ControllerBase
 
     [HttpGet("inventory/kartu-stok/{kodeBarang}")]
     [RequireMenu("MN0128")]
-    public async Task<IActionResult> GetKartuStok(string kodeBarang, [FromQuery] int page = 1, [FromQuery] int limit = 25)
+    public async Task<IActionResult> GetKartuStok(
+        string kodeBarang,
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 25,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -222,21 +241,59 @@ public sealed class PurchasingInventoryController : ControllerBase
         int skip = (page - 1) * limit;
         var param = new { K = kodeBarang.Trim() };
         int total = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM KARTU_STOK WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", param);
+
+        string kDir = string.Equals(sortDir, "asc", StringComparison.OrdinalIgnoreCase) ? "ASC" : "DESC";
+        string kOrderBy = sortBy?.ToLowerInvariant() switch
+        {
+            "col1" => $"TGL_TRANS {kDir}, TID {kDir}",
+            "col2" => $"NOTRANS {kDir}",
+            "col3" => $"TID {kDir}",
+            "col4" => $"(COALESCE(STOK_MASUK, 0) - COALESCE(STOK_KELUAR, 0)) {kDir}",
+            "col5" => $"COALESCE(STOK_AKHIR, 0) {kDir}",
+            _ => "TID DESC"
+        };
+
         var rows = await conn.QueryAsync($"""
             SELECT FIRST {limit} SKIP {skip} * FROM KARTU_STOK
-            WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K) ORDER BY TID DESC
+            WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K) ORDER BY {kOrderBy}
             """, param);
         return Ok(ApiResponse<object>.Ok(rows, PagedMeta.Create(total, page, limit)));
     }
 
     [HttpGet("inventory/gudang-stock")]
-    public async Task<IActionResult> GetGudangStock([FromQuery] string? gudang = null, [FromQuery] string? q = null, [FromQuery] int page = 1, [FromQuery] int limit = 25)
+    public async Task<IActionResult> GetGudangStock(
+        [FromQuery] string? gudang = null,
+        [FromQuery] string? q = null,
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 25,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         limit = Math.Clamp(limit, 1, 200);
         page = Math.Max(1, page);
         int skip = (page - 1) * limit;
+
+        string gDir = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase) ? "DESC" : "ASC";
+        string bOrderBy = sortBy?.ToLowerInvariant() switch
+        {
+            "col1" => $"KODE_BARANG {gDir}",
+            "col2" => $"NAMA_BARANG {gDir}",
+            "col3" => $"KODE_BARANG {gDir}",
+            "col4" => $"COALESCE(STOK_AKHIR, 0) {gDir}",
+            "col5" => $"COALESCE(SATUAN, '') {gDir}",
+            _ => "NAMA_BARANG ASC"
+        };
+        string sOrderBy = sortBy?.ToLowerInvariant() switch
+        {
+            "col1" => $"s.KODE_BARANG {gDir}",
+            "col2" => $"b.NAMA_BARANG {gDir}",
+            "col3" => $"COALESCE(s.KODE_GUDANG, '') {gDir}",
+            "col4" => $"COALESCE(s.STOK_AKHIR, 0) {gDir}",
+            "col5" => $"COALESCE(b.SATUAN, '') {gDir}",
+            _ => "b.NAMA_BARANG ASC"
+        };
 
         var whereClauses = new List<string> { "1=1" };
         if (!string.IsNullOrWhiteSpace(gudang))
@@ -274,7 +331,7 @@ public sealed class PurchasingInventoryController : ControllerBase
                     TRIM(SATUAN) AS SATUAN
                 FROM BARANG
                 WHERE {bWhere}
-                ORDER BY NAMA_BARANG
+                ORDER BY {bOrderBy}
                 """, new { Q = param.Q });
             return Ok(ApiResponse<object>.Ok(bRows, PagedMeta.Create(bTotal, page, limit)));
         }
@@ -289,7 +346,7 @@ public sealed class PurchasingInventoryController : ControllerBase
             FROM STOK_BARANG_GUDANG s
             LEFT JOIN BARANG b ON TRIM(b.KODE_BARANG) = TRIM(s.KODE_BARANG)
             WHERE {where}
-            ORDER BY b.NAMA_BARANG
+            ORDER BY {sOrderBy}
             """, param);
         return Ok(ApiResponse<object>.Ok(rows, PagedMeta.Create(total, page, limit)));
     }

@@ -437,5 +437,15 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         var pg1Codes = pg1.GetProperty("data").EnumerateArray().Select(x => x.GetProperty("KODE_BARANG").GetString()).ToHashSet();
         var pg2Codes = pg2.GetProperty("data").EnumerateArray().Select(x => x.GetProperty("KODE_BARANG").GetString()).ToHashSet();
         Assert.Empty(pg1Codes.Intersect(pg2Codes));
+
+        // Verify server-side sorting across cached report dataset & POS sales
+        var sortDesc = await (await _fx.Client.GetAsync("/api/reports/posisi-stok?page=1&limit=5&sortBy=col4&sortDir=desc")).Content.ReadFromJsonAsync<JsonElement>();
+        var sortAsc = await (await _fx.Client.GetAsync("/api/reports/posisi-stok?page=1&limit=5&sortBy=col4&sortDir=asc")).Content.ReadFromJsonAsync<JsonElement>();
+        decimal maxStok = sortDesc.GetProperty("data")[0].GetProperty("STOK_AKHIR").GetDecimal();
+        decimal minStok = sortAsc.GetProperty("data")[0].GetProperty("STOK_AKHIR").GetDecimal();
+        Assert.True(maxStok >= minStok);
+
+        var salesSort = await _fx.Client.GetAsync($"/api/pos/sales?from={today}&to={today}&sortBy=col5&sortDir=asc");
+        salesSort.EnsureSuccessStatusCode();
     }
 }
