@@ -160,6 +160,46 @@ public sealed class ReportsAdminController : ControllerBase
         return RespondReport(ds, "sales-by-card", page, limit, sortBy, sortDir, format, "penjualan_per_kartu.csv");
     }
 
+    [HttpGet("reports/sales-by-product")]
+    [RequireMenu("MN0089")]
+    public async Task<IActionResult> GetSalesByProduct(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? q = null,
+        [FromQuery] bool includeZeroSales = false,
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false,
+        [FromQuery] string? format = null)
+    {
+        var key = $"sales-by-product|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{q?.Trim().ToUpperInvariant()}|{includeZeroSales}";
+        bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetSalesByProductReportAsync(from, to, divisi, q, includeZeroSales, refresh));
+        return RespondReport(ds, "sales-by-product", page, limit, sortBy, sortDir, format, "penjualan_per_produk.csv");
+    }
+
+    [HttpGet("reports/sales-by-product/{kodeBarang}/transactions")]
+    [RequireMenu("MN0089")]
+    public async Task<IActionResult> GetSalesByProductTransactions(
+        string kodeBarang,
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] int limit = 150)
+    {
+        try
+        {
+            var data = await _reports.GetSalesByProductTransactionsAsync(kodeBarang, from, to, limit);
+            return Ok(ApiResponse<object>.Ok(data));
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(ApiResponse<object>.Fail(ex.Message));
+        }
+    }
+
     [HttpGet("reports/top-items")]
     [RequireMenu("MN0123")]
     public async Task<IActionResult> GetTopItems(
@@ -591,6 +631,14 @@ public sealed class ReportsAdminController : ControllerBase
         ("sales-by-card", "col4") => "BIAYA_ADMIN",
         ("sales-by-card", "col5") => "TOTAL_NILAI",
         ("sales-by-card", "col6") => "PORSI_PERSEN",
+
+        ("sales-by-product", "col1") => "KODE_BARANG",
+        ("sales-by-product", "col2") => "NAMA_BARANG",
+        ("sales-by-product", "col3") => "NAMA_DIVISI",
+        ("sales-by-product", "col4") => "QTY_BERSIH",
+        ("sales-by-product", "col5") => "OMZET_BERSIH",
+        ("sales-by-product", "col6") => "LABA_KOTOR",
+        ("sales-by-product", "status") => "STATUS",
 
         ("top-items", "col1") or ("top-revenue", "col1") => "PERINGKAT",
         ("top-items", "col2") or ("top-revenue", "col2") => "NAMA_BARANG",

@@ -448,4 +448,129 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         var salesSort = await _fx.Client.GetAsync($"/api/pos/sales?from={today}&to={today}&sortBy=col5&sortDir=asc");
         salesSort.EnsureSuccessStatusCode();
     }
+
+    [Fact]
+    public async Task SalesByProduct_Report_And_Drilldown_And_Rbac_Work()
+    {
+        var adminToken = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+
+        const string soldCode = "TEST-SBP-SOLD";
+        const string zeroCode = "TEST-SBP-ZERO";
+        const string soldBarcode = "899111222333";
+
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = soldCode,
+            barcode = soldBarcode,
+            namaBarang = "Produk Audit Terjual",
+            satuan = "PCS",
+            divisi = "D1",
+            hrgBeli = 10000m,
+            hrgJual = 15000m,
+            stokMin = 2m
+        })).EnsureSuccessStatusCode();
+
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = zeroCode,
+            namaBarang = "Produk Audit Kosong",
+            satuan = "PCS",
+            divisi = "D2",
+            hrgBeli = 5000m,
+            hrgJual = 9000m,
+            stokMin = 2m
+        })).EnsureSuccessStatusCode();
+
+        (await _fx.Client.PostAsJsonAsync("/api/purchasing/receipts", new
+        {
+            kodePemasok = "UMUM",
+            caraBayar = "Tunai",
+            items = new[]
+            {
+                new { kodeBarang = soldCode, qty = 10m, hargaBeli = 10000m, hargaJual = 15000m, diskon = 0m }
+            }
+        })).EnsureSuccessStatusCode();
+
+        var saleResp = await (await _fx.Client.PostAsJsonAsync("/api/pos/sales", new
+        {
+            caraBayar = "Tunai",
+            dibayar = 60000m,
+            items = new[] { new { kodeBarang = soldCode, qty = 4m } }
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        string saleNo = saleResp.GetProperty("data").GetProperty("notrans").GetString()!;
+
+        (await _fx.Client.PostAsJsonAsync("/api/pos/returns", new
+        {
+            noRefPenjualan = saleNo,
+            items = new[] { new { kodeBarang = soldCode, qty = 1m } }
+        })).EnsureSuccessStatusCode();
+
+        string today = DateTime.Today.ToString("yyyy-MM-dd");
+
+        // 1. Default excludes zero-sales item and computes accurate net qty / omzet / hpp / laba / margin
+        var defDoc = await (await _fx.Client.GetAsync($"/api/reports/sales-by-product?from={today}&to={today}")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(defDoc.GetProperty("success").GetBoolean());
+        var defRows = defDoc.GetProperty("data").EnumerateArray().ToList();
+        var soldRow = defRows.FirstOrDefault(r => r.GetProperty("KODE_BARANG").GetString() == soldCode);
+        Assert.Equal(4m, soldRow.GetProperty("QTY_JUAL").GetDecimal());
+        Assert.Equal(1m, soldRow.GetProperty("QTY_RETUR").GetDecimal());
+        Assert.Equal(3m, soldRow.GetProperty("QTY_BERSIH").GetDecimal());
+        Assert.Equal(soldRow.GetProperty("OMZET_BERSIH").GetDecimal() - soldRow.GetProperty("HPP_BERSIH").GetDecimal(), soldRow.GetProperty("LABA_KOTOR").GetDecimal());
+        Assert.DoesNotContain(defRows, r => r.GetProperty("KODE_BARANG").GetString() == zeroCode);
+
+        // 2. Search by barcode matches soldCode
+        var bcDoc = await (await _fx.Client.GetAsync($"/api/reports/sales-by-product?from={today}&to={today}&q={soldBarcode}")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Single(bcDoc.GetProperty("data").EnumerateArray());
+        Assert.Equal(soldCode, bcDoc.GetProperty("data")[0].GetProperty("KODE_BARANG").GetString());
+
+        // 3. includeZeroSales=true includes zeroCode filtered by division D2
+        var zeroDoc = await (await _fx.Client.GetAsync($"/api/reports/sales-by-product?from={today}&to={today}&divisi=D2&includeZeroSales=true")).Content.ReadFromJsonAsync<JsonElement>();
+        var zeroRow = zeroDoc.GetProperty("data").EnumerateArray().FirstOrDefault(r => r.GetProperty("KODE_BARANG").GetString() == zeroCode);
+        Assert.Equal("0 Jual", zeroRow.GetProperty("STATUS").GetString());
+        Assert.Equal(0m, zeroRow.GetProperty("QTY_BERSIH").GetDecimal());
+
+        // 4. Sort and CSV export with UTF-8 BOM
+        var csvResp = await _fx.Client.GetAsync($"/api/reports/sales-by-product?from={today}&to={today}&sortBy=col5&sortDir=desc&format=csv");
+        csvResp.EnsureSuccessStatusCode();
+        Assert.Equal("text/csv", csvResp.Content.Headers.ContentType?.MediaType);
+        var csvBytes = await csvResp.Content.ReadAsByteArrayAsync();
+        Assert.True(csvBytes.Length >= 3 && csvBytes[0] == 0xEF && csvBytes[1] == 0xBB && csvBytes[2] == 0xBF);
+
+        // 5. Drill-down endpoint returns both sale (Jual) and return (Retur) lines
+        var ddDoc = await (await _fx.Client.GetAsync($"/api/reports/sales-by-product/{soldCode}/transactions?from={today}&to={today}")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(ddDoc.GetProperty("success").GetBoolean());
+        var sum = ddDoc.GetProperty("data").GetProperty("summary");
+        Assert.Equal(4m, sum.GetProperty("qtyJual").GetDecimal());
+        Assert.Equal(1m, sum.GetProperty("qtyRetur").GetDecimal());
+        Assert.Equal(3m, sum.GetProperty("qtyBersih").GetDecimal());
+        var txs = ddDoc.GetProperty("data").GetProperty("transactions").EnumerateArray().ToList();
+        Assert.Contains(txs, t => t.GetProperty("tipe").GetString() == "Jual");
+        Assert.Contains(txs, t => t.GetProperty("tipe").GetString() == "Retur");
+
+        // 6. RBAC MN0089 denies unauthorized user with 403
+        (await _fx.Client.PostAsJsonAsync("/api/admin/users", new
+        {
+            kodeKaryawan = "K99",
+            usrId = "no_sbp",
+            namaKaryawan = "No SBP Access",
+            usrLevel = "Kasir",
+            aktif = 1,
+            apiPassword = "pass123"
+        })).EnsureSuccessStatusCode();
+        (await _fx.Client.PutAsJsonAsync("/api/admin/users/no_sbp/menus", new[]
+        {
+            new { idMenu = "MN0126", tampil = 1 }
+        })).EnsureSuccessStatusCode();
+
+        var limitedToken = await LoginAsync("no_sbp", "pass123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", limitedToken);
+        var forbidden = await _fx.Client.GetAsync($"/api/reports/sales-by-product?from={today}&to={today}");
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        var forbiddenDd = await _fx.Client.GetAsync($"/api/reports/sales-by-product/{soldCode}/transactions?from={today}&to={today}");
+        Assert.Equal(HttpStatusCode.Forbidden, forbiddenDd.StatusCode);
+
+        // Restore admin header for subsequent tests
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+    }
 }

@@ -12,6 +12,8 @@ public sealed class ReportService
     private static readonly CultureInfo IdCulture = CultureInfo.GetCultureInfo("id-ID");
     private static readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, ReportDataset Dataset)> SnapshotCache =
         new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, ProductSalesBaseSnapshot Snapshot)> ProductSalesBaseCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private readonly IFirebirdDbFactory _db;
 
@@ -57,6 +59,8 @@ public sealed class ReportService
 
     private sealed record BarangMeta(
         string Kode,
+        string Barcode,
+        string Barcode2,
         string Nama,
         string Satuan,
         string DivisiKode,
@@ -72,6 +76,18 @@ public sealed class ReportService
         decimal HrgBeli,
         decimal HrgJual,
         int Aktif);
+
+    private readonly record struct ProductSalesAgg(
+        decimal QtyJual,
+        decimal QtyRetur,
+        decimal Diskon,
+        decimal OmzetBersih,
+        decimal HppBersih,
+        int JmlTx);
+
+    private sealed record ProductSalesBaseSnapshot(
+        MasterLookupCache Master,
+        Dictionary<string, ProductSalesAgg> AggMap);
 
     private sealed class MasterLookupCache
     {
@@ -125,6 +141,8 @@ public sealed class ReportService
         var items = await conn.QueryAsync<dynamic>("""
             SELECT
                 TRIM(KODE_BARANG) AS KODE_BARANG,
+                TRIM(BARCODE) AS BARCODE,
+                TRIM(BARCODE2) AS BARCODE2,
                 TRIM(NAMA_BARANG) AS NAMA_BARANG,
                 TRIM(SATUAN) AS SATUAN,
                 TRIM(DIVISI) AS DIVISI,
@@ -149,6 +167,8 @@ public sealed class ReportService
             if (string.IsNullOrEmpty(kode)) continue;
             cache.BarangMap[kode] = new BarangMeta(
                 kode,
+                Convert.ToString(r.BARCODE)?.Trim() ?? string.Empty,
+                Convert.ToString(r.BARCODE2)?.Trim() ?? string.Empty,
                 Convert.ToString(r.NAMA_BARANG)?.Trim() ?? kode,
                 Convert.ToString(r.SATUAN)?.Trim() ?? "PCS",
                 Convert.ToString(r.DIVISI)?.Trim() ?? string.Empty,
@@ -1453,6 +1473,375 @@ public sealed class ReportService
             };
             return new ReportDataset(rows, meta);
         }
+    }
+
+    // 8b. Penjualan per Produk (MN0089 - Audit lengkap per SKU + Drill-down)
+    public async Task<ReportDataset> GetSalesByProductReportAsync(
+        DateTime? from = null,
+        DateTime? to = null,
+        string? divisi = null,
+        string? q = null,
+        bool includeZeroSales = false,
+        bool forceRefreshBase = false)
+    {
+        var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
+        var baseSnapshot = await GetOrLoadProductSalesBaseAsync(dFrom, dToNext, forceRefreshBase);
+        var master = baseSnapshot.Master;
+        var aggMap = baseSnapshot.AggMap;
+
+        var divFilter = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim();
+        var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+
+        var entries = new Dictionary<string, ProductSalesAgg>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in aggMap)
+            entries[kv.Key] = kv.Value;
+
+        if (includeZeroSales)
+        {
+            foreach (var bm in master.ActiveItems(divFilter))
+            {
+                if (!entries.ContainsKey(bm.Kode))
+                    entries[bm.Kode] = new ProductSalesAgg(0m, 0m, 0m, 0m, 0m, 0);
+            }
+        }
+
+        var list = entries
+            .Select(kv =>
+            {
+                bool hasMeta = master.BarangMap.TryGetValue(kv.Key, out var bm);
+                string divKode = hasMeta ? bm!.DivisiKode : string.Empty;
+                string barcode = hasMeta ? bm!.Barcode : string.Empty;
+                string barcode2 = hasMeta ? bm!.Barcode2 : string.Empty;
+                string nama = hasMeta ? bm!.Nama : kv.Key;
+                string divNama = hasMeta ? master.DivisiName(bm!.DivisiKode) : "Tanpa Divisi";
+                string satuan = hasMeta ? bm!.Satuan : "PCS";
+                decimal stokAkhir = hasMeta ? bm!.StokAkhir : 0m;
+
+                decimal qtyBersih = kv.Value.QtyJual - kv.Value.QtyRetur;
+                decimal laba = kv.Value.OmzetBersih - kv.Value.HppBersih;
+                decimal margin = kv.Value.OmzetBersih > 0
+                    ? Math.Round(laba / kv.Value.OmzetBersih * 100m, 1)
+                    : 0m;
+
+                string status = kv.Value.JmlTx == 0
+                    ? "0 Jual"
+                    : (kv.Value.QtyRetur > 0 && qtyBersih <= 0 ? "Retur" : "Terjual");
+
+                return new
+                {
+                    Kode = kv.Key,
+                    Barcode = barcode,
+                    Barcode2 = barcode2,
+                    Nama = nama,
+                    DivKode = divKode,
+                    DivNama = divNama,
+                    Satuan = satuan,
+                    StokAkhir = stokAkhir,
+                    QtyJual = kv.Value.QtyJual,
+                    QtyRetur = kv.Value.QtyRetur,
+                    QtyBersih = qtyBersih,
+                    Diskon = kv.Value.Diskon,
+                    Omzet = kv.Value.OmzetBersih,
+                    Hpp = kv.Value.HppBersih,
+                    Laba = laba,
+                    Margin = margin,
+                    JmlTx = kv.Value.JmlTx,
+                    Status = status
+                };
+            })
+            .Where(x => divFilter is null || string.Equals(x.DivKode, divFilter, StringComparison.OrdinalIgnoreCase))
+            .Where(x => qFilter is null
+                || x.Kode.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                || x.Nama.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrEmpty(x.Barcode) && x.Barcode.Contains(qFilter, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(x.Barcode2) && x.Barcode2.Contains(qFilter, StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(x => x.Omzet)
+            .ThenByDescending(x => x.QtyBersih)
+            .ThenBy(x => x.Nama, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        decimal totalOmzet = list.Sum(x => x.Omzet);
+        decimal totalHpp = list.Sum(x => x.Hpp);
+        decimal totalLaba = totalOmzet - totalHpp;
+        decimal marginTotal = totalOmzet > 0 ? Math.Round(totalLaba / totalOmzet * 100m, 1) : 0m;
+        decimal totalQtyBersih = list.Sum(x => x.QtyBersih);
+        decimal totalQtyRetur = list.Sum(x => x.QtyRetur);
+        decimal totalDiskon = list.Sum(x => x.Diskon);
+        int skuTerjual = list.Count(x => x.JmlTx > 0);
+        int skuZero = list.Count(x => x.JmlTx == 0);
+        int totalTxBaris = list.Sum(x => x.JmlTx);
+
+        var rows = list.Select(x => new Dictionary<string, object?>
+        {
+            ["KODE_BARANG"] = x.Kode,
+            ["BARCODE"] = x.Barcode,
+            ["NAMA_BARANG"] = x.Nama,
+            ["NAMA_DIVISI"] = x.DivNama,
+            ["SATUAN"] = x.Satuan,
+            ["QTY_JUAL"] = x.QtyJual,
+            ["QTY_RETUR"] = x.QtyRetur,
+            ["QTY_BERSIH"] = x.QtyBersih,
+            ["DISKON"] = x.Diskon,
+            ["OMZET_BERSIH"] = x.Omzet,
+            ["HPP_BERSIH"] = x.Hpp,
+            ["LABA_KOTOR"] = x.Laba,
+            ["MARGIN_PERSEN"] = x.Margin,
+            ["JML_TRANSAKSI"] = x.JmlTx,
+            ["STOK_AKHIR"] = x.StokAkhir,
+            ["STATUS"] = x.Status
+        }).ToList();
+
+        string divLabel = divFilter is null ? "Semua Divisi" : master.DivisiName(divFilter);
+        var subtitleParts = new List<string> { FormatRange(dFrom, dTo), divLabel };
+        if (qFilter is not null) subtitleParts.Add($"Cari: \"{qFilter}\"");
+        if (includeZeroSales) subtitleParts.Add("Termasuk 0 terjual");
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Penjualan per Produk",
+            Subtitle = string.Join(" · ", subtitleParts),
+            Kpi1Title = "Omzet Bersih",
+            Kpi1Value = Rp(totalOmzet),
+            Kpi1Sub = $"{Num(skuTerjual)} SKU bertransaksi",
+            Kpi2Title = "Unit Terjual Bersih",
+            Kpi2Value = $"{Num(totalQtyBersih)} unit",
+            Kpi2Sub = $"Retur {Num(totalQtyRetur)} · Diskon {Rp(totalDiskon)}",
+            Kpi3Title = "Laba Kotor",
+            Kpi3Value = Rp(totalLaba),
+            Kpi3Sub = $"Margin kotor {Pct(marginTotal)} (HPP {Rp(totalHpp)})",
+            Kpi3Progress = Math.Clamp((double)marginTotal, 0, 100),
+            ShowKpi3Progress = true,
+            Kpi4Title = "Total SKU Ditampilkan",
+            Kpi4Value = Num(list.Count),
+            Kpi4Sub = includeZeroSales
+                ? $"{Num(skuTerjual)} terjual · {Num(skuZero)} kosong"
+                : $"{Num(totalTxBaris)} kemunculan nota",
+            ChartPoints = [],
+            Breakdowns = [],
+            Footnote = "Klik baris produk untuk melihat rincian struk jual & retur. Data dihitung langsung dari TRANS_JUAL_DETIL (TS − TR)."
+        };
+
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<object> GetSalesByProductTransactionsAsync(
+        string kodeBarang,
+        DateTime? from = null,
+        DateTime? to = null,
+        int limit = 150)
+    {
+        if (string.IsNullOrWhiteSpace(kodeBarang))
+            throw new ArgumentException("Kode barang wajib diisi.");
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
+        int safeLimit = Math.Clamp(limit, 1, 500);
+        string kode = kodeBarang.Trim();
+
+        var master = await LoadMasterLookupsAsync(conn, includeRefs: true);
+        bool hasMeta = master.BarangMap.TryGetValue(kode, out var bm);
+
+        var detailRows = (await conn.QueryAsync<dynamic>("""
+            SELECT
+                TRIM(NOTRANS) AS NOTRANS,
+                TGL_JUAL,
+                COALESCE(TJUAL, 1) AS TJUAL,
+                COALESCE(QTY, 0) AS QTY,
+                COALESCE(HRG_JUAL, 0) AS HRG_JUAL,
+                COALESCE(HRG_BELI, 0) AS HRG_BELI,
+                COALESCE(DISKON, 0) AS DISKON
+            FROM TRANS_JUAL_DETIL
+            WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
+              AND UPPER(TRIM(KODE_BARANG)) = UPPER(@Kode)
+            ORDER BY TGL_JUAL DESC, NOTRANS DESC
+            """, new { From = dFrom, ToNext = dToNext, Kode = kode })).ToList();
+
+        decimal qtyJual = 0m, qtyRetur = 0m, totalDiskon = 0m, omzetBersih = 0m, hppBersih = 0m;
+        var distinctNotas = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var r in detailRows)
+        {
+            string no = Convert.ToString(r.NOTRANS)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(no)) distinctNotas.Add(no);
+
+            int tjual = Convert.ToInt32(r.TJUAL);
+            decimal qty = Convert.ToDecimal(r.QTY);
+            decimal hrgJual = Convert.ToDecimal(r.HRG_JUAL);
+            decimal hrgBeli = Convert.ToDecimal(r.HRG_BELI);
+            decimal diskon = Convert.ToDecimal(r.DISKON);
+            decimal omzet = (qty * hrgJual) - diskon;
+            decimal hpp = qty * hrgBeli;
+
+            if (tjual == 1)
+            {
+                qtyJual += qty;
+                totalDiskon += diskon;
+                omzetBersih += omzet;
+                hppBersih += hpp;
+            }
+            else
+            {
+                qtyRetur += qty;
+                totalDiskon -= diskon;
+                omzetBersih -= omzet;
+                hppBersih -= hpp;
+            }
+        }
+
+        // Single-pass header scan for the date range avoids Firebird IN(...) 1500 limit and composite PK trap
+        var headerMap = new Dictionary<string, (string Jam, string Pelanggan, string Kasir, string CaraBayar)>(StringComparer.OrdinalIgnoreCase);
+        if (detailRows.Count > 0)
+        {
+            var headers = await conn.QueryAsync<dynamic>("""
+                SELECT
+                    TRIM(NOTRANS) AS NOTRANS,
+                    JAM_TRANS,
+                    TRIM(NAMA_PELANGGAN) AS NAMA_PELANGGAN,
+                    TRIM(KODE_KARYAWAN) AS KODE_KARYAWAN,
+                    TRIM(CARA_BAYAR) AS CARA_BAYAR
+                FROM TRANS_JUAL
+                WHERE TGL_TRANS >= @From AND TGL_TRANS < @ToNext
+                """, new { From = dFrom, ToNext = dToNext });
+
+            foreach (var h in headers)
+            {
+                string no = Convert.ToString(h.NOTRANS)?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(no)) continue;
+                string jam = h.JAM_TRANS switch
+                {
+                    TimeSpan ts => ts.ToString(@"hh\:mm"),
+                    DateTime dt => dt.ToString("HH:mm"),
+                    string s when s.Length >= 5 => s[..5],
+                    _ => string.Empty
+                };
+                headerMap[no] = (
+                    jam,
+                    Convert.ToString(h.NAMA_PELANGGAN)?.Trim() ?? "Tunai",
+                    Convert.ToString(h.KODE_KARYAWAN)?.Trim() ?? "-",
+                    Convert.ToString(h.CARA_BAYAR)?.Trim() ?? "Tunai");
+            }
+        }
+
+        var transactions = detailRows.Take(safeLimit).Select(r =>
+        {
+            string no = Convert.ToString(r.NOTRANS)?.Trim() ?? string.Empty;
+            int tjual = Convert.ToInt32(r.TJUAL);
+            int sign = tjual == 1 ? 1 : -1;
+            DateTime tgl = Convert.ToDateTime(r.TGL_JUAL);
+            decimal qty = Convert.ToDecimal(r.QTY);
+            decimal hrgJual = Convert.ToDecimal(r.HRG_JUAL);
+            decimal diskon = Convert.ToDecimal(r.DISKON);
+            decimal subtotal = sign * ((qty * hrgJual) - diskon);
+
+            headerMap.TryGetValue(no, out var hdr);
+            return new
+            {
+                Notrans = no,
+                Tanggal = tgl.ToString("yyyy-MM-dd"),
+                Jam = hdr.Jam ?? string.Empty,
+                Tipe = tjual == 1 ? "Jual" : "Retur",
+                Pelanggan = string.IsNullOrWhiteSpace(hdr.Pelanggan) ? "Tunai" : hdr.Pelanggan,
+                Kasir = string.IsNullOrWhiteSpace(hdr.Kasir) ? "-" : hdr.Kasir,
+                CaraBayar = string.IsNullOrWhiteSpace(hdr.CaraBayar) ? "Tunai" : hdr.CaraBayar,
+                Qty = qty,
+                HargaJual = hrgJual,
+                Diskon = diskon,
+                Subtotal = subtotal
+            };
+        }).ToList();
+
+        decimal labaKotor = omzetBersih - hppBersih;
+        decimal margin = omzetBersih > 0 ? Math.Round(labaKotor / omzetBersih * 100m, 1) : 0m;
+
+        return new
+        {
+            Summary = new
+            {
+                KodeBarang = kode,
+                Barcode = hasMeta ? bm!.Barcode : string.Empty,
+                NamaBarang = hasMeta ? bm!.Nama : kode,
+                NamaDivisi = hasMeta ? master.DivisiName(bm!.DivisiKode) : "Tanpa Divisi",
+                Satuan = hasMeta ? bm!.Satuan : "PCS",
+                StokAkhir = hasMeta ? bm!.StokAkhir : 0m,
+                QtyJual = qtyJual,
+                QtyRetur = qtyRetur,
+                QtyBersih = qtyJual - qtyRetur,
+                TotalDiskon = totalDiskon,
+                OmzetBersih = omzetBersih,
+                HppBersih = hppBersih,
+                LabaKotor = labaKotor,
+                MarginPersen = margin,
+                TotalTransaksi = distinctNotas.Count,
+                TotalBaris = detailRows.Count,
+                Displayed = transactions.Count,
+                Periode = FormatRange(dFrom, dTo)
+            },
+            Transactions = transactions
+        };
+    }
+
+    private async Task<ProductSalesBaseSnapshot> GetOrLoadProductSalesBaseAsync(DateTime dFrom, DateTime dToNext, bool forceRefresh)
+    {
+        var now = DateTime.UtcNow;
+        foreach (var kv in ProductSalesBaseCache)
+        {
+            if (kv.Value.ExpiresUtc <= now)
+                ProductSalesBaseCache.TryRemove(kv.Key, out _);
+        }
+
+        string cacheKey = $"{_db.Settings.DatabaseLoc}|sales-by-product-base|{dFrom:yyyy-MM-dd}|{dToNext:yyyy-MM-dd}";
+        if (!forceRefresh && ProductSalesBaseCache.TryGetValue(cacheKey, out var hit) && hit.ExpiresUtc > now)
+            return hit.Snapshot;
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var master = await LoadMasterLookupsAsync(conn, includeRefs: true);
+        var raw = await conn.QueryAsync<dynamic>("""
+            SELECT
+                TRIM(KODE_BARANG) AS KODE_BARANG,
+                COALESCE(TJUAL, 1) AS TJUAL,
+                COUNT(DISTINCT NOTRANS) AS JML_TX,
+                COALESCE(SUM(COALESCE(QTY, 0)), 0) AS QTY,
+                COALESCE(SUM(COALESCE(DISKON, 0)), 0) AS DISKON,
+                COALESCE(SUM((COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0)), 0) AS OMZET,
+                COALESCE(SUM(COALESCE(QTY, 0) * COALESCE(HRG_BELI, 0)), 0) AS HPP
+            FROM TRANS_JUAL_DETIL
+            WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
+            GROUP BY 1, 2
+            """, new { From = dFrom, ToNext = dToNext });
+
+        var aggMap = new Dictionary<string, ProductSalesAgg>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in raw)
+        {
+            string kb = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(kb)) continue;
+
+            int tjual = Convert.ToInt32(r.TJUAL);
+            int sign = tjual == 1 ? 1 : -1;
+            decimal qty = Convert.ToDecimal(r.QTY);
+            decimal diskon = Convert.ToDecimal(r.DISKON);
+            decimal omzet = Convert.ToDecimal(r.OMZET);
+            decimal hpp = Convert.ToDecimal(r.HPP);
+            int jmlTx = Convert.ToInt32(r.JML_TX);
+
+            aggMap.TryGetValue(kb, out var cur);
+            aggMap[kb] = new ProductSalesAgg(
+                QtyJual: cur.QtyJual + (tjual == 1 ? qty : 0m),
+                QtyRetur: cur.QtyRetur + (tjual == 0 ? qty : 0m),
+                Diskon: cur.Diskon + sign * diskon,
+                OmzetBersih: cur.OmzetBersih + sign * omzet,
+                HppBersih: cur.HppBersih + sign * hpp,
+                JmlTx: cur.JmlTx + jmlTx);
+        }
+
+        var snapshot = new ProductSalesBaseSnapshot(master, aggMap);
+        ProductSalesBaseCache[cacheKey] = (now.AddSeconds(90), snapshot);
+        return snapshot;
     }
 
     // 9. Stok Minimum (0 < STOK_AKHIR <= STOK_MIN, STOK_MIN > 0)
