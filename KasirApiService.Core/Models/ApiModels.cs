@@ -368,6 +368,10 @@ public sealed class ReportSummaryMeta
 {
     public int Total { get; set; }
     public int Displayed { get; set; }
+    public int Page { get; set; } = 1;
+    public int Limit { get; set; } = 50;
+    public int TotalPages { get; set; } = 1;
+    public bool HasMore { get; set; }
     public string ReportTitle { get; set; } = string.Empty;
     public string Subtitle { get; set; } = string.Empty;
     public string Kpi1Title { get; set; } = string.Empty;
@@ -394,6 +398,42 @@ public sealed class ReportSummaryMeta
     public string Footnote { get; set; } = string.Empty;
     public List<ReportChartPointDto> ChartPoints { get; set; } = [];
     public List<ReportBreakdownDto> Breakdowns { get; set; } = [];
+
+    public ReportSummaryMeta CreatePageMeta(int page, int limit, int displayed) => new()
+    {
+        Total = Total,
+        Displayed = displayed,
+        Page = page,
+        Limit = limit,
+        TotalPages = Math.Max(1, (int)Math.Ceiling(Total / (double)limit)),
+        HasMore = (page * limit) < Total,
+        ReportTitle = ReportTitle,
+        Subtitle = Subtitle,
+        Kpi1Title = Kpi1Title,
+        Kpi1Value = Kpi1Value,
+        Kpi1Sub = Kpi1Sub,
+        Kpi2Title = Kpi2Title,
+        Kpi2Value = Kpi2Value,
+        Kpi2Sub = Kpi2Sub,
+        Kpi3Title = Kpi3Title,
+        Kpi3Value = Kpi3Value,
+        Kpi3Sub = Kpi3Sub,
+        Kpi4Title = Kpi4Title,
+        Kpi4Value = Kpi4Value,
+        Kpi4Sub = Kpi4Sub,
+        Kpi3Progress = Kpi3Progress,
+        ShowKpi3Progress = ShowKpi3Progress,
+        ChartTitle = ChartTitle,
+        ChartSubtitle = ChartSubtitle,
+        PrimarySeriesLabel = PrimarySeriesLabel,
+        SecondarySeriesLabel = SecondarySeriesLabel,
+        ShowLineSeries = ShowLineSeries,
+        IsCurrencyChart = IsCurrencyChart,
+        BreakdownTitle = BreakdownTitle,
+        Footnote = Footnote,
+        ChartPoints = page == 1 ? ChartPoints : [],
+        Breakdowns = page == 1 ? Breakdowns : []
+    };
 }
 
 public sealed record ReportDataset(

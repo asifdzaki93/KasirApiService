@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using Dapper;
 using FirebirdSql.Data.FirebirdClient;
@@ -9,9 +10,33 @@ namespace KasirApiService.Core.Services;
 public sealed class ReportService
 {
     private static readonly CultureInfo IdCulture = CultureInfo.GetCultureInfo("id-ID");
+    private static readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, ReportDataset Dataset)> SnapshotCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private readonly IFirebirdDbFactory _db;
 
     public ReportService(IFirebirdDbFactory db) => _db = db;
+
+    public async Task<ReportDataset> GetCachedOrComputeAsync(
+        string cacheKey,
+        bool forceRefresh,
+        Func<Task<ReportDataset>> factory)
+    {
+        var now = DateTime.UtcNow;
+        foreach (var kv in SnapshotCache)
+        {
+            if (kv.Value.ExpiresUtc <= now)
+                SnapshotCache.TryRemove(kv.Key, out _);
+        }
+
+        string fullKey = $"{_db.Settings.DatabaseLoc}|{cacheKey}";
+        if (!forceRefresh && SnapshotCache.TryGetValue(fullKey, out var hit) && hit.ExpiresUtc > now)
+            return hit.Dataset;
+
+        var ds = await factory();
+        SnapshotCache[fullKey] = (now.AddSeconds(90), ds);
+        return ds;
+    }
 
     private static string Rp(decimal value) => $"Rp {Math.Round(value, 0).ToString("N0", IdCulture)}";
     private static string Num(decimal value) => value.ToString(value % 1 == 0 ? "N0" : "N2", IdCulture);

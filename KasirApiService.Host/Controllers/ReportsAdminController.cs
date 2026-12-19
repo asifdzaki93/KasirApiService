@@ -50,117 +50,185 @@ public sealed class ReportsAdminController : ControllerBase
     public async Task<IActionResult> GetReminders() =>
         Ok(ApiResponse<object>.Ok(await _reports.GetRemindersAsync()));
 
+    private static bool IsCsv(string? format) =>
+        string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase);
+
     [HttpGet("reports/posisi-stok")]
     [RequireMenu("MN0126")]
     public async Task<IActionResult> GetPosisiStok(
         [FromQuery] string? divisi = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetPosisiStokReportAsync(divisi), limit, format, "posisi_stok.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"posisi-stok|{divisi?.Trim()}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetPosisiStokReportAsync(divisi));
+        return RespondReport(ds, page, limit, format, "posisi_stok.csv");
+    }
 
     [HttpGet("reports/profit-loss")]
     [RequireMenu("MN0139")]
     public async Task<IActionResult> GetProfitLoss(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetProfitLossReportAsync(from, to), limit, format, "laba_rugi_harian.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"profit-loss|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetProfitLossReportAsync(from, to));
+        return RespondReport(ds, page, limit, format, "laba_rugi_harian.csv");
+    }
 
     [HttpGet("reports/sales-by-hour")]
     [RequireMenu("MN0086")]
     public async Task<IActionResult> GetSalesByHour(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetSalesByHourReportAsync(from, to), limit, format, "penjualan_per_jam.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"sales-by-hour|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetSalesByHourReportAsync(from, to));
+        return RespondReport(ds, page, limit, format, "penjualan_per_jam.csv");
+    }
 
     [HttpGet("reports/sales-by-division")]
     [RequireMenu("MN0085")]
     public async Task<IActionResult> GetSalesByDivision(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetSalesByDivisionReportAsync(from, to), limit, format, "penjualan_per_divisi.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"sales-by-division|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetSalesByDivisionReportAsync(from, to));
+        return RespondReport(ds, page, limit, format, "penjualan_per_divisi.csv");
+    }
 
     [HttpGet("reports/sales-by-payment")]
     [RequireMenu("MN0090")]
     public async Task<IActionResult> GetSalesByPayment(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetSalesByPaymentReportAsync(from, to), limit, format, "penjualan_per_cara_bayar.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"sales-by-payment|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetSalesByPaymentReportAsync(from, to));
+        return RespondReport(ds, page, limit, format, "penjualan_per_cara_bayar.csv");
+    }
 
     [HttpGet("reports/sales-by-card")]
     [RequireMenu("MN0091")]
     public async Task<IActionResult> GetSalesByCard(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetSalesByCardReportAsync(from, to), limit, format, "penjualan_per_kartu.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"sales-by-card|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetSalesByCardReportAsync(from, to));
+        return RespondReport(ds, page, limit, format, "penjualan_per_kartu.csv");
+    }
 
     [HttpGet("reports/top-items")]
     [RequireMenu("MN0123")]
     public async Task<IActionResult> GetTopItems(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetTopItemsReportAsync(from, to), limit, format, "barang_terlaris_qty.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"top-items|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetTopItemsReportAsync(from, to));
+        return RespondReport(ds, page, limit, format, "barang_terlaris_qty.csv");
+    }
 
     [HttpGet("reports/top-revenue")]
     [RequireMenu("MN0124")]
     public async Task<IActionResult> GetTopRevenue(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetTopRevenueReportAsync(from, to), limit, format, "barang_omzet_tertinggi.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"top-revenue|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetTopRevenueReportAsync(from, to));
+        return RespondReport(ds, page, limit, format, "barang_omzet_tertinggi.csv");
+    }
 
     [HttpGet("reports/low-stock")]
     [RequireMenu("MN0121")]
     public async Task<IActionResult> GetLowStock(
         [FromQuery] string? divisi = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetLowStockReportAsync(divisi), limit, format, "stok_minimum.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"low-stock|{divisi?.Trim()}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetLowStockReportAsync(divisi));
+        return RespondReport(ds, page, limit, format, "stok_minimum.csv");
+    }
 
     [HttpGet("reports/over-stock")]
     [RequireMenu("MN0120")]
     public async Task<IActionResult> GetOverStock(
         [FromQuery] string? divisi = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetOverStockReportAsync(divisi), limit, format, "over_stok.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"over-stock|{divisi?.Trim()}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetOverStockReportAsync(divisi));
+        return RespondReport(ds, page, limit, format, "over_stok.csv");
+    }
 
     [HttpGet("reports/zero-stock")]
     [RequireMenu("MN0122")]
     public async Task<IActionResult> GetZeroStock(
         [FromQuery] string? divisi = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetZeroStockReportAsync(divisi), limit, format, "stok_kosong.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"zero-stock|{divisi?.Trim()}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetZeroStockReportAsync(divisi));
+        return RespondReport(ds, page, limit, format, "stok_kosong.csv");
+    }
 
     [HttpGet("reports/dead-stock")]
     [RequireMenu("MN0125")]
     public async Task<IActionResult> GetDeadStock(
         [FromQuery] int days = 30,
         [FromQuery] string? divisi = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetDeadStockReportAsync(days, divisi), limit, format, $"dead_stock_{Math.Abs(days)}h.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"dead-stock|{Math.Abs(days)}|{divisi?.Trim()}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetDeadStockReportAsync(days, divisi));
+        return RespondReport(ds, page, limit, format, $"dead_stock_{Math.Abs(days)}h.csv");
+    }
 
     [HttpGet("reports/stock-valuation")]
     [RequireMenu("MN0129")]
     public async Task<IActionResult> GetStockValuation(
         [FromQuery] string? divisi = null,
-        [FromQuery] int limit = 100,
-        [FromQuery] string? format = null) =>
-        RespondReport(await _reports.GetStockValuationReportAsync(divisi), limit, format, "nilai_persediaan.csv");
+        [FromQuery] int page = 1,
+        [FromQuery] int limit = 50,
+        [FromQuery] string? format = null)
+    {
+        var key = $"stock-valuation|{divisi?.Trim()}";
+        var ds = await _reports.GetCachedOrComputeAsync(key, page <= 1 || IsCsv(format), () => _reports.GetStockValuationReportAsync(divisi));
+        return RespondReport(ds, page, limit, format, "nilai_persediaan.csv");
+    }
 
     [HttpGet("reports/returns/sales")]
     [RequireMenu("MN0095")]
@@ -371,15 +439,17 @@ public sealed class ReportsAdminController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { FileName = fileName, Bytes = new FileInfo(outPath).Length }));
     }
 
-    private IActionResult RespondReport(ReportDataset dataset, int limit, string? format, string csvFileName)
+    private IActionResult RespondReport(ReportDataset dataset, int page, int limit, string? format, string csvFileName)
     {
-        if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
+        if (IsCsv(format))
             return CsvFile(dataset.Rows, csvFileName);
 
+        int safePage = Math.Max(1, page);
         int safeLimit = Math.Clamp(limit, 1, 5000);
-        var displayedRows = dataset.Rows.Take(safeLimit).ToList();
-        dataset.Meta.Displayed = displayedRows.Count;
-        return Ok(ApiResponse<object>.Ok(displayedRows, dataset.Meta));
+        int skip = (safePage - 1) * safeLimit;
+        var pageRows = skip >= dataset.Rows.Count ? [] : dataset.Rows.Skip(skip).Take(safeLimit).ToList();
+        int cumulative = Math.Min(dataset.Rows.Count, skip + pageRows.Count);
+        return Ok(ApiResponse<object>.Ok(pageRows, dataset.Meta.CreatePageMeta(safePage, safeLimit, cumulative)));
     }
 
     private FileContentResult CsvFile(IReadOnlyList<Dictionary<string, object?>> rows, string fileName)

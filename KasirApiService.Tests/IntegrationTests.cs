@@ -426,5 +426,16 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         // Verify over-stock contains overCode
         var overDoc = await (await _fx.Client.GetAsync("/api/reports/over-stock")).Content.ReadFromJsonAsync<JsonElement>();
         Assert.Contains(overDoc.GetProperty("data").EnumerateArray(), x => x.GetProperty("KODE_BARANG").GetString() == overCode);
+
+        // Verify progressive pagination across pages using snapshot cache
+        var pg1 = await (await _fx.Client.GetAsync("/api/reports/posisi-stok?page=1&limit=2")).Content.ReadFromJsonAsync<JsonElement>();
+        var pg2 = await (await _fx.Client.GetAsync("/api/reports/posisi-stok?page=2&limit=2")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, pg1.GetProperty("meta").GetProperty("page").GetInt32());
+        Assert.Equal(2, pg1.GetProperty("meta").GetProperty("limit").GetInt32());
+        Assert.True(pg1.GetProperty("meta").GetProperty("hasMore").GetBoolean());
+        Assert.Equal(2, pg2.GetProperty("meta").GetProperty("page").GetInt32());
+        var pg1Codes = pg1.GetProperty("data").EnumerateArray().Select(x => x.GetProperty("KODE_BARANG").GetString()).ToHashSet();
+        var pg2Codes = pg2.GetProperty("data").EnumerateArray().Select(x => x.GetProperty("KODE_BARANG").GetString()).ToHashSet();
+        Assert.Empty(pg1Codes.Intersect(pg2Codes));
     }
 }
