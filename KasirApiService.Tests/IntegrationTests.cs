@@ -754,4 +754,55 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
 
         _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
     }
+
+    [Fact]
+    public async Task ItemImage_Stores_And_Serves_Binary_Blob_Safely()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        const string code = "TEST-IMG-BLOB";
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = code,
+            namaBarang = "Produk Uji Gambar BLOB",
+            hrgBeli = 1000m,
+            hrgJual = 2000m
+        })).EnsureSuccessStatusCode();
+
+        // 1x1 PNG valid bytes
+        byte[] pngBytes = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+
+        using var form = new MultipartFormDataContent();
+        var fileContent = new ByteArrayContent(pngBytes);
+        fileContent.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+        form.Add(fileContent, "file", "test.png");
+
+        var uploadResp = await _fx.Client.PostAsync($"/api/master/items/{code}/image", form);
+        uploadResp.EnsureSuccessStatusCode();
+
+        // GET /api/master/items?q=... must NOT fail with BLOB TRIM and must return string URL
+        var listDoc = await (await _fx.Client.GetAsync($"/api/master/items?q={code}")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal($"/api/master/items/{code}/image", listDoc.GetProperty("data")[0].GetProperty("GAMBAR").GetString());
+
+        // GET /api/master/items/{kode} must return string URL (not raw base64 BLOB)
+        var detailDoc = await (await _fx.Client.GetAsync($"/api/master/items/{code}")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal($"/api/master/items/{code}/image", detailDoc.GetProperty("data").GetProperty("item").GetProperty("GAMBAR").GetString());
+
+        // GET /api/master/items/{kode}/image must return exact binary PNG bytes and content type
+        var imgResp = await _fx.Client.GetAsync($"/api/master/items/{code}/image");
+        imgResp.EnsureSuccessStatusCode();
+        Assert.Equal("image/png", imgResp.Content.Headers.ContentType?.MediaType);
+        var returnedBytes = await imgResp.Content.ReadAsByteArrayAsync();
+        Assert.Equal(pngBytes, returnedBytes);
+
+        // Verify stored directly as binary BLOB in Firebird
+        var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
+        await using var conn = new FbConnection(fb.BuildConnectionString());
+        await conn.OpenAsync();
+        var storedBlob = await conn.ExecuteScalarAsync<byte[]>(
+            "SELECT FIRST 1 GAMBAR FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = code });
+        Assert.Equal(pngBytes, storedBlob);
+    }
 }

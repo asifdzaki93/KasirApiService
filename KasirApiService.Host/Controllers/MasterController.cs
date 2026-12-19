@@ -88,7 +88,9 @@ public sealed class MasterController : ControllerBase
                 TRIM(DIVISI) AS DIVISI, TRIM(KELOMPOK) AS KELOMPOK, TRIM(PEMASOK) AS PEMASOK,
                 COALESCE(STOK_MIN, 0) AS STOK_MIN, COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
                 COALESCE(HRG_BELI, 0) AS HRG_BELI, COALESCE(HRG_JUAL, 0) AS HRG_JUAL,
-                COALESCE(AKTIF, 1) AS AKTIF, TRIM(GAMBAR) AS GAMBAR, "EXP" AS EXP_DATE
+                COALESCE(AKTIF, 1) AS AKTIF,
+                CASE WHEN GAMBAR IS NOT NULL THEN '/api/master/items/' || TRIM(KODE_BARANG) || '/image' ELSE NULL END AS GAMBAR,
+                "EXP" AS EXP_DATE
             FROM BARANG
             WHERE {where}
             ORDER BY {orderCol} {dir}
@@ -103,18 +105,25 @@ public sealed class MasterController : ControllerBase
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var item = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+        var raw = await conn.QueryFirstOrDefaultAsync<dynamic>("""
             SELECT FIRST 1 * FROM BARANG
             WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
                OR UPPER(TRIM(BARCODE)) = UPPER(@K)
                OR UPPER(TRIM(BARCODE2)) = UPPER(@K)
             """, new { K = kode.Trim() });
 
-        if (item is null) return NotFound(ApiResponse<object>.Fail("Barang tidak ditemukan."));
-        string kb = ((string)item.KODE_BARANG).Trim();
+        if (raw is null) return NotFound(ApiResponse<object>.Fail("Barang tidak ditemukan."));
+        var dict = new Dictionary<string, object?>((IDictionary<string, object?>)raw, StringComparer.OrdinalIgnoreCase);
+        string kb = Convert.ToString(dict.GetValueOrDefault("KODE_BARANG"))?.Trim() ?? kode.Trim();
+        // Hindari serialisasi BLOB binary mentah ke JSON string (ItemDto.Gambar bertipe string?)
+        bool hasGambar = dict.TryGetValue("GAMBAR", out var gbrVal) && gbrVal is not null && gbrVal is not DBNull
+            && (gbrVal is not byte[] b || b.Length > 0)
+            && (gbrVal is not string s || !string.IsNullOrWhiteSpace(s));
+        dict["GAMBAR"] = hasGambar ? $"/api/master/items/{Uri.EscapeDataString(kb)}/image" : null;
+
         var konversi = await conn.QueryAsync("SELECT * FROM KONVERSI_SATUAN WHERE TRIM(KODE_BARANG) = @K", new { K = kb });
         var bundle = await conn.QueryAsync("SELECT * FROM BARANG_GABUNGAN WHERE TRIM(KODE_GABUNGAN) = @K", new { K = kb });
-        return Ok(ApiResponse<object>.Ok(new { Item = item, KonversiSatuan = konversi, BundleComponents = bundle }));
+        return Ok(ApiResponse<object>.Ok(new { Item = dict, KonversiSatuan = konversi, BundleComponents = bundle }));
     }
 
     [HttpPost("items")]
@@ -245,47 +254,136 @@ public sealed class MasterController : ControllerBase
     {
         if (file is null || file.Length == 0)
             return BadRequest(ApiResponse<object>.Fail("File gambar kosong."));
+        if (file.Length > 10 * 1024 * 1024)
+            return BadRequest(ApiResponse<object>.Fail("Ukuran gambar maksimal 10 MB."));
 
-        string dir = Directory.Exists(_db.Settings.LokasiGbrProduk)
-            ? _db.Settings.LokasiGbrProduk
-            : Path.Combine(AppContext.BaseDirectory, "_image");
-        Directory.CreateDirectory(dir);
+        string cleanKode = kode.Trim();
+        await using var ms = new MemoryStream();
+        await file.CopyToAsync(ms);
+        var bytes = ms.ToArray();
 
-        string ext = Path.GetExtension(file.FileName);
-        if (string.IsNullOrWhiteSpace(ext)) ext = ".jpg";
-        string fileName = $"{kode.Trim()}{ext}";
-        string fullPath = Path.Combine(dir, fileName);
-
-        await using (var fs = new FileStream(fullPath, FileMode.Create))
-            await file.CopyToAsync(fs);
+        string? contentType = DetectImageContentType(bytes);
+        if (contentType is null)
+            return BadRequest(ApiResponse<object>.Fail("Format gambar tidak didukung (gunakan JPG, PNG, GIF, BMP, atau WEBP)."));
 
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        await conn.ExecuteAsync("UPDATE BARANG SET GAMBAR = @Img WHERE TRIM(KODE_BARANG) = @K",
-            new { Img = fileName, K = kode.Trim() });
+        int updated = await conn.ExecuteAsync(
+            "UPDATE BARANG SET GAMBAR = @Img WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+            new { Img = bytes, K = cleanKode });
+        if (updated == 0)
+            return NotFound(ApiResponse<object>.Fail("Barang tidak ditemukan."));
 
-        return Ok(ApiResponse<object>.Ok(new { KodeBarang = kode.Trim(), FileName = fileName }));
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            KodeBarang = cleanKode,
+            Bytes = bytes.Length,
+            ContentType = contentType,
+            ImageUrl = $"/api/master/items/{Uri.EscapeDataString(cleanKode)}/image"
+        }));
     }
 
     [HttpGet("items/{kode}/image")]
     [AllowAnonymous]
     public async Task<IActionResult> GetItemImage(string kode)
     {
+        string cleanKode = kode.Trim();
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var gbr = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(GAMBAR) FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = kode.Trim() });
-        string dir = Directory.Exists(_db.Settings.LokasiGbrProduk)
-            ? _db.Settings.LokasiGbrProduk
-            : Path.Combine(AppContext.BaseDirectory, "_image");
 
-        string candidate = !string.IsNullOrWhiteSpace(gbr) ? Path.Combine(dir, gbr) : Path.Combine(dir, "NoPic.JPG");
-        if (!System.IO.File.Exists(candidate))
-            candidate = Path.Combine(dir, "NoPic.JPG");
-        if (!System.IO.File.Exists(candidate))
-            return NotFound();
+        // Baca BARANG.GAMBAR sebagai BLOB binary mentah (tanpa TRIM agar tidak merusak data gambar)
+        var blob = await conn.ExecuteScalarAsync<byte[]?>(
+            "SELECT FIRST 1 GAMBAR FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+            new { K = cleanKode });
 
-        return PhysicalFile(candidate, "image/jpeg");
+        if (blob is { Length: > 0 })
+        {
+            var detected = DetectImageContentType(blob);
+            if (detected is not null)
+                return File(blob, detected);
+
+            // Kompatibilitas mundur jika baris lama berisi teks nama file
+            if (blob.Length <= 260)
+            {
+                var text = System.Text.Encoding.UTF8.GetString(blob).Trim('\0', ' ', '\r', '\n', '\t');
+                var safeName = Path.GetFileName(text);
+                if (!string.IsNullOrWhiteSpace(safeName))
+                {
+                    var legacyPath = FindImageFile(safeName);
+                    if (legacyPath is not null)
+                        return PhysicalFile(legacyPath, GetContentTypeByExtension(legacyPath));
+                }
+            }
+        }
+
+        // Fallback file di folder _image berdasarkan kode barang
+        foreach (var ext in new[] { ".jpg", ".jpeg", ".png", ".webp", ".bmp" })
+        {
+            var byCode = FindImageFile($"{cleanKode}{ext}");
+            if (byCode is not null)
+                return PhysicalFile(byCode, GetContentTypeByExtension(byCode));
+        }
+
+        var noPic = FindImageFile("NoPic.JPG") ?? FindImageFile("NoPic.jpg") ?? FindImageFile("nopic.png");
+        if (noPic is not null)
+            return PhysicalFile(noPic, GetContentTypeByExtension(noPic));
+
+        return NotFound();
     }
+
+    private string? FindImageFile(string fileName)
+    {
+        string[] candidateDirs =
+        [
+            _db.Settings.LokasiGbrProduk,
+            Path.Combine(AppContext.BaseDirectory, "_image"),
+            Path.Combine(Directory.GetCurrentDirectory(), "_image"),
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "_image"))
+        ];
+
+        foreach (var dir in candidateDirs)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+            var candidate = Path.Combine(dir, fileName);
+            if (System.IO.File.Exists(candidate))
+                return candidate;
+        }
+        return null;
+    }
+
+    private static string? DetectImageContentType(byte[] data)
+    {
+        if (data.Length >= 8 &&
+            data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+            data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
+            return "image/png";
+
+        if (data.Length >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+            return "image/jpeg";
+
+        if (data.Length >= 6 &&
+            data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x38)
+            return "image/gif";
+
+        if (data.Length >= 2 && data[0] == 0x42 && data[1] == 0x4D)
+            return "image/bmp";
+
+        if (data.Length >= 12 &&
+            data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 &&
+            data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50)
+            return "image/webp";
+
+        return null;
+    }
+
+    private static string GetContentTypeByExtension(string filePath) => Path.GetExtension(filePath).ToLowerInvariant() switch
+    {
+        ".png" => "image/png",
+        ".gif" => "image/gif",
+        ".bmp" => "image/bmp",
+        ".webp" => "image/webp",
+        _ => "image/jpeg"
+    };
 
     // ==================== PEMASOK (MN0067) ====================
     [HttpGet("suppliers")]
