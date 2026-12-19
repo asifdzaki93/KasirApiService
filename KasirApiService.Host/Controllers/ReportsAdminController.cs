@@ -57,6 +57,7 @@ public sealed class ReportsAdminController : ControllerBase
     [RequireMenu("MN0126")]
     public async Task<IActionResult> GetPosisiStok(
         [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null,
@@ -64,9 +65,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"posisi-stok|{divisi?.Trim()}";
+        var key = $"posisi-stok|{divisi?.Trim()}|{kelompok?.Trim()}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetPosisiStokReportAsync(divisi));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetPosisiStokReportAsync(divisi, kelompok));
         return RespondReport(ds, "posisi-stok", page, limit, sortBy, sortDir, format, "posisi_stok.csv");
     }
 
@@ -75,6 +76,8 @@ public sealed class ReportsAdminController : ControllerBase
     public async Task<IActionResult> GetProfitLoss(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null,
@@ -82,9 +85,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"profit-loss|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var key = $"profit-loss|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetProfitLossReportAsync(from, to));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetProfitLossReportAsync(from, to, divisi, kelompok));
         return RespondReport(ds, "profit-loss", page, limit, sortBy, sortDir, format, "laba_rugi_harian.csv");
     }
 
@@ -166,6 +169,7 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
         [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] string? q = null,
         [FromQuery] bool includeZeroSales = false,
         [FromQuery] int page = 1,
@@ -175,9 +179,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"sales-by-product|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{q?.Trim().ToUpperInvariant()}|{includeZeroSales}";
+        var key = $"sales-by-product|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}|{q?.Trim().ToUpperInvariant()}|{includeZeroSales}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetSalesByProductReportAsync(from, to, divisi, q, includeZeroSales, refresh));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetSalesByProductReportAsync(from, to, divisi, kelompok, q, includeZeroSales, refresh));
         return RespondReport(ds, "sales-by-product", page, limit, sortBy, sortDir, format, "penjualan_per_produk.csv");
     }
 
@@ -205,6 +209,8 @@ public sealed class ReportsAdminController : ControllerBase
     public async Task<IActionResult> GetTopItems(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null,
@@ -212,9 +218,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"top-items|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var key = $"top-items|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetTopItemsReportAsync(from, to));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetTopItemsReportAsync(from, to, divisi, kelompok));
         return RespondReport(ds, "top-items", page, limit, sortBy, sortDir, format, "barang_terlaris_qty.csv");
     }
 
@@ -223,6 +229,8 @@ public sealed class ReportsAdminController : ControllerBase
     public async Task<IActionResult> GetTopRevenue(
         [FromQuery] DateTime? from = null,
         [FromQuery] DateTime? to = null,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null,
@@ -230,9 +238,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"top-revenue|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}";
+        var key = $"top-revenue|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetTopRevenueReportAsync(from, to));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetTopRevenueReportAsync(from, to, divisi, kelompok));
         return RespondReport(ds, "top-revenue", page, limit, sortBy, sortDir, format, "barang_omzet_tertinggi.csv");
     }
 
@@ -240,6 +248,7 @@ public sealed class ReportsAdminController : ControllerBase
     [RequireMenu("MN0121")]
     public async Task<IActionResult> GetLowStock(
         [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null,
@@ -247,9 +256,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"low-stock|{divisi?.Trim()}";
+        var key = $"low-stock|{divisi?.Trim()}|{kelompok?.Trim()}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetLowStockReportAsync(divisi));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetLowStockReportAsync(divisi, kelompok));
         return RespondReport(ds, "low-stock", page, limit, sortBy, sortDir, format, "stok_minimum.csv");
     }
 
@@ -257,6 +266,7 @@ public sealed class ReportsAdminController : ControllerBase
     [RequireMenu("MN0120")]
     public async Task<IActionResult> GetOverStock(
         [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null,
@@ -264,9 +274,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"over-stock|{divisi?.Trim()}";
+        var key = $"over-stock|{divisi?.Trim()}|{kelompok?.Trim()}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetOverStockReportAsync(divisi));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetOverStockReportAsync(divisi, kelompok));
         return RespondReport(ds, "over-stock", page, limit, sortBy, sortDir, format, "over_stok.csv");
     }
 
@@ -274,6 +284,7 @@ public sealed class ReportsAdminController : ControllerBase
     [RequireMenu("MN0122")]
     public async Task<IActionResult> GetZeroStock(
         [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null,
@@ -281,9 +292,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"zero-stock|{divisi?.Trim()}";
+        var key = $"zero-stock|{divisi?.Trim()}|{kelompok?.Trim()}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetZeroStockReportAsync(divisi));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetZeroStockReportAsync(divisi, kelompok));
         return RespondReport(ds, "zero-stock", page, limit, sortBy, sortDir, format, "stok_kosong.csv");
     }
 
@@ -292,6 +303,7 @@ public sealed class ReportsAdminController : ControllerBase
     public async Task<IActionResult> GetDeadStock(
         [FromQuery] int days = 30,
         [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null,
@@ -299,9 +311,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"dead-stock|{Math.Abs(days)}|{divisi?.Trim()}";
+        var key = $"dead-stock|{Math.Abs(days)}|{divisi?.Trim()}|{kelompok?.Trim()}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetDeadStockReportAsync(days, divisi));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetDeadStockReportAsync(days, divisi, kelompok));
         return RespondReport(ds, "dead-stock", page, limit, sortBy, sortDir, format, $"dead_stock_{Math.Abs(days)}h.csv");
     }
 
@@ -309,6 +321,7 @@ public sealed class ReportsAdminController : ControllerBase
     [RequireMenu("MN0129")]
     public async Task<IActionResult> GetStockValuation(
         [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
         [FromQuery] int page = 1,
         [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null,
@@ -316,9 +329,9 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] bool refresh = false,
         [FromQuery] string? format = null)
     {
-        var key = $"stock-valuation|{divisi?.Trim()}";
+        var key = $"stock-valuation|{divisi?.Trim()}|{kelompok?.Trim()}";
         bool force = refresh || IsCsv(format) || (page <= 1 && string.IsNullOrWhiteSpace(sortBy));
-        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetStockValuationReportAsync(divisi));
+        var ds = await _reports.GetCachedOrComputeAsync(key, force, () => _reports.GetStockValuationReportAsync(divisi, kelompok));
         return RespondReport(ds, "stock-valuation", page, limit, sortBy, sortDir, format, "nilai_persediaan.csv");
     }
 
@@ -599,7 +612,7 @@ public sealed class ReportsAdminController : ControllerBase
 
         ("posisi-stok", "col1") => "KODE_BARANG",
         ("posisi-stok", "col2") => "NAMA_BARANG",
-        ("posisi-stok", "col3") => "NAMA_DIVISI",
+        ("posisi-stok", "col3") => "HRG_BELI",
         ("posisi-stok", "col4") => "STOK_AKHIR",
         ("posisi-stok", "col5") => "HRG_JUAL",
         ("posisi-stok", "status") => "STATUS_STOK",
@@ -643,14 +656,14 @@ public sealed class ReportsAdminController : ControllerBase
 
         ("top-items", "col1") or ("top-revenue", "col1") => "PERINGKAT",
         ("top-items", "col2") or ("top-revenue", "col2") => "NAMA_BARANG",
-        ("top-items", "col3") or ("top-revenue", "col3") => "NAMA_DIVISI",
+        ("top-items", "col3") or ("top-revenue", "col3") => "MARGIN_PERSEN",
         ("top-items", "col4") or ("top-revenue", "col4") => "QTY_TERJUAL",
         ("top-items", "col5") or ("top-revenue", "col5") => "TOTAL_OMZET",
         ("top-items", "col6") or ("top-revenue", "col6") => "LABA_KOTOR",
 
         ("low-stock", "col1") => "KODE_BARANG",
         ("low-stock", "col2") => "NAMA_BARANG",
-        ("low-stock", "col3") => "NAMA_DIVISI",
+        ("low-stock", "col3") => "NAMA_PEMASOK",
         ("low-stock", "col4") => "STOK_AKHIR",
         ("low-stock", "col5") => "REKOMENDASI_PO",
         ("low-stock", "col6") => "ESTIMASI_MODAL",
@@ -658,28 +671,28 @@ public sealed class ReportsAdminController : ControllerBase
 
         ("over-stock", "col1") => "KODE_BARANG",
         ("over-stock", "col2") => "NAMA_BARANG",
-        ("over-stock", "col3") => "NAMA_DIVISI",
+        ("over-stock", "col3") => "EST_SISA_HARI",
         ("over-stock", "col4") => "STOK_AKHIR",
         ("over-stock", "col5") => "KELEBIHAN_QTY",
         ("over-stock", "col6") => "NILAI_OVER_STOK",
 
         ("zero-stock", "col1") => "KODE_BARANG",
         ("zero-stock", "col2") => "NAMA_BARANG",
-        ("zero-stock", "col3") => "NAMA_DIVISI",
+        ("zero-stock", "col3") => "NAMA_PEMASOK",
         ("zero-stock", "col4") => "TGL_JUAL_AKHIR",
         ("zero-stock", "col5") => "STOK_AKHIR",
         ("zero-stock", "status") => "STATUS",
 
         ("dead-stock", "col1") => "KODE_BARANG",
         ("dead-stock", "col2") => "NAMA_BARANG",
-        ("dead-stock", "col3") => "NAMA_DIVISI",
+        ("dead-stock", "col3") => "HRG_BELI",
         ("dead-stock", "col4") => "TGL_JUAL_AKHIR",
         ("dead-stock", "col5") => "STOK_AKHIR",
         ("dead-stock", "col6") => "NILAI_MENGENDAP",
 
         ("stock-valuation", "col1") => "KODE_BARANG",
         ("stock-valuation", "col2") => "NAMA_BARANG",
-        ("stock-valuation", "col3") => "NAMA_DIVISI",
+        ("stock-valuation", "col3") => "PORSI_PERSEN",
         ("stock-valuation", "col4") => "STOK_AKHIR",
         ("stock-valuation", "col5") => "HRG_BELI",
         ("stock-valuation", "col6") => "NILAI_PERSEDIAAN",

@@ -364,6 +364,15 @@ public sealed record ReportBreakdownDto(
     string PercentText,
     double ProgressPercent);
 
+public sealed record ReportPieSliceDto(
+    string Key,
+    string Label,
+    decimal Value,
+    string ValueText,
+    string PercentText,
+    double Percent,
+    bool IsOther = false);
+
 public sealed class ReportSummaryMeta
 {
     public int Total { get; set; }
@@ -396,8 +405,10 @@ public sealed class ReportSummaryMeta
     public bool IsCurrencyChart { get; set; } = true;
     public string BreakdownTitle { get; set; } = string.Empty;
     public string Footnote { get; set; } = string.Empty;
+    public string CategoryPieTitle { get; set; } = string.Empty;
     public List<ReportChartPointDto> ChartPoints { get; set; } = [];
     public List<ReportBreakdownDto> Breakdowns { get; set; } = [];
+    public List<ReportPieSliceDto> CategoryPie { get; set; } = [];
 
     public ReportSummaryMeta CreatePageMeta(int page, int limit, int displayed) => new()
     {
@@ -431,8 +442,10 @@ public sealed class ReportSummaryMeta
         IsCurrencyChart = IsCurrencyChart,
         BreakdownTitle = BreakdownTitle,
         Footnote = Footnote,
+        CategoryPieTitle = CategoryPieTitle,
         ChartPoints = page == 1 ? ChartPoints : [],
-        Breakdowns = page == 1 ? Breakdowns : []
+        Breakdowns = page == 1 ? Breakdowns : [],
+        CategoryPie = page == 1 ? CategoryPie : []
     };
 }
 

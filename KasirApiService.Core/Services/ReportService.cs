@@ -111,6 +111,19 @@ public sealed class ReportService
             return KelompokMap.TryGetValue(k, out var nm) && !string.IsNullOrWhiteSpace(nm) ? nm : k;
         }
 
+        public string KelompokKey(string? kode)
+        {
+            var k = (kode ?? string.Empty).Trim();
+            return string.IsNullOrEmpty(k) ? "-" : k;
+        }
+
+        public string KelompokDisplayName(string? kode)
+        {
+            var k = (kode ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(k) || k == "-") return "Tanpa Kelompok";
+            return KelompokMap.TryGetValue(k, out var nm) && !string.IsNullOrWhiteSpace(nm) ? nm : k;
+        }
+
         public string PemasokName(string? kode)
         {
             var k = (kode ?? string.Empty).Trim();
@@ -125,13 +138,23 @@ public sealed class ReportService
             return BankMap.TryGetValue(k, out var nm) && !string.IsNullOrWhiteSpace(nm) ? nm : k;
         }
 
-        public IEnumerable<BarangMeta> ActiveItems(string? divisiFilter = null)
+        public static bool MatchesDivisi(string? itemDivisi, string? divFilter) =>
+            string.IsNullOrWhiteSpace(divFilter) ||
+            string.Equals((itemDivisi ?? string.Empty).Trim(), divFilter.Trim(), StringComparison.OrdinalIgnoreCase);
+
+        public static bool MatchesKelompok(string? itemKelompok, string? kelFilter)
         {
-            var div = string.IsNullOrWhiteSpace(divisiFilter) ? null : divisiFilter.Trim();
-            return BarangMap.Values.Where(b =>
-                b.Aktif == 1 &&
-                (div is null || string.Equals(b.DivisiKode, div, StringComparison.OrdinalIgnoreCase)));
+            if (string.IsNullOrWhiteSpace(kelFilter)) return true;
+            var f = kelFilter.Trim();
+            var k = (itemKelompok ?? string.Empty).Trim();
+            return f == "-" ? string.IsNullOrEmpty(k) : string.Equals(k, f, StringComparison.OrdinalIgnoreCase);
         }
+
+        public IEnumerable<BarangMeta> ActiveItems(string? divisiFilter = null, string? kelompokFilter = null) =>
+            BarangMap.Values.Where(b =>
+                b.Aktif == 1 &&
+                MatchesDivisi(b.DivisiKode, divisiFilter) &&
+                MatchesKelompok(b.KelompokKode, kelompokFilter));
     }
 
     private static async Task<MasterLookupCache> LoadMasterLookupsAsync(FbConnection conn, bool includeRefs = true)
@@ -257,6 +280,74 @@ public sealed class ReportService
                 Pct(pct),
                 Math.Clamp((double)pct, 0, 100));
         }).ToList();
+    }
+
+    private static List<ReportPieSliceDto> BuildCategoryPie(
+        IEnumerable<(string Key, string Label, decimal Value)> entries,
+        string valueMode = "currency",
+        int topCount = 7)
+    {
+        var ordered = entries
+            .Where(x => x.Value > 0)
+            .GroupBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(g => (Key: g.First().Key, Label: g.First().Label, Value: g.Sum(i => i.Value)))
+            .Where(x => x.Value > 0)
+            .OrderByDescending(x => x.Value)
+            .ToList();
+
+        decimal total = ordered.Sum(x => x.Value);
+        if (total <= 0) return [];
+
+        string FormatVal(decimal v) => valueMode switch
+        {
+            "unit" => $"{Num(v)} unit",
+            "sku" => $"{Num(v)} SKU",
+            _ => Rp(v)
+        };
+
+        var slices = new List<ReportPieSliceDto>();
+        foreach (var x in ordered.Take(topCount))
+        {
+            decimal pct = x.Value / total * 100m;
+            slices.Add(new ReportPieSliceDto(
+                x.Key,
+                x.Label,
+                x.Value,
+                FormatVal(x.Value),
+                Pct(pct),
+                Math.Round((double)pct, 2),
+                IsOther: false));
+        }
+
+        if (ordered.Count > topCount)
+        {
+            decimal rest = ordered.Skip(topCount).Sum(x => x.Value);
+            if (rest > 0)
+            {
+                decimal pct = rest / total * 100m;
+                slices.Add(new ReportPieSliceDto(
+                    "__OTHER__",
+                    $"Lainnya ({ordered.Count - topCount})",
+                    rest,
+                    FormatVal(rest),
+                    Pct(pct),
+                    Math.Round((double)pct, 2),
+                    IsOther: true));
+            }
+        }
+
+        return slices;
+    }
+
+    private static string BuildScopeLabel(MasterLookupCache master, string? divisi, string? kelompok)
+    {
+        var parts = new List<string>
+        {
+            string.IsNullOrWhiteSpace(divisi) ? "Semua Divisi" : master.DivisiName(divisi)
+        };
+        if (!string.IsNullOrWhiteSpace(kelompok))
+            parts.Add(master.KelompokDisplayName(kelompok));
+        return string.Join(" · ", parts);
     }
 
     // ==================== DASHBOARD & UTILITIES ====================
@@ -624,71 +715,150 @@ public sealed class ReportService
     // ==================== 13 ACCURATE REPORT DATASETS ====================
 
     // 1. Laba / Rugi Harian
-    public async Task<ReportDataset> GetProfitLossReportAsync(DateTime? from = null, DateTime? to = null)
+    public async Task<ReportDataset> GetProfitLossReportAsync(
+        DateTime? from = null,
+        DateTime? to = null,
+        string? divisi = null,
+        string? kelompok = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
 
         var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
         var master = await LoadMasterLookupsAsync(conn);
-
-        var headerRows = await conn.QueryAsync<dynamic>("""
-            SELECT CAST(TGL_TRANS AS DATE) AS TGL,
-                   COUNT(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN 1 END) AS JML_TX,
-                   COUNT(CASE WHEN UPPER(TRIM(KODE)) = 'TR' THEN 1 END) AS JML_RET,
-                   COALESCE(SUM(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN COALESCE(POTONGAN, 0) ELSE 0 END), 0) AS POTONGAN
-            FROM TRANS_JUAL
-            WHERE TGL_TRANS >= @From AND TGL_TRANS < @ToNext
-            GROUP BY 1
-            """, new { From = dFrom, ToNext = dToNext });
-
-        var detailRows = await conn.QueryAsync<dynamic>("""
-            SELECT CAST(TGL_JUAL AS DATE) AS TGL,
-                   COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1
-                       THEN (COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0)
-                       ELSE -((COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0))
-                   END), 0) AS NET_OMZET,
-                   COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1
-                       THEN COALESCE(QTY, 0) * COALESCE(HRG_BELI, 0)
-                       ELSE -(COALESCE(QTY, 0) * COALESCE(HRG_BELI, 0))
-                   END), 0) AS NET_HPP
-            FROM TRANS_JUAL_DETIL
-            WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
-            GROUP BY 1
-            """, new { From = dFrom, ToNext = dToNext });
-
-        // Top 6 Divisi breakdown on the same range
-        var itemTotals = await conn.QueryAsync<dynamic>("""
-            SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
-                   COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1
-                       THEN (COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0)
-                       ELSE -((COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0))
-                   END), 0) AS NET_OMZET
-            FROM TRANS_JUAL_DETIL
-            WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
-            GROUP BY 1
-            """, new { From = dFrom, ToNext = dToNext });
+        var divFilter = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim();
+        var kelFilter = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim();
+        bool isScoped = divFilter is not null || kelFilter is not null;
 
         var divTotals = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
-        foreach (var it in itemTotals)
-        {
-            string kb = Convert.ToString(it.KODE_BARANG)?.Trim() ?? string.Empty;
-            string divName = master.BarangMap.TryGetValue(kb, out var bm) ? master.DivisiName(bm.DivisiKode) : "Tanpa Divisi";
-            divTotals[divName] = divTotals.GetValueOrDefault(divName) + Convert.ToDecimal(it.NET_OMZET);
-        }
-
+        var kelTotals = new Dictionary<string, (string Label, decimal Omzet)>(StringComparer.OrdinalIgnoreCase);
         var map = new SortedDictionary<DateTime, (int Tx, int Ret, decimal Pot, decimal Omzet, decimal Hpp)>();
-        foreach (var h in headerRows)
+
+        if (!isScoped)
         {
-            DateTime dt = Convert.ToDateTime(h.TGL).Date;
-            map.TryGetValue(dt, out var cur);
-            map[dt] = (cur.Tx + Convert.ToInt32(h.JML_TX), cur.Ret + Convert.ToInt32(h.JML_RET), cur.Pot + Convert.ToDecimal(h.POTONGAN), cur.Omzet, cur.Hpp);
+            var headerRows = await conn.QueryAsync<dynamic>("""
+                SELECT CAST(TGL_TRANS AS DATE) AS TGL,
+                       COUNT(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN 1 END) AS JML_TX,
+                       COUNT(CASE WHEN UPPER(TRIM(KODE)) = 'TR' THEN 1 END) AS JML_RET,
+                       COALESCE(SUM(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN COALESCE(POTONGAN, 0) ELSE 0 END), 0) AS POTONGAN
+                FROM TRANS_JUAL
+                WHERE TGL_TRANS >= @From AND TGL_TRANS < @ToNext
+                GROUP BY 1
+                """, new { From = dFrom, ToNext = dToNext });
+
+            var detailRows = await conn.QueryAsync<dynamic>("""
+                SELECT CAST(TGL_JUAL AS DATE) AS TGL,
+                       COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1
+                           THEN (COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0)
+                           ELSE -((COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0))
+                       END), 0) AS NET_OMZET,
+                       COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1
+                           THEN COALESCE(QTY, 0) * COALESCE(HRG_BELI, 0)
+                           ELSE -(COALESCE(QTY, 0) * COALESCE(HRG_BELI, 0))
+                       END), 0) AS NET_HPP
+                FROM TRANS_JUAL_DETIL
+                WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
+                GROUP BY 1
+                """, new { From = dFrom, ToNext = dToNext });
+
+            var itemTotals = await conn.QueryAsync<dynamic>("""
+                SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
+                       COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1
+                           THEN (COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0)
+                           ELSE -((COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0))
+                       END), 0) AS NET_OMZET
+                FROM TRANS_JUAL_DETIL
+                WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
+                GROUP BY 1
+                """, new { From = dFrom, ToNext = dToNext });
+
+            foreach (var it in itemTotals)
+            {
+                string kb = Convert.ToString(it.KODE_BARANG)?.Trim() ?? string.Empty;
+                decimal netOmz = Convert.ToDecimal(it.NET_OMZET);
+                bool hasMeta = master.BarangMap.TryGetValue(kb, out var bm);
+                string divName = hasMeta ? master.DivisiName(bm!.DivisiKode) : "Tanpa Divisi";
+                divTotals[divName] = divTotals.GetValueOrDefault(divName) + netOmz;
+
+                string kelKey = hasMeta ? master.KelompokKey(bm!.KelompokKode) : "-";
+                string kelLabel = hasMeta ? master.KelompokDisplayName(bm!.KelompokKode) : "Tanpa Kelompok";
+                kelTotals.TryGetValue(kelKey, out var kc);
+                kelTotals[kelKey] = (kelLabel, kc.Omzet + netOmz);
+            }
+
+            foreach (var h in headerRows)
+            {
+                DateTime dt = Convert.ToDateTime(h.TGL).Date;
+                map.TryGetValue(dt, out var cur);
+                map[dt] = (cur.Tx + Convert.ToInt32(h.JML_TX), cur.Ret + Convert.ToInt32(h.JML_RET), cur.Pot + Convert.ToDecimal(h.POTONGAN), cur.Omzet, cur.Hpp);
+            }
+            foreach (var d in detailRows)
+            {
+                DateTime dt = Convert.ToDateTime(d.TGL).Date;
+                map.TryGetValue(dt, out var cur);
+                map[dt] = (cur.Tx, cur.Ret, cur.Pot, cur.Omzet + Convert.ToDecimal(d.NET_OMZET), cur.Hpp + Convert.ToDecimal(d.NET_HPP));
+            }
         }
-        foreach (var d in detailRows)
+        else
         {
-            DateTime dt = Convert.ToDateTime(d.TGL).Date;
-            map.TryGetValue(dt, out var cur);
-            map[dt] = (cur.Tx, cur.Ret, cur.Pot, cur.Omzet + Convert.ToDecimal(d.NET_OMZET), cur.Hpp + Convert.ToDecimal(d.NET_HPP));
+            var scopedRows = await conn.QueryAsync<dynamic>("""
+                SELECT CAST(TGL_JUAL AS DATE) AS TGL,
+                       TRIM(KODE_BARANG) AS KODE_BARANG,
+                       TRIM(NOTRANS) AS NOTRANS,
+                       COALESCE(TJUAL, 1) AS TJUAL,
+                       (COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0) AS OMZET,
+                       COALESCE(QTY, 0) * COALESCE(HRG_BELI, 0) AS HPP
+                FROM TRANS_JUAL_DETIL
+                WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
+                """, new { From = dFrom, ToNext = dToNext });
+
+            var txPerDay = new Dictionary<DateTime, HashSet<string>>();
+            var retPerDay = new Dictionary<DateTime, HashSet<string>>();
+
+            foreach (var r in scopedRows)
+            {
+                string kb = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
+                bool hasMeta = master.BarangMap.TryGetValue(kb, out var bm);
+                string divKode = hasMeta ? bm!.DivisiKode : string.Empty;
+                string kelKode = hasMeta ? bm!.KelompokKode : string.Empty;
+                if (!MasterLookupCache.MatchesDivisi(divKode, divFilter)) continue;
+
+                int tjual = Convert.ToInt32(r.TJUAL);
+                int sign = tjual == 1 ? 1 : -1;
+                decimal omzet = sign * Convert.ToDecimal(r.OMZET);
+                decimal hpp = sign * Convert.ToDecimal(r.HPP);
+
+                // Pie chart selalu memperlihatkan seluruh kelompok dalam divisi terpilih
+                string kelKey = hasMeta ? master.KelompokKey(kelKode) : "-";
+                string kelLabel = hasMeta ? master.KelompokDisplayName(kelKode) : "Tanpa Kelompok";
+                kelTotals.TryGetValue(kelKey, out var kc);
+                kelTotals[kelKey] = (kelLabel, kc.Omzet + omzet);
+
+                if (!MasterLookupCache.MatchesKelompok(kelKode, kelFilter)) continue;
+
+                string divName = hasMeta ? master.DivisiName(divKode) : "Tanpa Divisi";
+                divTotals[divName] = divTotals.GetValueOrDefault(divName) + omzet;
+
+                DateTime dt = Convert.ToDateTime(r.TGL).Date;
+                string nt = Convert.ToString(r.NOTRANS)?.Trim() ?? string.Empty;
+                map.TryGetValue(dt, out var cur);
+                map[dt] = (cur.Tx, cur.Ret, 0m, cur.Omzet + omzet, cur.Hpp + hpp);
+
+                if (!string.IsNullOrEmpty(nt))
+                {
+                    var target = tjual == 1 ? txPerDay : retPerDay;
+                    if (!target.TryGetValue(dt, out var set)) { set = new HashSet<string>(StringComparer.OrdinalIgnoreCase); target[dt] = set; }
+                    set.Add(nt);
+                }
+            }
+
+            foreach (var dt in map.Keys.ToList())
+            {
+                var cur = map[dt];
+                int tx = txPerDay.TryGetValue(dt, out var ts) ? ts.Count : 0;
+                int ret = retPerDay.TryGetValue(dt, out var rs) ? rs.Count : 0;
+                map[dt] = (tx, ret, 0m, cur.Omzet, cur.Hpp);
+            }
         }
 
         var rows = new List<Dictionary<string, object?>>();
@@ -738,7 +908,7 @@ public sealed class ReportService
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = "Laba / Rugi Harian",
-            Subtitle = $"Periode {FormatRange(dFrom, dTo)} · {Num(sumTx)} transaksi jual{(sumRet > 0 ? $", {Num(sumRet)} retur" : "")}",
+            Subtitle = $"Periode {FormatRange(dFrom, dTo)} · {BuildScopeLabel(master, divFilter, kelFilter)} · {Num(sumTx)} transaksi jual{(sumRet > 0 ? $", {Num(sumRet)} retur" : "")}",
             Kpi1Title = "Omzet Bersih",
             Kpi1Value = Rp(sumOmzet),
             Kpi1Sub = sumPotongan > 0 ? $"Setelah potongan nota {Rp(sumPotongan)}" : $"{Num(sumTx)} struk penjualan",
@@ -762,20 +932,34 @@ public sealed class ReportService
             ChartPoints = chart,
             BreakdownTitle = "Kontribusi Divisi Teratas",
             Breakdowns = BuildDivisionBreakdowns(divTotals.Select(x => (x.Key, x.Value, string.Empty)), 6, true),
-            Footnote = "Rumus: Omzet Bersih = (TS − TR − Potongan Nota). Laba Kotor = Omzet Bersih − HPP Bersih."
+            CategoryPieTitle = "Omzet per Kelompok Kategori",
+            CategoryPie = BuildCategoryPie(kelTotals.Select(x => (x.Key, x.Value.Label, x.Value.Omzet)), "currency"),
+            Footnote = isScoped
+                ? "Saat filter Divisi/Kelompok aktif, omzet & HPP dihitung dari baris produk yang sesuai tanpa potongan nota header."
+                : "Rumus: Omzet Bersih = (TS − TR − Potongan Nota). Laba Kotor = Omzet Bersih − HPP Bersih."
         };
 
         return new ReportDataset(rows, meta);
     }
 
     // 2. Posisi Stok
-    public async Task<ReportDataset> GetPosisiStokReportAsync(string? divisi = null)
+    public async Task<ReportDataset> GetPosisiStokReportAsync(string? divisi = null, string? kelompok = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
 
         var master = await LoadMasterLookupsAsync(conn);
-        var items = master.ActiveItems(divisi).OrderBy(b => b.Nama, StringComparer.OrdinalIgnoreCase).ToList();
+        var divScopeItems = master.ActiveItems(divisi, null).ToList();
+        var pieSource = new Dictionary<string, (string Label, decimal Qty)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in divScopeItems)
+        {
+            if (b.StokAkhir <= 0) continue;
+            string kk = master.KelompokKey(b.KelompokKode);
+            pieSource.TryGetValue(kk, out var pc);
+            pieSource[kk] = (master.KelompokDisplayName(b.KelompokKode), pc.Qty + b.StokAkhir);
+        }
+
+        var items = master.ActiveItems(divisi, kelompok).OrderBy(b => b.Nama, StringComparer.OrdinalIgnoreCase).ToList();
 
         int countAman = 0, countMelimpah = 0, countKritis = 0, countKosong = 0, countMinus = 0;
         decimal totalFisik = 0m;
@@ -818,7 +1002,6 @@ public sealed class ReportService
             });
         }
 
-        string divSubtitle = string.IsNullOrWhiteSpace(divisi) ? "Semua Divisi" : master.DivisiName(divisi);
         double sehatPct = items.Count > 0 ? (double)(countAman + countMelimpah) / items.Count * 100d : 0d;
 
         var meta = new ReportSummaryMeta
@@ -826,7 +1009,7 @@ public sealed class ReportService
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = "Posisi Stok",
-            Subtitle = $"Saldo stok barang aktif · {divSubtitle}",
+            Subtitle = $"Saldo stok barang aktif · {BuildScopeLabel(master, divisi, kelompok)}",
             Kpi1Title = "Total SKU Aktif",
             Kpi1Value = Num(items.Count),
             Kpi1Sub = $"{Num(countAman)} aman · {Num(countMelimpah)} melimpah",
@@ -843,6 +1026,8 @@ public sealed class ReportService
             Kpi4Sub = $"{Num(countKritis)} kritis · {Num(countKosong)} kosong ({Num(countMinus)} minus)",
             BreakdownTitle = "Distribusi Unit Fisik per Divisi",
             Breakdowns = BuildDivisionBreakdowns(divUnits.Select(x => (x.Key, x.Value.Qty, $"{Num(x.Value.Sku)} SKU")), 6, isCurrency: false),
+            CategoryPieTitle = "Unit Fisik per Kelompok Kategori",
+            CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Qty)), "unit"),
             Footnote = "Status Kritis khusus 0 < Stok ≤ Min (Min > 0). Habis = 0. Minus < 0."
         };
 
@@ -1297,19 +1482,21 @@ public sealed class ReportService
     }
 
     // 7. Barang Terlaris (Qty) & 8. Barang Omzet Tertinggi
-    public Task<ReportDataset> GetTopItemsReportAsync(DateTime? from = null, DateTime? to = null) =>
-        GetProductRankingReportAsync(from, to, byRevenue: false);
+    public Task<ReportDataset> GetTopItemsReportAsync(DateTime? from = null, DateTime? to = null, string? divisi = null, string? kelompok = null) =>
+        GetProductRankingReportAsync(from, to, byRevenue: false, divisi, kelompok);
 
-    public Task<ReportDataset> GetTopRevenueReportAsync(DateTime? from = null, DateTime? to = null) =>
-        GetProductRankingReportAsync(from, to, byRevenue: true);
+    public Task<ReportDataset> GetTopRevenueReportAsync(DateTime? from = null, DateTime? to = null, string? divisi = null, string? kelompok = null) =>
+        GetProductRankingReportAsync(from, to, byRevenue: true, divisi, kelompok);
 
-    private async Task<ReportDataset> GetProductRankingReportAsync(DateTime? from, DateTime? to, bool byRevenue)
+    private async Task<ReportDataset> GetProductRankingReportAsync(DateTime? from, DateTime? to, bool byRevenue, string? divisi = null, string? kelompok = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
 
         var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
         var master = await LoadMasterLookupsAsync(conn);
+        var divFilter = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim();
+        var kelFilter = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim();
 
         var raw = await conn.QueryAsync<dynamic>("""
             SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
@@ -1340,18 +1527,25 @@ public sealed class ReportService
             .Select(kv =>
             {
                 bool hasMeta = master.BarangMap.TryGetValue(kv.Key, out var bm);
+                decimal laba = kv.Value.Omzet - kv.Value.Hpp;
+                decimal margin = kv.Value.Omzet > 0 ? Math.Round(laba / kv.Value.Omzet * 100m, 1) : 0m;
                 return new
                 {
                     Kode = kv.Key,
                     Nama = hasMeta ? bm!.Nama : kv.Key,
+                    DivKode = hasMeta ? bm!.DivisiKode : string.Empty,
+                    KelKode = hasMeta ? bm!.KelompokKode : string.Empty,
                     Divisi = hasMeta ? master.DivisiName(bm!.DivisiKode) : "Tanpa Divisi",
                     Satuan = hasMeta ? bm!.Satuan : "PCS",
                     StokAkhir = hasMeta ? bm!.StokAkhir : 0m,
                     Qty = kv.Value.Qty,
                     Omzet = kv.Value.Omzet,
-                    Laba = kv.Value.Omzet - kv.Value.Hpp
+                    Laba = laba,
+                    Margin = margin
                 };
             })
+            .Where(x => MasterLookupCache.MatchesDivisi(x.DivKode, divFilter))
+            .Where(x => MasterLookupCache.MatchesKelompok(x.KelKode, kelFilter))
             .ToList();
 
         list = byRevenue
@@ -1378,6 +1572,7 @@ public sealed class ReportService
                     ["QTY_TERJUAL"] = x.Qty,
                     ["TOTAL_OMZET"] = x.Omzet,
                     ["LABA_KOTOR"] = x.Laba,
+                    ["MARGIN_PERSEN"] = x.Margin,
                     ["STOK_AKHIR"] = x.StokAkhir
                 });
             }
@@ -1392,7 +1587,8 @@ public sealed class ReportService
                     ["SATUAN"] = x.Satuan,
                     ["QTY_TERJUAL"] = x.Qty,
                     ["TOTAL_OMZET"] = x.Omzet,
-                    ["LABA_KOTOR"] = x.Laba
+                    ["LABA_KOTOR"] = x.Laba,
+                    ["MARGIN_PERSEN"] = x.Margin
                 });
             }
         }
@@ -1405,7 +1601,7 @@ public sealed class ReportService
                 Total = rows.Count,
                 Displayed = rows.Count,
                 ReportTitle = "Barang Terlaris (Qty)",
-                Subtitle = $"Peringkat berdasarkan jumlah unit terjual bersih · {FormatRange(dFrom, dTo)}",
+                Subtitle = $"Peringkat berdasarkan jumlah unit terjual bersih · {FormatRange(dFrom, dTo)} · {BuildScopeLabel(master, divFilter, kelFilter)}",
                 Kpi1Title = "Total Unit Terjual",
                 Kpi1Value = $"{Num(totalQty)} unit",
                 Kpi1Sub = $"{Num(list.Count)} SKU terjual",
@@ -1443,7 +1639,7 @@ public sealed class ReportService
                 Total = rows.Count,
                 Displayed = rows.Count,
                 ReportTitle = "Barang Omzet Tertinggi",
-                Subtitle = $"Peringkat berdasarkan kontribusi omzet bersih · {FormatRange(dFrom, dTo)}",
+                Subtitle = $"Peringkat berdasarkan kontribusi omzet bersih · {FormatRange(dFrom, dTo)} · {BuildScopeLabel(master, divFilter, kelFilter)}",
                 Kpi1Title = "Total Omzet Produk",
                 Kpi1Value = Rp(totalOmzet),
                 Kpi1Sub = $"{Num(list.Count)} SKU berkontribusi",
@@ -1480,6 +1676,7 @@ public sealed class ReportService
         DateTime? from = null,
         DateTime? to = null,
         string? divisi = null,
+        string? kelompok = null,
         string? q = null,
         bool includeZeroSales = false,
         bool forceRefreshBase = false)
@@ -1490,7 +1687,27 @@ public sealed class ReportService
         var aggMap = baseSnapshot.AggMap;
 
         var divFilter = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim();
+        var kelFilter = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim();
         var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+
+        // Hitung Kontribusi Divisi & Pie Chart Kelompok dari seluruh produk bertransaksi dalam divisi terpilih
+        var divTotals = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        var kelTotals = new Dictionary<string, (string Label, decimal Omzet)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in aggMap)
+        {
+            if (kv.Value.OmzetBersih <= 0) continue;
+            bool hasMeta = master.BarangMap.TryGetValue(kv.Key, out var bm);
+            string divKode = hasMeta ? bm!.DivisiKode : string.Empty;
+            if (!MasterLookupCache.MatchesDivisi(divKode, divFilter)) continue;
+
+            string divNama = hasMeta ? master.DivisiName(divKode) : "Tanpa Divisi";
+            divTotals[divNama] = divTotals.GetValueOrDefault(divNama) + kv.Value.OmzetBersih;
+
+            string kelKey = hasMeta ? master.KelompokKey(bm!.KelompokKode) : "-";
+            string kelLabel = hasMeta ? master.KelompokDisplayName(bm!.KelompokKode) : "Tanpa Kelompok";
+            kelTotals.TryGetValue(kelKey, out var kc);
+            kelTotals[kelKey] = (kelLabel, kc.Omzet + kv.Value.OmzetBersih);
+        }
 
         var entries = new Dictionary<string, ProductSalesAgg>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in aggMap)
@@ -1498,7 +1715,7 @@ public sealed class ReportService
 
         if (includeZeroSales)
         {
-            foreach (var bm in master.ActiveItems(divFilter))
+            foreach (var bm in master.ActiveItems(divFilter, kelFilter))
             {
                 if (!entries.ContainsKey(bm.Kode))
                     entries[bm.Kode] = new ProductSalesAgg(0m, 0m, 0m, 0m, 0m, 0);
@@ -1510,6 +1727,7 @@ public sealed class ReportService
             {
                 bool hasMeta = master.BarangMap.TryGetValue(kv.Key, out var bm);
                 string divKode = hasMeta ? bm!.DivisiKode : string.Empty;
+                string kelKode = hasMeta ? bm!.KelompokKode : string.Empty;
                 string barcode = hasMeta ? bm!.Barcode : string.Empty;
                 string barcode2 = hasMeta ? bm!.Barcode2 : string.Empty;
                 string nama = hasMeta ? bm!.Nama : kv.Key;
@@ -1536,6 +1754,7 @@ public sealed class ReportService
                     Barcode2 = barcode2,
                     Nama = nama,
                     DivKode = divKode,
+                    KelKode = kelKode,
                     DivNama = divNama,
                     Satuan = satuan,
                     StokAkhir = stokAkhir,
@@ -1553,7 +1772,8 @@ public sealed class ReportService
                     Status = status
                 };
             })
-            .Where(x => divFilter is null || string.Equals(x.DivKode, divFilter, StringComparison.OrdinalIgnoreCase))
+            .Where(x => MasterLookupCache.MatchesDivisi(x.DivKode, divFilter))
+            .Where(x => MasterLookupCache.MatchesKelompok(x.KelKode, kelFilter))
             .Where(x => qFilter is null
                 || x.Kode.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
                 || x.Nama.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
@@ -1597,8 +1817,7 @@ public sealed class ReportService
             ["STATUS"] = x.Status
         }).ToList();
 
-        string divLabel = divFilter is null ? "Semua Divisi" : master.DivisiName(divFilter);
-        var subtitleParts = new List<string> { FormatRange(dFrom, dTo), divLabel };
+        var subtitleParts = new List<string> { FormatRange(dFrom, dTo), BuildScopeLabel(master, divFilter, kelFilter) };
         if (qFilter is not null) subtitleParts.Add($"Cari: \"{qFilter}\"");
         if (includeZeroSales) subtitleParts.Add("Termasuk 0 terjual");
 
@@ -1625,7 +1844,10 @@ public sealed class ReportService
                 ? $"{Num(skuTerjual)} terjual · {Num(skuZero)} kosong"
                 : $"{Num(totalTxBaris)} kemunculan nota",
             ChartPoints = [],
-            Breakdowns = [],
+            BreakdownTitle = "Kontribusi Divisi Teratas",
+            Breakdowns = BuildDivisionBreakdowns(divTotals.Select(x => (x.Key, x.Value, string.Empty)), 6, true),
+            CategoryPieTitle = "Omzet per Kelompok Kategori",
+            CategoryPie = BuildCategoryPie(kelTotals.Select(x => (x.Key, x.Value.Label, x.Value.Omzet)), "currency"),
             Footnote = "Klik baris produk untuk melihat rincian struk jual & retur. Data dihitung langsung dari TRANS_JUAL_DETIL (TS − TR)."
         };
 
@@ -1853,13 +2075,21 @@ public sealed class ReportService
     }
 
     // 9. Stok Minimum (0 < STOK_AKHIR <= STOK_MIN, STOK_MIN > 0)
-    public async Task<ReportDataset> GetLowStockReportAsync(string? divisi = null)
+    public async Task<ReportDataset> GetLowStockReportAsync(string? divisi = null, string? kelompok = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
 
         var master = await LoadMasterLookupsAsync(conn);
-        var items = master.ActiveItems(divisi)
+        var pieSource = new Dictionary<string, (string Label, decimal Sku)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in master.ActiveItems(divisi, null).Where(b => b.StokMin > 0 && b.StokAkhir > 0 && b.StokAkhir <= b.StokMin))
+        {
+            string kk = master.KelompokKey(b.KelompokKode);
+            pieSource.TryGetValue(kk, out var pc);
+            pieSource[kk] = (master.KelompokDisplayName(b.KelompokKode), pc.Sku + 1m);
+        }
+
+        var items = master.ActiveItems(divisi, kelompok)
             .Where(b => b.StokMin > 0 && b.StokAkhir > 0 && b.StokAkhir <= b.StokMin)
             .Select(b =>
             {
@@ -1873,6 +2103,7 @@ public sealed class ReportService
                     b.Kode,
                     b.Nama,
                     Divisi = master.DivisiName(b.DivisiKode),
+                    Pemasok = master.PemasokName(b.PemasokKode),
                     b.Satuan,
                     b.StokAkhir,
                     b.StokMin,
@@ -1897,6 +2128,7 @@ public sealed class ReportService
             ["KODE_BARANG"] = x.Kode,
             ["NAMA_BARANG"] = x.Nama,
             ["NAMA_DIVISI"] = x.Divisi,
+            ["NAMA_PEMASOK"] = x.Pemasok,
             ["SATUAN"] = x.Satuan,
             ["STOK_AKHIR"] = x.StokAkhir,
             ["STOK_MIN"] = x.StokMin,
@@ -1905,13 +2137,12 @@ public sealed class ReportService
             ["STATUS"] = x.Status
         }).ToList();
 
-        string divLabel = string.IsNullOrWhiteSpace(divisi) ? "Semua Divisi" : master.DivisiName(divisi);
         var meta = new ReportSummaryMeta
         {
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = "Stok Minimum",
-            Subtitle = $"Item aktif dengan saldo 0 < Stok ≤ Batas Min · {divLabel}",
+            Subtitle = $"Item aktif dengan saldo 0 < Stok ≤ Batas Min · {BuildScopeLabel(master, divisi, kelompok)}",
             Kpi1Title = "Total SKU Minimum",
             Kpi1Value = Num(items.Count),
             Kpi1Sub = "Tidak termasuk stok 0 / minus",
@@ -1926,6 +2157,8 @@ public sealed class ReportService
             Kpi4Sub = "Berdasarkan harga beli terakhir",
             BreakdownTitle = "Sebaran Stok Minimum per Divisi",
             Breakdowns = BuildDivisionBreakdowns(byDiv, 8, isCurrency: false),
+            CategoryPieTitle = "SKU Minimum per Kelompok Kategori",
+            CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Sku)), "sku"),
             Footnote = "Dipisahkan tegas dari laporan Stok Kosong (saldo ≤ 0) agar tidak tumpang tindih."
         };
 
@@ -1933,7 +2166,7 @@ public sealed class ReportService
     }
 
     // 10. Over Stok
-    public async Task<ReportDataset> GetOverStockReportAsync(string? divisi = null)
+    public async Task<ReportDataset> GetOverStockReportAsync(string? divisi = null, string? kelompok = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -1954,7 +2187,17 @@ public sealed class ReportService
             if (!string.IsNullOrEmpty(k)) sold30Map[k] = Convert.ToDecimal(sr.QTY);
         }
 
-        var items = master.ActiveItems(divisi)
+        var pieSource = new Dictionary<string, (string Label, decimal Nilai)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in master.ActiveItems(divisi, null).Where(b => b.StokMaks > 0 && b.StokAkhir > b.StokMaks))
+        {
+            decimal nilai = (b.StokAkhir - b.StokMaks) * b.HrgBeli;
+            if (nilai <= 0) continue;
+            string kk = master.KelompokKey(b.KelompokKode);
+            pieSource.TryGetValue(kk, out var pc);
+            pieSource[kk] = (master.KelompokDisplayName(b.KelompokKode), pc.Nilai + nilai);
+        }
+
+        var items = master.ActiveItems(divisi, kelompok)
             .Where(b => b.StokMaks > 0 && b.StokAkhir > b.StokMaks)
             .Select(b =>
             {
@@ -1996,13 +2239,12 @@ public sealed class ReportService
             ["NILAI_OVER_STOK"] = x.NilaiOver
         }).ToList();
 
-        string divLabel = string.IsNullOrWhiteSpace(divisi) ? "Semua Divisi" : master.DivisiName(divisi);
         var meta = new ReportSummaryMeta
         {
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = "Over Stok",
-            Subtitle = $"Item melebihi batas stok maksimum (STOK_MAKS > 0) · {divLabel}",
+            Subtitle = $"Item melebihi batas stok maksimum (STOK_MAKS > 0) · {BuildScopeLabel(master, divisi, kelompok)}",
             Kpi1Title = "Total SKU Over",
             Kpi1Value = Num(items.Count),
             Kpi1Sub = "Stok akhir > stok maks",
@@ -2017,6 +2259,8 @@ public sealed class ReportService
             Kpi4Sub = "Over stok tidak bergerak 30 hari",
             BreakdownTitle = "Nilai Over Stok per Divisi",
             Breakdowns = BuildDivisionBreakdowns(byDiv, 8, isCurrency: true),
+            CategoryPieTitle = "Nilai Over Stok per Kelompok",
+            CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Nilai)), "currency"),
             Footnote = "Estimasi sisa hari dihitung dari kecepatan penjualan 30 hari terakhir."
         };
 
@@ -2024,7 +2268,7 @@ public sealed class ReportService
     }
 
     // 11. Stok Kosong (STOK_AKHIR <= 0, termasuk Minus)
-    public async Task<ReportDataset> GetZeroStockReportAsync(string? divisi = null)
+    public async Task<ReportDataset> GetZeroStockReportAsync(string? divisi = null, string? kelompok = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -2033,7 +2277,15 @@ public sealed class ReportService
         var lastSoldMap = await LoadLastSoldDatesAsync(conn);
         var today = DateTime.Today;
 
-        var items = master.ActiveItems(divisi)
+        var pieSource = new Dictionary<string, (string Label, decimal Sku)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in master.ActiveItems(divisi, null).Where(b => b.StokAkhir <= 0))
+        {
+            string kk = master.KelompokKey(b.KelompokKode);
+            pieSource.TryGetValue(kk, out var pc);
+            pieSource[kk] = (master.KelompokDisplayName(b.KelompokKode), pc.Sku + 1m);
+        }
+
+        var items = master.ActiveItems(divisi, kelompok)
             .Where(b => b.StokAkhir <= 0)
             .Select(b =>
             {
@@ -2074,13 +2326,12 @@ public sealed class ReportService
             ["STATUS"] = x.Status
         }).ToList();
 
-        string divLabel = string.IsNullOrWhiteSpace(divisi) ? "Semua Divisi" : master.DivisiName(divisi);
         var meta = new ReportSummaryMeta
         {
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = "Stok Kosong",
-            Subtitle = $"Item aktif dengan saldo ≤ 0 · diurutkan dari yang terakhir terjual · {divLabel}",
+            Subtitle = $"Item aktif dengan saldo ≤ 0 · diurutkan dari yang terakhir terjual · {BuildScopeLabel(master, divisi, kelompok)}",
             Kpi1Title = "Total SKU Kosong",
             Kpi1Value = Num(items.Count),
             Kpi1Sub = "Saldo 0 dan saldo minus",
@@ -2095,6 +2346,8 @@ public sealed class ReportService
             Kpi4Sub = "Prioritas tinggi untuk restock",
             BreakdownTitle = "Sebaran Stok Kosong per Divisi",
             Breakdowns = BuildDivisionBreakdowns(byDiv, 8, isCurrency: false),
+            CategoryPieTitle = "SKU Kosong per Kelompok Kategori",
+            CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Sku)), "sku"),
             Footnote = "Tanggal terakhir terjual dihitung langsung dari riwayat transaksi TS di TRANS_JUAL_DETIL."
         };
 
@@ -2102,7 +2355,7 @@ public sealed class ReportService
     }
 
     // 12. Dead Stock (berdasarkan transaksi TS asli)
-    public async Task<ReportDataset> GetDeadStockReportAsync(int days = 30, string? divisi = null)
+    public async Task<ReportDataset> GetDeadStockReportAsync(int days = 30, string? divisi = null, string? kelompok = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -2114,7 +2367,18 @@ public sealed class ReportService
         var master = await LoadMasterLookupsAsync(conn);
         var lastSoldMap = await LoadLastSoldDatesAsync(conn);
 
-        var items = master.ActiveItems(divisi)
+        var pieSource = new Dictionary<string, (string Label, decimal Nilai)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in master.ActiveItems(divisi, null).Where(b => b.StokAkhir > 0))
+        {
+            if (lastSoldMap.TryGetValue(b.Kode, out var dt) && dt >= cutoff) continue;
+            decimal nilai = b.StokAkhir * b.HrgBeli;
+            if (nilai <= 0) continue;
+            string kk = master.KelompokKey(b.KelompokKode);
+            pieSource.TryGetValue(kk, out var pc);
+            pieSource[kk] = (master.KelompokDisplayName(b.KelompokKode), pc.Nilai + nilai);
+        }
+
+        var items = master.ActiveItems(divisi, kelompok)
             .Where(b => b.StokAkhir > 0)
             .Select(b =>
             {
@@ -2156,13 +2420,12 @@ public sealed class ReportService
             ["NILAI_MENGENDAP"] = x.NilaiMengendap
         }).ToList();
 
-        string divLabel = string.IsNullOrWhiteSpace(divisi) ? "Semua Divisi" : master.DivisiName(divisi);
         var meta = new ReportSummaryMeta
         {
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = $"Dead Stock (≥ {days} Hari)",
-            Subtitle = $"Barang bersaldo > 0 tanpa penjualan sejak {cutoff:dd MMM yyyy} · {divLabel}",
+            Subtitle = $"Barang bersaldo > 0 tanpa penjualan sejak {cutoff:dd MMM yyyy} · {BuildScopeLabel(master, divisi, kelompok)}",
             Kpi1Title = "SKU Dead Stock",
             Kpi1Value = Num(items.Count),
             Kpi1Sub = $"Tidak terjual ≥ {days} hari",
@@ -2177,6 +2440,8 @@ public sealed class ReportService
             Kpi4Sub = "Tidak ada transaksi TS tercatat",
             BreakdownTitle = "Modal Mengendap per Divisi",
             Breakdowns = BuildDivisionBreakdowns(byDiv, 8, isCurrency: true),
+            CategoryPieTitle = "Modal Mengendap per Kelompok",
+            CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Nilai)), "currency"),
             Footnote = "Tanggal jual terakhir dihitung langsung dari transaksi TS pada TRANS_JUAL_DETIL (bukan kolom cache TGL_JUAL_AKHIR)."
         };
 
@@ -2184,13 +2449,23 @@ public sealed class ReportService
     }
 
     // 13. Nilai Persediaan (Harga Beli Terakhir)
-    public async Task<ReportDataset> GetStockValuationReportAsync(string? divisi = null)
+    public async Task<ReportDataset> GetStockValuationReportAsync(string? divisi = null, string? kelompok = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
 
         var master = await LoadMasterLookupsAsync(conn);
-        var items = master.ActiveItems(divisi)
+        var pieSource = new Dictionary<string, (string Label, decimal Nilai)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in master.ActiveItems(divisi, null).Where(b => b.StokAkhir > 0))
+        {
+            decimal nilai = b.StokAkhir * b.HrgBeli;
+            if (nilai <= 0) continue;
+            string kk = master.KelompokKey(b.KelompokKode);
+            pieSource.TryGetValue(kk, out var pc);
+            pieSource[kk] = (master.KelompokDisplayName(b.KelompokKode), pc.Nilai + nilai);
+        }
+
+        var items = master.ActiveItems(divisi, kelompok)
             .Where(b => b.StokAkhir > 0)
             .Select(b =>
             {
@@ -2238,13 +2513,12 @@ public sealed class ReportService
             };
         }).ToList();
 
-        string divLabel = string.IsNullOrWhiteSpace(divisi) ? "Semua Divisi" : master.DivisiName(divisi);
         var meta = new ReportSummaryMeta
         {
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = "Nilai Persediaan",
-            Subtitle = $"Valuasi stok fisik (> 0) berdasarkan Harga Beli Terakhir · {divLabel}",
+            Subtitle = $"Valuasi stok fisik (> 0) berdasarkan Harga Beli Terakhir · {BuildScopeLabel(master, divisi, kelompok)}",
             Kpi1Title = "Total Nilai Persediaan",
             Kpi1Value = Rp(totalModal),
             Kpi1Sub = "Stok fisik × HRG_BELI terakhir",
@@ -2261,6 +2535,8 @@ public sealed class ReportService
             Kpi4Sub = $"{Num(totalUnit)} unit fisik",
             BreakdownTitle = "Valuasi Persediaan per Divisi",
             Breakdowns = BuildDivisionBreakdowns(byDiv, 8, isCurrency: true),
+            CategoryPieTitle = "Nilai Persediaan per Kelompok",
+            CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Nilai)), "currency"),
             Footnote = "Valuasi dihitung berdasarkan Harga Beli Terakhir pada Master Barang (bukan FIFO) untuk menjaga akurasi terhadap data."
         };
 

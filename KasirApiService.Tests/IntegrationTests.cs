@@ -508,8 +508,8 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
 
         string today = DateTime.Today.ToString("yyyy-MM-dd");
 
-        // 1. Default excludes zero-sales item and computes accurate net qty / omzet / hpp / laba / margin
-        var defDoc = await (await _fx.Client.GetAsync($"/api/reports/sales-by-product?from={today}&to={today}")).Content.ReadFromJsonAsync<JsonElement>();
+        // 1. Default excludes zero-sales item and computes accurate net qty / omzet / hpp / laba / margin (refresh=true bypasses 90s base cache after new POS sale)
+        var defDoc = await (await _fx.Client.GetAsync($"/api/reports/sales-by-product?from={today}&to={today}&refresh=true")).Content.ReadFromJsonAsync<JsonElement>();
         Assert.True(defDoc.GetProperty("success").GetBoolean());
         var defRows = defDoc.GetProperty("data").EnumerateArray().ToList();
         var soldRow = defRows.FirstOrDefault(r => r.GetProperty("KODE_BARANG").GetString() == soldCode);
@@ -576,5 +576,112 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
 
         // Restore admin header for subsequent tests
         _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+    }
+
+    [Fact]
+    public async Task CategoryPie_And_GroupFilter_And_Col3Sorting_Work_Across_Reports()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
+        await using (var conn = new FbConnection(fb.BuildConnectionString()))
+        {
+            await conn.OpenAsync();
+            await conn.ExecuteAsync("UPDATE OR INSERT INTO DIVISI (KODE_DIVISI, NAMA_DIVISI) VALUES ('DPIE', 'Divisi Pie') MATCHING (KODE_DIVISI)");
+            await conn.ExecuteAsync("UPDATE OR INSERT INTO KELOMPOK (KODE_KELOMPOK, NAMA_KELOMPOK, KODE_DIVISI) VALUES ('KPIE1', 'Kelompok Satu', 'DPIE') MATCHING (KODE_KELOMPOK)");
+            await conn.ExecuteAsync("UPDATE OR INSERT INTO KELOMPOK (KODE_KELOMPOK, NAMA_KELOMPOK, KODE_DIVISI) VALUES ('KPIE2', 'Kelompok Dua', 'DPIE') MATCHING (KODE_KELOMPOK)");
+        }
+
+        const string item1 = "TEST-PIE-01";
+        const string item2 = "TEST-PIE-02";
+        const string itemZero = "TEST-PIE-ZERO";
+
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = item1, namaBarang = "Item Pie Satu", satuan = "PCS", divisi = "DPIE", kelompok = "KPIE1",
+            hrgBeli = 5000m, hrgJual = 10000m, stokMin = 10m, stokMaks = 15m
+        })).EnsureSuccessStatusCode();
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = item2, namaBarang = "Item Pie Dua", satuan = "PCS", divisi = "DPIE", kelompok = "KPIE2",
+            hrgBeli = 8000m, hrgJual = 12000m, stokMin = 2m, stokMaks = 5m
+        })).EnsureSuccessStatusCode();
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = itemZero, namaBarang = "Item Pie Zero", satuan = "PCS", divisi = "DPIE", kelompok = "KPIE1",
+            hrgBeli = 2000m, hrgJual = 4000m, stokMin = 2m, stokMaks = 10m
+        })).EnsureSuccessStatusCode();
+
+        // Receive stock: item1=5 (low-stock <= 10), item2=10 (over-stock > 5)
+        (await _fx.Client.PostAsJsonAsync("/api/purchasing/receipts", new
+        {
+            kodePemasok = "UMUM",
+            caraBayar = "Tunai",
+            items = new[]
+            {
+                new { kodeBarang = item1, qty = 5m, hargaBeli = 5000m, hargaJual = 10000m, diskon = 0m },
+                new { kodeBarang = item2, qty = 10m, hargaBeli = 8000m, hargaJual = 12000m, diskon = 0m }
+            }
+        })).EnsureSuccessStatusCode();
+
+        // Sell 2 of item1 (net stock 3, still low-stock) and 1 of item2 (net stock 9, still over-stock)
+        (await _fx.Client.PostAsJsonAsync("/api/pos/sales", new
+        {
+            caraBayar = "Tunai",
+            dibayar = 40000m,
+            items = new[]
+            {
+                new { kodeBarang = item1, qty = 2m },
+                new { kodeBarang = item2, qty = 1m }
+            }
+        })).EnsureSuccessStatusCode();
+
+        string today = DateTime.Today.ToString("yyyy-MM-dd");
+        string[] pieEndpoints =
+        [
+            $"/api/reports/profit-loss?from={today}&to={today}&divisi=DPIE",
+            "/api/reports/posisi-stok?divisi=DPIE",
+            $"/api/reports/sales-by-product?from={today}&to={today}&divisi=DPIE",
+            "/api/reports/low-stock?divisi=DPIE",
+            "/api/reports/over-stock?divisi=DPIE",
+            "/api/reports/zero-stock?divisi=DPIE",
+            "/api/reports/dead-stock?days=30&divisi=DPIE",
+            "/api/reports/stock-valuation?divisi=DPIE"
+        ];
+
+        foreach (var ep in pieEndpoints)
+        {
+            var resp = await _fx.Client.GetAsync(ep);
+            resp.EnsureSuccessStatusCode();
+            var doc = await resp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.True(doc.GetProperty("success").GetBoolean(), $"Failed: {ep}");
+            var pie = doc.GetProperty("meta").GetProperty("categoryPie").EnumerateArray().ToList();
+            Assert.True(pie.Count <= 8, $"Too many pie slices in {ep}: {pie.Count}");
+            Assert.All(pie, s => Assert.True(s.GetProperty("value").GetDecimal() > 0m, $"Zero/negative slice in {ep}"));
+        }
+
+        // Profit-loss scoped by divisi=DPIE & kelompok=KPIE1 still shows BOTH KPIE1 & KPIE2 in pie chart!
+        var plFiltered = await (await _fx.Client.GetAsync($"/api/reports/profit-loss?from={today}&to={today}&divisi=DPIE&kelompok=KPIE1")).Content.ReadFromJsonAsync<JsonElement>();
+        var plPieKeys = plFiltered.GetProperty("meta").GetProperty("categoryPie").EnumerateArray().Select(s => s.GetProperty("key").GetString()).ToList();
+        Assert.Contains("KPIE1", plPieKeys);
+        Assert.Contains("KPIE2", plPieKeys);
+        // KPI Omzet reflects ONLY KPIE1 (2 * 10000 = Rp 20.000)
+        Assert.Equal(20000m, plFiltered.GetProperty("data")[0].GetProperty("OMZET_BERSIH").GetDecimal());
+
+        // Top items filtered by kelompok=KPIE1 only contains item1 and includes MARGIN_PERSEN
+        var topFiltered = await (await _fx.Client.GetAsync($"/api/reports/top-items?from={today}&to={today}&divisi=DPIE&kelompok=KPIE1&sortBy=col3&sortDir=desc")).Content.ReadFromJsonAsync<JsonElement>();
+        var topRows = topFiltered.GetProperty("data").EnumerateArray().ToList();
+        Assert.Single(topRows);
+        Assert.Equal(item1, topRows[0].GetProperty("KODE_BARANG").GetString());
+        Assert.Equal(50m, topRows[0].GetProperty("MARGIN_PERSEN").GetDecimal());
+
+        // Verify replacement col3 sorting succeeds on stock reports
+        (await _fx.Client.GetAsync("/api/reports/posisi-stok?divisi=DPIE&sortBy=col3&sortDir=desc")).EnsureSuccessStatusCode();
+        (await _fx.Client.GetAsync("/api/reports/low-stock?divisi=DPIE&sortBy=col3&sortDir=asc")).EnsureSuccessStatusCode();
+        (await _fx.Client.GetAsync("/api/reports/over-stock?divisi=DPIE&sortBy=col3&sortDir=asc")).EnsureSuccessStatusCode();
+        (await _fx.Client.GetAsync("/api/reports/zero-stock?divisi=DPIE&sortBy=col3&sortDir=asc")).EnsureSuccessStatusCode();
+        (await _fx.Client.GetAsync("/api/reports/dead-stock?days=30&divisi=DPIE&sortBy=col3&sortDir=desc")).EnsureSuccessStatusCode();
+        (await _fx.Client.GetAsync("/api/reports/stock-valuation?divisi=DPIE&sortBy=col3&sortDir=desc")).EnsureSuccessStatusCode();
     }
 }
