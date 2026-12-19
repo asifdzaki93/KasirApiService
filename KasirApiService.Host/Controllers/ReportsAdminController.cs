@@ -52,214 +52,115 @@ public sealed class ReportsAdminController : ControllerBase
 
     [HttpGet("reports/posisi-stok")]
     [RequireMenu("MN0126")]
-    public async Task<IActionResult> GetPosisiStok([FromQuery] string? divisi = null, [FromQuery] string? format = null)
-    {
-        var rows = (await _reports.GetPosisiStokAsync(divisi)).ToList();
-        if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
-            return CsvFile(rows, "posisi_stok.csv");
-        return Ok(ApiResponse<object>.Ok(rows));
-    }
+    public async Task<IActionResult> GetPosisiStok(
+        [FromQuery] string? divisi = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetPosisiStokReportAsync(divisi), limit, format, "posisi_stok.csv");
 
     [HttpGet("reports/profit-loss")]
     [RequireMenu("MN0139")]
-    public async Task<IActionResult> GetProfitLoss([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null, [FromQuery] string? format = null)
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        var rows = (await conn.QueryAsync("""
-            SELECT TGL_TRANS,
-                   COUNT(DISTINCT NOTRANS) AS JML_TRANSAKSI,
-                   COALESCE(SUM(SUBTOTAL_BELI), 0) AS TOTAL_HPP,
-                   COALESCE(SUM(SUBTOTAL_JUAL), 0) AS TOTAL_PENJUALAN,
-                   COALESCE(SUM(LR), 0) AS LABA_RUGI
-            FROM VIEW_JUAL_DETIL
-            WHERE TGL_TRANS BETWEEN @From AND @To
-            GROUP BY TGL_TRANS
-            ORDER BY TGL_TRANS DESC
-            """, new { From = (from ?? DateTime.Today.AddDays(-30)).Date, To = (to ?? DateTime.Today).Date })).ToList();
-
-        if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
-            return CsvFile(rows, "laba_rugi.csv");
-        return Ok(ApiResponse<object>.Ok(rows));
-    }
+    public async Task<IActionResult> GetProfitLoss(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetProfitLossReportAsync(from, to), limit, format, "laba_rugi_harian.csv");
 
     [HttpGet("reports/sales-by-hour")]
     [RequireMenu("MN0086")]
-    public async Task<IActionResult> GetSalesByHour([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null)
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        var rows = await conn.QueryAsync("""
-            SELECT EXTRACT(HOUR FROM JAM_TRANS) AS JAM,
-                   COUNT(*) AS JML_TRANSAKSI,
-                   COALESCE(SUM(TOTAL_TRANS), 0) AS TOTAL_OMZET
-            FROM TRANS_JUAL
-            WHERE TGL_TRANS BETWEEN @From AND @To
-            GROUP BY EXTRACT(HOUR FROM JAM_TRANS)
-            ORDER BY JAM
-            """, new { From = (from ?? DateTime.Today).Date, To = (to ?? DateTime.Today).Date });
-        return Ok(ApiResponse<object>.Ok(rows));
-    }
+    public async Task<IActionResult> GetSalesByHour(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetSalesByHourReportAsync(from, to), limit, format, "penjualan_per_jam.csv");
 
     [HttpGet("reports/sales-by-division")]
     [RequireMenu("MN0085")]
-    public async Task<IActionResult> GetSalesByDivision([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null)
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        var itemTotals = (await conn.QueryAsync<(string KODE_BARANG, decimal TOTAL)>("""
-            SELECT TRIM(KODE_BARANG) AS KODE_BARANG, COALESCE(SUM(SUBTOTAL_JUAL), 0) AS TOTAL
-            FROM VIEW_JUAL_DETIL
-            WHERE TGL_TRANS BETWEEN @From AND @To
-            GROUP BY 1
-            """, new { From = (from ?? DateTime.Today.AddDays(-30)).Date, To = (to ?? DateTime.Today).Date })).ToList();
-
-        var itemDivMap = (await conn.QueryAsync<(string KODE_BARANG, string DIVISI)>("""
-            SELECT TRIM(KODE_BARANG) AS KODE_BARANG, COALESCE(TRIM(DIVISI), '-') AS DIVISI
-            FROM BARANG
-            """)).ToDictionary(x => x.KODE_BARANG, x => x.DIVISI, StringComparer.OrdinalIgnoreCase);
-
-        var divNameMap = (await conn.QueryAsync<(string KODE_DIVISI, string NAMA_DIVISI)>("""
-            SELECT TRIM(KODE_DIVISI) AS KODE_DIVISI, TRIM(NAMA_DIVISI) AS NAMA_DIVISI
-            FROM DIVISI
-            """)).ToDictionary(x => x.KODE_DIVISI, x => x.NAMA_DIVISI, StringComparer.OrdinalIgnoreCase);
-
-        var grouped = itemTotals
-            .GroupBy(x => itemDivMap.TryGetValue(x.KODE_BARANG ?? "", out var d) ? d : "-")
-            .Select(g => new
-            {
-                KODE_DIVISI = g.Key,
-                NAMA_DIVISI = divNameMap.TryGetValue(g.Key, out var nm) ? nm : g.Key,
-                TOTAL = g.Sum(x => x.TOTAL)
-            })
-            .OrderByDescending(x => x.TOTAL)
-            .ToList();
-
-        return Ok(ApiResponse<object>.Ok(grouped));
-    }
+    public async Task<IActionResult> GetSalesByDivision(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetSalesByDivisionReportAsync(from, to), limit, format, "penjualan_per_divisi.csv");
 
     [HttpGet("reports/sales-by-payment")]
     [RequireMenu("MN0090")]
-    public async Task<IActionResult> GetSalesByPayment([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null)
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        var rows = await conn.QueryAsync("""
-            SELECT CARA_BAYAR, COUNT(*) AS JML_TRANSAKSI, COALESCE(SUM(TOTAL_TRANS), 0) AS TOTAL
-            FROM TRANS_JUAL
-            WHERE TGL_TRANS BETWEEN @From AND @To
-            GROUP BY CARA_BAYAR
-            """, new { From = (from ?? DateTime.Today.AddDays(-30)).Date, To = (to ?? DateTime.Today).Date });
-        return Ok(ApiResponse<object>.Ok(rows));
-    }
+    public async Task<IActionResult> GetSalesByPayment(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetSalesByPaymentReportAsync(from, to), limit, format, "penjualan_per_cara_bayar.csv");
 
     [HttpGet("reports/sales-by-card")]
     [RequireMenu("MN0091")]
-    public async Task<IActionResult> GetSalesByCard([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null)
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        var rows = await conn.QueryAsync("""
-            SELECT * FROM VIEW_CARA_BAYAR
-            WHERE TGL_TRANS BETWEEN @From AND @To
-            ORDER BY TGL_TRANS DESC
-            """, new { From = (from ?? DateTime.Today.AddDays(-30)).Date, To = (to ?? DateTime.Today).Date });
-        return Ok(ApiResponse<object>.Ok(rows));
-    }
+    public async Task<IActionResult> GetSalesByCard(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetSalesByCardReportAsync(from, to), limit, format, "penjualan_per_kartu.csv");
 
     [HttpGet("reports/top-items")]
     [RequireMenu("MN0123")]
-    public async Task<IActionResult> GetTopItems([FromQuery] int limit = 20)
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync($"SELECT FIRST {Math.Clamp(limit, 1, 100)} * FROM VIEW_JML_JUAL ORDER BY JMLJUAL DESC")));
-    }
+    public async Task<IActionResult> GetTopItems(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetTopItemsReportAsync(from, to), limit, format, "barang_terlaris_qty.csv");
 
     [HttpGet("reports/top-revenue")]
     [RequireMenu("MN0124")]
-    public async Task<IActionResult> GetTopRevenue([FromQuery] int limit = 20)
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync($"SELECT FIRST {Math.Clamp(limit, 1, 100)} * FROM VIEW_JML_OMZET ORDER BY JML_OMZET DESC")));
-    }
+    public async Task<IActionResult> GetTopRevenue(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetTopRevenueReportAsync(from, to), limit, format, "barang_omzet_tertinggi.csv");
 
     [HttpGet("reports/low-stock")]
     [RequireMenu("MN0121")]
-    public async Task<IActionResult> GetLowStock()
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("""
-            SELECT TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(NAMA_BARANG) AS NAMA_BARANG,
-                   COALESCE(STOK_MIN, 0) AS STOK_MIN, COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR
-            FROM BARANG
-            WHERE AKTIF = 1 AND COALESCE(STOK_AKHIR, 0) <= COALESCE(STOK_MIN, 0)
-            ORDER BY STOK_AKHIR ASC
-            """)));
-    }
+    public async Task<IActionResult> GetLowStock(
+        [FromQuery] string? divisi = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetLowStockReportAsync(divisi), limit, format, "stok_minimum.csv");
 
     [HttpGet("reports/over-stock")]
     [RequireMenu("MN0120")]
-    public async Task<IActionResult> GetOverStock()
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("""
-            SELECT TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(NAMA_BARANG) AS NAMA_BARANG,
-                   COALESCE(STOK_MAKS, 0) AS STOK_MAKS, COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR
-            FROM BARANG
-            WHERE AKTIF = 1 AND COALESCE(STOK_MAKS, 0) > 0 AND COALESCE(STOK_AKHIR, 0) > COALESCE(STOK_MAKS, 0)
-            ORDER BY STOK_AKHIR DESC
-            """)));
-    }
+    public async Task<IActionResult> GetOverStock(
+        [FromQuery] string? divisi = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetOverStockReportAsync(divisi), limit, format, "over_stok.csv");
 
     [HttpGet("reports/zero-stock")]
     [RequireMenu("MN0122")]
-    public async Task<IActionResult> GetZeroStock()
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("""
-            SELECT TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(NAMA_BARANG) AS NAMA_BARANG, COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR
-            FROM BARANG WHERE AKTIF = 1 AND COALESCE(STOK_AKHIR, 0) <= 0 ORDER BY NAMA_BARANG
-            """)));
-    }
+    public async Task<IActionResult> GetZeroStock(
+        [FromQuery] string? divisi = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetZeroStockReportAsync(divisi), limit, format, "stok_kosong.csv");
 
     [HttpGet("reports/dead-stock")]
     [RequireMenu("MN0125")]
-    public async Task<IActionResult> GetDeadStock([FromQuery] int days = 30)
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        var cutoff = DateTime.Today.AddDays(-Math.Abs(days));
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("""
-            SELECT TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(NAMA_BARANG) AS NAMA_BARANG,
-                   COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR, TGL_JUAL_AKHIR
-            FROM BARANG
-            WHERE AKTIF = 1 AND COALESCE(STOK_AKHIR, 0) > 0
-              AND (TGL_JUAL_AKHIR IS NULL OR TGL_JUAL_AKHIR < @Cutoff)
-            ORDER BY NAMA_BARANG
-            """, new { Cutoff = cutoff })));
-    }
+    public async Task<IActionResult> GetDeadStock(
+        [FromQuery] int days = 30,
+        [FromQuery] string? divisi = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetDeadStockReportAsync(days, divisi), limit, format, $"dead_stock_{Math.Abs(days)}h.csv");
 
     [HttpGet("reports/stock-valuation")]
     [RequireMenu("MN0129")]
-    public async Task<IActionResult> GetStockValuation()
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("""
-            SELECT TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(NAMA_BARANG) AS NAMA_BARANG,
-                   COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
-                   COALESCE(HRG_BELI, 0) AS HRG_BELI,
-                   COALESCE(STOK_AKHIR, 0) * COALESCE(HRG_BELI, 0) AS NILAI_PERSEDIAAN
-            FROM BARANG
-            WHERE AKTIF = 1 AND COALESCE(STOK_AKHIR, 0) > 0
-            ORDER BY NILAI_PERSEDIAAN DESC
-            """)));
-    }
+    public async Task<IActionResult> GetStockValuation(
+        [FromQuery] string? divisi = null,
+        [FromQuery] int limit = 100,
+        [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetStockValuationReportAsync(divisi), limit, format, "nilai_persediaan.csv");
 
     [HttpGet("reports/returns/sales")]
     [RequireMenu("MN0095")]
@@ -275,12 +176,12 @@ public sealed class ReportsAdminController : ControllerBase
                 TGL_TRANS,
                 TRIM(NOREF) AS NOREF,
                 TRIM(NAMA_PELANGGAN) AS NAMA_PELANGGAN,
-                COALESCE(TOTAL_TRANS, 0) AS TOTAL_TRANS
+                COALESCE(TOTAL_TRANS, JML_BAYAR, 0) AS TOTAL_TRANS
             FROM TRANS_JUAL
             WHERE UPPER(TRIM(KODE)) = 'TR'
-              AND TGL_TRANS BETWEEN @From AND @To
+              AND TGL_TRANS >= @From AND TGL_TRANS < @ToNext
             ORDER BY TGL_TRANS DESC, NOTRANS DESC
-            """, new { From = dFrom, To = dTo });
+            """, new { From = dFrom, ToNext = dTo.AddDays(1) });
         return Ok(ApiResponse<object>.Ok(rows));
     }
 
@@ -470,19 +371,54 @@ public sealed class ReportsAdminController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { FileName = fileName, Bytes = new FileInfo(outPath).Length }));
     }
 
-    private FileContentResult CsvFile(IEnumerable<dynamic> rows, string fileName)
+    private IActionResult RespondReport(ReportDataset dataset, int limit, string? format, string csvFileName)
     {
-        var list = rows.ToList();
+        if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
+            return CsvFile(dataset.Rows, csvFileName);
+
+        int safeLimit = Math.Clamp(limit, 1, 5000);
+        var displayedRows = dataset.Rows.Take(safeLimit).ToList();
+        dataset.Meta.Displayed = displayedRows.Count;
+        return Ok(ApiResponse<object>.Ok(displayedRows, dataset.Meta));
+    }
+
+    private FileContentResult CsvFile(IReadOnlyList<Dictionary<string, object?>> rows, string fileName)
+    {
         var sb = new StringBuilder();
-        if (list.Count > 0 && list[0] is IDictionary<string, object> first)
+        if (rows.Count > 0)
         {
-            sb.AppendLine(string.Join(",", first.Keys));
-            foreach (var r in list)
+            var keys = rows[0].Keys.ToList();
+            sb.AppendLine(string.Join(",", keys.Select(CsvEscape)));
+            foreach (var r in rows)
             {
-                if (r is IDictionary<string, object> dict)
-                    sb.AppendLine(string.Join(",", dict.Values.Select(v => $"\"{Convert.ToString(v)?.Replace("\"", "\"\"")}\"")));
+                sb.AppendLine(string.Join(",", keys.Select(k =>
+                    CsvEscape(r.TryGetValue(k, out var val) ? val : null))));
             }
         }
-        return File(Encoding.UTF8.GetBytes(sb.ToString()), "text/csv", fileName);
+        else
+        {
+            sb.AppendLine("INFO");
+            sb.AppendLine("\"Tidak ada data untuk filter terpilih\"");
+        }
+
+        var preamble = Encoding.UTF8.GetPreamble();
+        var body = Encoding.UTF8.GetBytes(sb.ToString());
+        var bytes = new byte[preamble.Length + body.Length];
+        Buffer.BlockCopy(preamble, 0, bytes, 0, preamble.Length);
+        Buffer.BlockCopy(body, 0, bytes, preamble.Length, body.Length);
+        return File(bytes, "text/csv; charset=utf-8", fileName);
+    }
+
+    private static string CsvEscape(object? value)
+    {
+        if (value is null) return "\"\"";
+        var s = value switch
+        {
+            decimal d => d.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            double db => db.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            DateTime dt => dt.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+            _ => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty
+        };
+        return $"\"{s.Replace("\"", "\"\"")}\"";
     }
 }

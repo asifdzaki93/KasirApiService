@@ -45,7 +45,17 @@ public sealed class MasterController : ControllerBase
         };
         string dir = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase) ? "DESC" : "ASC";
 
-        var where = """
+        var st = string.IsNullOrWhiteSpace(stockStatus) ? "all" : stockStatus.Trim().ToLowerInvariant();
+        var stockClause = st switch
+        {
+            "low" => "AND COALESCE(STOK_MIN, 0) > 0 AND COALESCE(STOK_AKHIR, 0) > 0 AND COALESCE(STOK_AKHIR, 0) <= COALESCE(STOK_MIN, 0)",
+            "zero" => "AND COALESCE(STOK_AKHIR, 0) <= 0",
+            "over" => "AND COALESCE(STOK_MAKS, 0) > 0 AND COALESCE(STOK_AKHIR, 0) > COALESCE(STOK_MAKS, 0)",
+            "expiring" => "AND \"EXP\" IS NOT NULL AND \"EXP\" <= DATEADD(60 DAY TO CURRENT_DATE)",
+            _ => ""
+        };
+
+        var where = $"""
             (@Inc = 1 OR COALESCE(AKTIF, 1) = 1)
             AND (@Q IS NULL
                  OR UPPER(NAMA_BARANG) CONTAINING UPPER(@Q)
@@ -53,11 +63,7 @@ public sealed class MasterController : ControllerBase
                  OR UPPER(BARCODE) = UPPER(@Q))
             AND (@Div IS NULL OR TRIM(DIVISI) = @Div)
             AND (@Kel IS NULL OR TRIM(KELOMPOK) = @Kel)
-            AND (@St = 'all' OR @St IS NULL
-                 OR (@St = 'low' AND COALESCE(STOK_AKHIR, 0) <= COALESCE(STOK_MIN, 0))
-                 OR (@St = 'zero' AND COALESCE(STOK_AKHIR, 0) <= 0)
-                 OR (@St = 'over' AND COALESCE(STOK_MAKS, 0) > 0 AND COALESCE(STOK_AKHIR, 0) > COALESCE(STOK_MAKS, 0))
-                 OR (@St = 'expiring' AND "EXP" IS NOT NULL AND "EXP" <= DATEADD(60 DAY TO CURRENT_DATE)))
+            {stockClause}
             """;
 
         var param = new
@@ -65,8 +71,7 @@ public sealed class MasterController : ControllerBase
             Q = string.IsNullOrWhiteSpace(q) ? null : q.Trim(),
             Inc = includeInactive ? 1 : 0,
             Div = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim(),
-            Kel = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim(),
-            St = string.IsNullOrWhiteSpace(stockStatus) ? "all" : stockStatus.Trim().ToLowerInvariant()
+            Kel = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim()
         };
 
         int total = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM BARANG WHERE {where}", param);

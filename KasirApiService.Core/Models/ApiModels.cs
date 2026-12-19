@@ -350,3 +350,52 @@ public sealed class GiroRequest
     public string? NoRef { get; set; }
     public string? Keterangan { get; set; }
 }
+
+public sealed record ReportChartPointDto(
+    string Label,
+    decimal BarValue,
+    decimal LineValue);
+
+public sealed record ReportBreakdownDto(
+    string Name,
+    string Subtitle,
+    decimal Amount,
+    string AmountText,
+    string PercentText,
+    double ProgressPercent);
+
+public sealed class ReportSummaryMeta
+{
+    public int Total { get; set; }
+    public int Displayed { get; set; }
+    public string ReportTitle { get; set; } = string.Empty;
+    public string Subtitle { get; set; } = string.Empty;
+    public string Kpi1Title { get; set; } = string.Empty;
+    public string Kpi1Value { get; set; } = string.Empty;
+    public string Kpi1Sub { get; set; } = string.Empty;
+    public string Kpi2Title { get; set; } = string.Empty;
+    public string Kpi2Value { get; set; } = string.Empty;
+    public string Kpi2Sub { get; set; } = string.Empty;
+    public string Kpi3Title { get; set; } = string.Empty;
+    public string Kpi3Value { get; set; } = string.Empty;
+    public string Kpi3Sub { get; set; } = string.Empty;
+    public string Kpi4Title { get; set; } = string.Empty;
+    public string Kpi4Value { get; set; } = string.Empty;
+    public string Kpi4Sub { get; set; } = string.Empty;
+    public double Kpi3Progress { get; set; }
+    public bool ShowKpi3Progress { get; set; }
+    public string ChartTitle { get; set; } = string.Empty;
+    public string ChartSubtitle { get; set; } = string.Empty;
+    public string PrimarySeriesLabel { get; set; } = "Omzet";
+    public string SecondarySeriesLabel { get; set; } = "Laba";
+    public bool ShowLineSeries { get; set; } = true;
+    public bool IsCurrencyChart { get; set; } = true;
+    public string BreakdownTitle { get; set; } = string.Empty;
+    public string Footnote { get; set; } = string.Empty;
+    public List<ReportChartPointDto> ChartPoints { get; set; } = [];
+    public List<ReportBreakdownDto> Breakdowns { get; set; } = [];
+}
+
+public sealed record ReportDataset(
+    List<Dictionary<string, object?>> Rows,
+    ReportSummaryMeta Meta);

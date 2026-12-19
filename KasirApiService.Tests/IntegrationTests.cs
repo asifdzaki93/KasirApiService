@@ -22,7 +22,9 @@ public sealed class TempFdbFixture : IDisposable
     {
         Environment.SetEnvironmentVariable("KASIR_API_HEADLESS", "1");
 
-        var sourceDb = @"c:\Program Files (x86)\Software Kasir\_data\DATA.FDB";
+        var sourceDb = @"d:\Program Files (x86)\Software Kasir\_data\DATA.FDB";
+        if (!File.Exists(sourceDb))
+            sourceDb = @"c:\Program Files (x86)\Software Kasir\_data\DATA.FDB";
         TempDbPath = Path.Combine(Path.GetTempPath(), $"DATA_TEST_{Guid.NewGuid():N}.FDB");
         File.Copy(sourceDb, TempDbPath, overwrite: true);
 
@@ -272,7 +274,7 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
             })).EnsureSuccessStatusCode();
         }
 
-        var page1 = await (await _fx.Client.GetAsync("/api/master/items?q=TEST-PG-&page=1&limit=2&stockStatus=low&sortBy=kode&sortDir=asc")).Content.ReadFromJsonAsync<JsonElement>();
+        var page1 = await (await _fx.Client.GetAsync("/api/master/items?q=TEST-PG-&page=1&limit=2&stockStatus=zero&sortBy=kode&sortDir=asc")).Content.ReadFromJsonAsync<JsonElement>();
         Assert.True(page1.GetProperty("success").GetBoolean());
         Assert.Equal(2, page1.GetProperty("data").GetArrayLength());
         var meta1 = page1.GetProperty("meta");
@@ -280,8 +282,149 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         Assert.Equal(2, meta1.GetProperty("totalPages").GetInt32());
         Assert.True(meta1.GetProperty("hasMore").GetBoolean());
 
-        var page2 = await (await _fx.Client.GetAsync("/api/master/items?q=TEST-PG-&page=2&limit=2&stockStatus=low&sortBy=kode&sortDir=asc")).Content.ReadFromJsonAsync<JsonElement>();
+        var page2 = await (await _fx.Client.GetAsync("/api/master/items?q=TEST-PG-&page=2&limit=2&stockStatus=zero&sortBy=kode&sortDir=asc")).Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(2, page2.GetProperty("data").GetArrayLength());
         Assert.False(page2.GetProperty("meta").GetProperty("hasMore").GetBoolean());
+    }
+
+    [Fact]
+    public async Task All_13_Reports_Return_Accurate_Json_And_Csv()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        const string lowCode = "TEST-RPT-LOW";
+        const string zeroCode = "TEST-RPT-ZERO";
+        const string overCode = "TEST-RPT-OVER";
+
+        // Create 3 distinct items to test low-stock (0 < stok <= min), zero-stock (<= 0), and over-stock (> maks)
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = lowCode, namaBarang = "Produk Laporan Low", satuan = "PCS", divisi = "D1",
+            hrgBeli = 10000m, hrgJual = 15000m, stokMin = 10m, stokMaks = 30m
+        })).EnsureSuccessStatusCode();
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = zeroCode, namaBarang = "Produk Laporan Zero", satuan = "PCS", divisi = "D1",
+            hrgBeli = 5000m, hrgJual = 8000m, stokMin = 5m, stokMaks = 20m
+        })).EnsureSuccessStatusCode();
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = overCode, namaBarang = "Produk Laporan Over", satuan = "PCS", divisi = "D1",
+            hrgBeli = 2000m, hrgJual = 4000m, stokMin = 2m, stokMaks = 5m
+        })).EnsureSuccessStatusCode();
+
+        // Receive stock: lowCode=8, overCode=12
+        (await _fx.Client.PostAsJsonAsync("/api/purchasing/receipts", new
+        {
+            kodePemasok = "UMUM",
+            caraBayar = "Tunai",
+            items = new[]
+            {
+                new { kodeBarang = lowCode, qty = 8m, hargaBeli = 10000m, hargaJual = 15000m, diskon = 0m },
+                new { kodeBarang = overCode, qty = 12m, hargaBeli = 2000m, hargaJual = 4000m, diskon = 0m }
+            }
+        })).EnsureSuccessStatusCode();
+
+        // Sale 4 units of lowCode, then return 1 unit (net qty = 3, net stock = 5)
+        var saleResp = await (await _fx.Client.PostAsJsonAsync("/api/pos/sales", new
+        {
+            caraBayar = "Tunai",
+            dibayar = 60000m,
+            items = new[] { new { kodeBarang = lowCode, qty = 4m } }
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        string saleNo = saleResp.GetProperty("data").GetProperty("notrans").GetString()!;
+
+        (await _fx.Client.PostAsJsonAsync("/api/pos/returns", new
+        {
+            noRefPenjualan = saleNo,
+            items = new[] { new { kodeBarang = lowCode, qty = 1m } }
+        })).EnsureSuccessStatusCode();
+
+        // Insert a deterministic split Cash + QRIS transaction directly to verify payment & card decomposition
+        var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
+        await using (var conn = new FbConnection(fb.BuildConnectionString()))
+        {
+            await conn.OpenAsync();
+            await conn.ExecuteAsync("""
+                INSERT INTO TRANS_JUAL (
+                    NOTRANS, TGL_TRANS, JAM_TRANS, KODE_PELANGGAN, NAMA_PELANGGAN, KODE, CARA_BAYAR,
+                    TOTAL_TRANS, JML_BAYAR, NILAI_KARTU, KODE_BANK, JNS_KARTU, ADMIN_KARTU_NILAI, DIBAYAR, TOTALHRGBELI
+                ) VALUES (
+                    'TS_RPT_QRIS', CURRENT_DATE, CURRENT_TIME, 'Tunai', 'Tunai', 'TS', 'Tunai',
+                    50000, 20000, 30000, 'QRIS', 'Debet', 300, 20000, 30000
+                )
+                """);
+        }
+
+        string today = DateTime.Today.ToString("yyyy-MM-dd");
+        string[] endpoints =
+        [
+            $"/api/reports/profit-loss?from={today}&to={today}",
+            "/api/reports/posisi-stok",
+            $"/api/reports/sales-by-hour?from={today}&to={today}",
+            $"/api/reports/sales-by-division?from={today}&to={today}",
+            $"/api/reports/sales-by-payment?from={today}&to={today}",
+            $"/api/reports/sales-by-card?from={today}&to={today}",
+            $"/api/reports/top-items?from={today}&to={today}",
+            $"/api/reports/top-revenue?from={today}&to={today}",
+            "/api/reports/low-stock",
+            "/api/reports/over-stock",
+            "/api/reports/zero-stock",
+            "/api/reports/dead-stock?days=30",
+            "/api/reports/stock-valuation"
+        ];
+
+        foreach (var ep in endpoints)
+        {
+            var jsonResp = await _fx.Client.GetAsync(ep);
+            jsonResp.EnsureSuccessStatusCode();
+            var doc = await jsonResp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.True(doc.GetProperty("success").GetBoolean(), $"Report failed: {ep}");
+            Assert.True(doc.TryGetProperty("meta", out var meta), $"Missing meta: {ep}");
+            Assert.False(string.IsNullOrWhiteSpace(meta.GetProperty("reportTitle").GetString()), $"Empty reportTitle: {ep}");
+
+            var csvSep = ep.Contains('?') ? "&" : "?";
+            var csvResp = await _fx.Client.GetAsync($"{ep}{csvSep}format=csv");
+            csvResp.EnsureSuccessStatusCode();
+            Assert.Equal("text/csv", csvResp.Content.Headers.ContentType?.MediaType);
+            var csvBytes = await csvResp.Content.ReadAsByteArrayAsync();
+            Assert.True(csvBytes.Length >= 3 && csvBytes[0] == 0xEF && csvBytes[1] == 0xBB && csvBytes[2] == 0xBF, $"Missing UTF-8 BOM: {ep}");
+        }
+
+        // Verify profit-loss net-of-return math (Omzet - HPP == Laba)
+        var plDoc = await (await _fx.Client.GetAsync($"/api/reports/profit-loss?from={today}&to={today}")).Content.ReadFromJsonAsync<JsonElement>();
+        var plRow = plDoc.GetProperty("data")[0];
+        decimal omzet = plRow.GetProperty("OMZET_BERSIH").GetDecimal();
+        decimal hpp = plRow.GetProperty("TOTAL_HPP").GetDecimal();
+        decimal laba = plRow.GetProperty("LABA_KOTOR").GetDecimal();
+        Assert.Equal(omzet - hpp, laba);
+
+        // Verify top-items reports net qty = 3 for lowCode (4 sold - 1 returned)
+        var topDoc = await (await _fx.Client.GetAsync($"/api/reports/top-items?from={today}&to={today}")).Content.ReadFromJsonAsync<JsonElement>();
+        var lowTop = topDoc.GetProperty("data").EnumerateArray().FirstOrDefault(x => x.GetProperty("KODE_BARANG").GetString() == lowCode);
+        Assert.Equal(3m, lowTop.GetProperty("QTY_TERJUAL").GetDecimal());
+
+        // Verify sales-by-card contains QRIS and does NOT include pure cash
+        var cardDoc = await (await _fx.Client.GetAsync($"/api/reports/sales-by-card?from={today}&to={today}")).Content.ReadFromJsonAsync<JsonElement>();
+        var qrisRow = cardDoc.GetProperty("data").EnumerateArray().FirstOrDefault(x => x.GetProperty("JENIS_KARTU").GetString() == "QRIS");
+        Assert.Equal(30000m, qrisRow.GetProperty("TOTAL_NILAI").GetDecimal());
+
+        // Verify sales-by-payment decomposes QRIS separately from Cash
+        var payDoc = await (await _fx.Client.GetAsync($"/api/reports/sales-by-payment?from={today}&to={today}")).Content.ReadFromJsonAsync<JsonElement>();
+        var qrisPay = payDoc.GetProperty("data").EnumerateArray().FirstOrDefault(x => x.GetProperty("CARA_BAYAR").GetString() == "QRIS");
+        Assert.Equal(30000m, qrisPay.GetProperty("TOTAL").GetDecimal());
+
+        // Verify low-stock vs zero-stock are strictly disjoint
+        var lowDoc = await (await _fx.Client.GetAsync("/api/reports/low-stock")).Content.ReadFromJsonAsync<JsonElement>();
+        var zeroDoc = await (await _fx.Client.GetAsync("/api/reports/zero-stock")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Contains(lowDoc.GetProperty("data").EnumerateArray(), x => x.GetProperty("KODE_BARANG").GetString() == lowCode);
+        Assert.DoesNotContain(lowDoc.GetProperty("data").EnumerateArray(), x => x.GetProperty("KODE_BARANG").GetString() == zeroCode);
+        Assert.Contains(zeroDoc.GetProperty("data").EnumerateArray(), x => x.GetProperty("KODE_BARANG").GetString() == zeroCode);
+        Assert.DoesNotContain(zeroDoc.GetProperty("data").EnumerateArray(), x => x.GetProperty("KODE_BARANG").GetString() == lowCode);
+
+        // Verify over-stock contains overCode
+        var overDoc = await (await _fx.Client.GetAsync("/api/reports/over-stock")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Contains(overDoc.GetProperty("data").EnumerateArray(), x => x.GetProperty("KODE_BARANG").GetString() == overCode);
     }
 }
