@@ -9,7 +9,7 @@ namespace KasirApiService.Host.Services;
 
 public sealed class ApiSelfUpdaterService : BackgroundService
 {
-    private const string DefaultReleaseApiUrl = "https://api.github.com/repos/gentongduit96-ops/KasirApiService/releases/latest";
+    private const string DefaultReleaseApiUrl = "https://api.github.com/repos/asifdzaki93/KasirApiService/releases/latest";
     private readonly IConfiguration _config;
     private readonly ApiSettings _apiSettings;
     private readonly IHostApplicationLifetime _lifetime;
