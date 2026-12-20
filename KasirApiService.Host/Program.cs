@@ -4,6 +4,7 @@ using KasirApiService.Core.Config;
 using KasirApiService.Core.Data;
 using KasirApiService.Core.Services;
 using KasirApiService.Host.Security;
+using KasirApiService.Host.Services;
 using KasirApiService.Host.Tray;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.ResponseCompression;
@@ -59,6 +60,10 @@ public partial class Program
         builder.Services.AddSingleton<IFirebirdDbFactory, FirebirdDbFactory>();
         builder.Services.AddSingleton<MasterCatalogService>();
         builder.Services.AddSingleton<JwtAuthService>();
+        builder.Services.AddSingleton<CloudflareTunnelService>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<CloudflareTunnelService>());
+        builder.Services.AddSingleton<ApiSelfUpdaterService>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<ApiSelfUpdaterService>());
         builder.Services.AddScoped<AuthService>();
         builder.Services.AddScoped<PricingPromoService>();
         builder.Services.AddScoped<PosService>();
@@ -160,8 +165,10 @@ public partial class Program
         {
             app.StartAsync().GetAwaiter().GetResult();
             var dbFactory = app.Services.GetRequiredService<IFirebirdDbFactory>();
+            var updater = app.Services.GetRequiredService<ApiSelfUpdaterService>();
+            var tunnel = app.Services.GetRequiredService<CloudflareTunnelService>();
             ApplicationConfiguration.Initialize();
-            Application.Run(new TrayApplicationContext(apiSettings.Port, dbFactory, () => app.StopAsync()));
+            Application.Run(new TrayApplicationContext(apiSettings.Port, dbFactory, () => app.StopAsync(), () => updater.CheckAndApplyIfAvailableAsync(), tunnel));
         }
         else
         {

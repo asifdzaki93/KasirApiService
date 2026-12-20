@@ -8,4 +8,7 @@ publish/
 *.exe
 *.pdb
 TestResults/
+_releases/
+.wrangler/
+
 

@@ -1,0 +1,18 @@
+name = "simpos-tunnel-provisioner"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+BASE_DOMAIN = "sarungtambalan.my.id"
+
+# Opsional: aktifkan custom route setelah domain aktif di Cloudflare
+# routes = [
+#   { pattern = "provision.sarungtambalan.my.id/*", zone_name = "sarungtambalan.my.id" }
+# ]
+
+# WAJIB diset sebagai Worker Secret (jangan tulis nilai asli di file ini!):
+#   npx wrangler secret put CF_ACCOUNT_ID
+#   npx wrangler secret put CF_ZONE_ID
+#   npx wrangler secret put CF_API_TOKEN
+#   npx wrangler secret put PROVISION_KEY
+

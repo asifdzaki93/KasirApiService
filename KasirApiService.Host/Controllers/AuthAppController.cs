@@ -4,6 +4,7 @@ using KasirApiService.Core.Data;
 using KasirApiService.Core.Models;
 using KasirApiService.Core.Services;
 using KasirApiService.Host.Security;
+using KasirApiService.Host.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -64,7 +65,7 @@ public sealed class AuthAppController : ControllerBase
 
     [HttpGet("app/health")]
     [AllowAnonymous]
-    public async Task<IActionResult> Health()
+    public async Task<IActionResult> Health([FromServices] CloudflareTunnelService tunnel)
     {
         var (connected, ver, err) = await _db.PingAsync();
         if (!connected)
@@ -76,10 +77,23 @@ public sealed class AuthAppController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new
         {
             Status = "Healthy",
+            ApiVersion = typeof(AuthAppController).Assembly.GetName().Version?.ToString(3) ?? "1.0.0",
+            TunnelEnabled = tunnel.IsEnabled,
+            TunnelConnected = tunnel.IsConnected,
+            TunnelStatus = tunnel.StatusText,
+            PublicUrl = tunnel.PublicUrl,
             FirebirdVersion = ver,
             Database = _db.Settings.DatabaseLoc,
             ServerDate = serverDate
         }));
+    }
+
+    [HttpPost("app/check-update")]
+    [Authorize]
+    public async Task<IActionResult> CheckUpdate([FromServices] ApiSelfUpdaterService updater)
+    {
+        var msg = await updater.CheckAndApplyIfAvailableAsync();
+        return Ok(ApiResponse<object>.Ok(new { updater.CurrentVersion, Status = msg }));
     }
 
     [HttpGet("app/settings")]
