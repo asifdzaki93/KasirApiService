@@ -91,5 +91,99 @@ public sealed class AuthAppController : ControllerBase
         var seting = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM SETING");
         return Ok(ApiResponse<object>.Ok(seting));
     }
+
+    [HttpGet("app/loyalty-settings")]
+    [Authorize]
+    public async Task<IActionResult> GetLoyaltySettings()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var r = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+            SELECT FIRST 1
+                COALESCE(NILAI_POIN, 0) AS NILAI_POIN,
+                COALESCE(MIN_BELI_VOUCHER, 0) AS MIN_BELI_VOUCHER,
+                COALESCE(HADIAH_MEMBER, 0) AS HADIAH_MEMBER,
+                COALESCE(POIN_DARI_TOTALJUAL, 0) AS POIN_DARI_TOTALJUAL,
+                TRIM(COALESCE(OPERATOR, '>=')) AS OPERATOR,
+                COALESCE(NOMINAL, 0) AS NOMINAL,
+                COALESCE(POIN_BONUS, 0) AS POIN_BONUS,
+                COALESCE(AKTIF_LEVEL, 0) AS AKTIF_LEVEL,
+                COALESCE(HRGLEVELDGNPERSEN, 0) AS HRGLEVELDGNPERSEN,
+                COALESCE(IJIN_USER_UPDATE_DISKON, 0) AS IJIN_USER_UPDATE_DISKON,
+                COALESCE(AKTIF_PROMO, 0) AS AKTIF_PROMO,
+                COALESCE(PROMOVCR_AKTIF, 0) AS PROMOVCR_AKTIF,
+                COALESCE(PROMOVCR_MINTRANS, 0) AS PROMOVCR_MINTRANS,
+                COALESCE(PROMOVCR_NOMINAL, 0) AS PROMOVCR_NOMINAL,
+                COALESCE(PROMOVCR_MASA, 30) AS PROMOVCR_MASA
+            FROM SETING
+            """);
+        if (r is null)
+            return Ok(ApiResponse<LoyaltySettingsDto>.Ok(new LoyaltySettingsDto(0, 0, 0, 0, ">=", 0, 0, 0, 0, 0, 0, 0, 0, 0, 30)));
+
+        return Ok(ApiResponse<LoyaltySettingsDto>.Ok(new LoyaltySettingsDto(
+            NilaiPoin: Convert.ToDecimal(r.NILAI_POIN ?? 0m),
+            MinBeliVoucher: Convert.ToDecimal(r.MIN_BELI_VOUCHER ?? 0m),
+            HadiahMember: Convert.ToInt32(r.HADIAH_MEMBER ?? 0),
+            PoinDariTotalJual: Convert.ToInt32(r.POIN_DARI_TOTALJUAL ?? 0),
+            OperatorPoin: string.IsNullOrWhiteSpace(Convert.ToString(r.OPERATOR)) ? ">=" : Convert.ToString(r.OPERATOR)!.Trim(),
+            NominalPoin: Convert.ToDecimal(r.NOMINAL ?? 0m),
+            PoinBonus: Convert.ToInt32(r.POIN_BONUS ?? 0),
+            AktifLevel: Convert.ToInt32(r.AKTIF_LEVEL ?? 0),
+            HrgLevelDgnPersen: Convert.ToInt32(r.HRGLEVELDGNPERSEN ?? 0),
+            IjinUserUpdateDiskon: Convert.ToInt32(r.IJIN_USER_UPDATE_DISKON ?? 0),
+            AktifPromo: Convert.ToInt32(r.AKTIF_PROMO ?? 0),
+            PromoVcrAktif: Convert.ToInt32(r.PROMOVCR_AKTIF ?? 0),
+            PromoVcrMinTrans: Convert.ToDecimal(r.PROMOVCR_MINTRANS ?? 0m),
+            PromoVcrNominal: Convert.ToDecimal(r.PROMOVCR_NOMINAL ?? 0m),
+            PromoVcrMasa: Convert.ToInt32(r.PROMOVCR_MASA ?? 30))));
+    }
+
+    [HttpPut("app/loyalty-settings")]
+    [Authorize]
+    public async Task<IActionResult> UpdateLoyaltySettings([FromBody] LoyaltySettingsDto req)
+    {
+        var userId = User.Identity?.Name ?? "API";
+        var op = string.IsNullOrWhiteSpace(req.OperatorPoin) ? ">=" : req.OperatorPoin.Trim();
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await conn.ExecuteAsync("""
+                UPDATE SETING SET
+                    NILAI_POIN = @NilaiPoin,
+                    MIN_BELI_VOUCHER = @MinBeliVoucher,
+                    HADIAH_MEMBER = @HadiahMember,
+                    POIN_DARI_TOTALJUAL = @PoinDariTotalJual,
+                    OPERATOR = @Op,
+                    NOMINAL = @NominalPoin,
+                    POIN_BONUS = @PoinBonus,
+                    AKTIF_LEVEL = @AktifLevel,
+                    HRGLEVELDGNPERSEN = @HrgLevelDgnPersen,
+                    IJIN_USER_UPDATE_DISKON = @IjinUserUpdateDiskon,
+                    AKTIF_PROMO = @AktifPromo,
+                    PROMOVCR_AKTIF = @PromoVcrAktif,
+                    PROMOVCR_MINTRANS = @PromoVcrMinTrans,
+                    PROMOVCR_NOMINAL = @PromoVcrNominal,
+                    PROMOVCR_MASA = @PromoVcrMasa
+                """, new
+            {
+                req.NilaiPoin,
+                req.MinBeliVoucher,
+                HadiahMember = req.HadiahMember != 0 ? 1 : 0,
+                PoinDariTotalJual = req.PoinDariTotalJual != 0 ? 1 : 0,
+                Op = op,
+                req.NominalPoin,
+                req.PoinBonus,
+                AktifLevel = req.AktifLevel != 0 ? 1 : 0,
+                HrgLevelDgnPersen = req.HrgLevelDgnPersen != 0 ? 1 : 0,
+                IjinUserUpdateDiskon = req.IjinUserUpdateDiskon != 0 ? 1 : 0,
+                AktifPromo = req.AktifPromo != 0 ? 1 : 0,
+                PromoVcrAktif = req.PromoVcrAktif != 0 ? 1 : 0,
+                req.PromoVcrMinTrans,
+                req.PromoVcrNominal,
+                PromoVcrMasa = Math.Max(1, req.PromoVcrMasa)
+            }, tx);
+            await UserLogService.WriteAsync(conn, tx, userId, "SETING", $"Update Pengaturan Loyalitas (1 Poin=Rp {req.NilaiPoin:N0}, {op} Rp {req.NominalPoin:N0} => +{req.PoinBonus} poin)", "Update");
+        });
+        return Ok(ApiResponse<LoyaltySettingsDto>.Ok(req));
+    }
 }
 

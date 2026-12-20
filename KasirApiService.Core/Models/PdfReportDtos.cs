@@ -60,3 +60,4 @@ public sealed record ReportPdfTableDto(
     IReadOnlyList<IReadOnlyList<string>> Rows,
     IReadOnlyList<string>? GrandTotalRow,
     string? Footnote);
+

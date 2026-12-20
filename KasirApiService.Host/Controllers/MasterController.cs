@@ -5,6 +5,7 @@ using KasirApiService.Core.Services;
 using KasirApiService.Host.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using QuestPDF.Fluent;
 
 namespace KasirApiService.Host.Controllers;
 
@@ -56,6 +57,9 @@ public sealed class MasterController : ControllerBase
         [FromQuery] bool includeInactive = false,
         [FromQuery] string? divisi = null,
         [FromQuery] string? kelompok = null,
+        [FromQuery] string? satuan = null,
+        [FromQuery] string? rak = null,
+        [FromQuery] string? pemasok = null,
         [FromQuery] string? jenis = null,
         [FromQuery] string? konsinyasi = null,
         [FromQuery] string? stockStatus = null,
@@ -64,8 +68,29 @@ public sealed class MasterController : ControllerBase
         [FromQuery] bool refresh = false)
     {
         var (rows, meta) = await _catalog.QueryItemsAsync(
-            q, limit, offset, page, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, sortBy, sortDir, refresh);
+            q, limit, offset, page, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, sortBy, sortDir, refresh, satuan, rak, pemasok);
         return Ok(ApiResponse<object>.Ok(rows, meta));
+    }
+
+    [HttpGet("items/all-filtered")]
+    public async Task<IActionResult> GetAllFilteredItems(
+        [FromQuery] string? q = null,
+        [FromQuery] bool includeInactive = false,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
+        [FromQuery] string? satuan = null,
+        [FromQuery] string? rak = null,
+        [FromQuery] string? pemasok = null,
+        [FromQuery] string? jenis = null,
+        [FromQuery] string? konsinyasi = null,
+        [FromQuery] string? stockStatus = null,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null,
+        [FromQuery] bool refresh = false)
+    {
+        var rows = await _catalog.QueryAllFilteredItemsAsync(
+            q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, sortBy, sortDir, refresh, satuan, rak, pemasok);
+        return Ok(ApiResponse<object>.Ok(rows, new { Total = rows.Count }));
     }
 
     [HttpGet("items/summary")]
@@ -74,14 +99,300 @@ public sealed class MasterController : ControllerBase
         [FromQuery] bool includeInactive = false,
         [FromQuery] string? divisi = null,
         [FromQuery] string? kelompok = null,
+        [FromQuery] string? satuan = null,
+        [FromQuery] string? rak = null,
+        [FromQuery] string? pemasok = null,
         [FromQuery] string? jenis = null,
         [FromQuery] string? konsinyasi = null,
         [FromQuery] string? stockStatus = null,
         [FromQuery] bool refresh = false)
     {
         var summary = await _catalog.GetSummaryAsync(
-            q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, refresh);
+            q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, refresh, satuan, rak, pemasok);
         return Ok(ApiResponse<ItemsSummaryResponse>.Ok(summary));
+    }
+
+    // ==================== BULK OPERATIONS & CETAK LABEL RETAIL (MN0066) ====================
+    [HttpPost("items/bulk-status")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> BulkUpdateItemStatus([FromBody] BulkItemStatusRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 barang."));
+
+        var userId = User.Identity?.Name ?? "API";
+        int aktifVal = req.Aktif ? 1 : 0;
+        var label = req.Aktif ? "Aktifkan Barang" : "Nonaktifkan Barang";
+
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int count = 0;
+            foreach (var kode in codes)
+            {
+                int updated = await conn.ExecuteAsync("""
+                    UPDATE BARANG
+                    SET AKTIF = @Aktif, TGLUPDATE = CURRENT_DATE, JAMUPDATE = CURRENT_TIME
+                    WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
+                    """, new { Aktif = aktifVal, K = kode }, tx);
+                if (updated > 0)
+                {
+                    count++;
+                    await UserLogService.WriteAsync(conn, tx, userId, kode, $"{label} : {kode}", "Update");
+                }
+            }
+            return count;
+        });
+
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected, Deactivated: req.Aktif ? 0 : affected)));
+    }
+
+    [HttpPost("items/bulk-attributes")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> BulkUpdateItemAttributes([FromBody] BulkItemAttributesRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 barang."));
+
+        var sets = new List<string>();
+        var p = new DynamicParameters();
+        var summaryParts = new List<string>();
+
+        if (req.Divisi is not null) { sets.Add("DIVISI = @Divisi"); p.Add("Divisi", req.Divisi.Trim()); summaryParts.Add($"Div={req.Divisi.Trim()}"); }
+        if (req.Kelompok is not null) { sets.Add("KELOMPOK = @Kelompok"); p.Add("Kelompok", req.Kelompok.Trim()); summaryParts.Add($"Kel={req.Kelompok.Trim()}"); }
+        if (req.KodeRak is not null) { sets.Add("KODE_RAK = @Rak"); p.Add("Rak", req.KodeRak.Trim()); summaryParts.Add($"Rak={req.KodeRak.Trim()}"); }
+        if (req.Pemasok is not null) { sets.Add("PEMASOK = @Pemasok"); p.Add("Pemasok", req.Pemasok.Trim()); summaryParts.Add($"Sup={req.Pemasok.Trim()}"); }
+        if (req.Satuan is not null) { sets.Add("SATUAN = @Satuan"); p.Add("Satuan", req.Satuan.Trim()); summaryParts.Add($"Sat={req.Satuan.Trim()}"); }
+        if (req.Jenis is not null)
+        {
+            var j = req.Jenis.Trim();
+            if (!ValidItemTypes.Contains(j))
+                return BadRequest(ApiResponse<object>.Fail($"Jenis barang tidak valid: {j}"));
+            sets.Add("JENIS = @Jenis"); p.Add("Jenis", j); summaryParts.Add($"Jns={j}");
+        }
+        if (req.Konsinyasi.HasValue) { sets.Add("KONSINYASI = @Konsi"); p.Add("Konsi", req.Konsinyasi.Value != 0 ? 1 : 0); summaryParts.Add($"Konsi={(req.Konsinyasi.Value != 0 ? 1 : 0)}"); }
+        if (req.CekFisik.HasValue) { sets.Add("CEKFISIK = @Cek"); p.Add("Cek", req.CekFisik.Value != 0 ? 1 : 0); summaryParts.Add($"Cek={(req.CekFisik.Value != 0 ? 1 : 0)}"); }
+        if (req.StPoin.HasValue) { sets.Add("STPOIN = @Poin"); p.Add("Poin", req.StPoin.Value != 0 ? 1 : 0); summaryParts.Add($"Poin={(req.StPoin.Value != 0 ? 1 : 0)}"); }
+        if (req.DptVoucher.HasValue) { sets.Add("DPT_VOUCHER = @Vch"); p.Add("Vch", req.DptVoucher.Value != 0 ? 1 : 0); summaryParts.Add($"Vch={(req.DptVoucher.Value != 0 ? 1 : 0)}"); }
+
+        if (sets.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 atribut yang ingin diubah."));
+
+        sets.Add("TGLUPDATE = CURRENT_DATE");
+        sets.Add("JAMUPDATE = CURRENT_TIME");
+        var setClause = string.Join(", ", sets);
+        var logSummary = string.Join(", ", summaryParts);
+        var userId = User.Identity?.Name ?? "API";
+
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int count = 0;
+            foreach (var kode in codes)
+            {
+                var itemParams = new DynamicParameters(p);
+                itemParams.Add("K", kode);
+                int updated = await conn.ExecuteAsync($"UPDATE BARANG SET {setClause} WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", itemParams, tx);
+                if (updated > 0)
+                {
+                    count++;
+                    await UserLogService.WriteAsync(conn, tx, userId, kode, $"Edit Atribut Massal {kode} : {logSummary}", "Update");
+                }
+            }
+            return count;
+        });
+
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected)));
+    }
+
+    [HttpPost("items/bulk-pricing")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> BulkUpdateItemPricing([FromBody] BulkItemPricingRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 barang."));
+
+        var validModes = new[] { "pct_jual", "rp_jual", "pct_beli", "set_margin" };
+        if (!validModes.Contains(req.Mode?.Trim().ToLowerInvariant()))
+            return BadRequest(ApiResponse<object>.Fail("Mode perubahan harga tidak valid."));
+
+        await using var readConn = _db.CreateConnection();
+        await readConn.OpenAsync();
+        var previews = new List<BulkPricingPreviewItem>();
+
+        foreach (var kode in codes)
+        {
+            var row = await readConn.QueryFirstOrDefaultAsync<dynamic>("""
+                SELECT FIRST 1 TRIM(KODE_BARANG) AS KODE_BARANG,
+                       TRIM(COALESCE(NAMA_BARANG, '')) AS NAMA_BARANG,
+                       COALESCE(HRG_BELI, 0) AS HRG_BELI,
+                       COALESCE(HRG_JUAL, 0) AS HRG_JUAL
+                FROM BARANG
+                WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
+                """, new { K = kode });
+            if (row is null) continue;
+
+            string kb = Convert.ToString(row.KODE_BARANG)?.Trim() ?? kode;
+            string nm = Convert.ToString(row.NAMA_BARANG)?.Trim() ?? kb;
+            decimal beli = Convert.ToDecimal(row.HRG_BELI);
+            decimal jual = Convert.ToDecimal(row.HRG_JUAL);
+            previews.Add(BulkPricingCalculator.Calculate(kb, nm, beli, jual, req.Mode!, req.Value, req.RoundingStep));
+        }
+
+        if (req.PreviewOnly)
+        {
+            return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(
+                Affected: previews.Count,
+                Preview: previews)));
+        }
+
+        var userId = User.Identity?.Name ?? "API";
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int count = 0;
+            foreach (var item in previews)
+            {
+                if (item.NewHrgJual == item.OldHrgJual) continue;
+                int updated = await conn.ExecuteAsync("""
+                    UPDATE BARANG
+                    SET HRG_JUAL = @NewJual,
+                        MARGIN = @NewMargin,
+                        TGLUPDATE = CURRENT_DATE,
+                        JAMUPDATE = CURRENT_TIME
+                    WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
+                    """, new { NewJual = item.NewHrgJual, NewMargin = item.NewMargin, K = item.KodeBarang }, tx);
+                if (updated > 0)
+                {
+                    count++;
+                    await UserLogService.WriteAsync(
+                        conn,
+                        tx,
+                        userId,
+                        item.KodeBarang,
+                        $"Edit Harga Massal {item.KodeBarang} : {item.OldHrgJual:N0} -> {item.NewHrgJual:N0} ({req.Mode})",
+                        "Update");
+                }
+            }
+            return count;
+        });
+
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(
+            Affected: affected,
+            Skipped: previews.Count - affected,
+            Preview: previews)));
+    }
+
+    [HttpPost("items/bulk-delete")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> BulkDeleteItems([FromBody] BulkDeleteRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 barang."));
+
+        var userId = User.Identity?.Name ?? "API";
+        var result = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int deleted = 0, deactivated = 0, skipped = 0;
+            var errors = new List<string>();
+            foreach (var kode in codes)
+            {
+                try
+                {
+                    int refJual = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_JUAL_DETIL WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", new { K = kode }, tx);
+                    int refBeli = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_BELI_DETIL WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", new { K = kode }, tx);
+
+                    if (refJual > 0 || refBeli > 0)
+                    {
+                        int upd = await conn.ExecuteAsync("""
+                            UPDATE BARANG SET AKTIF = 0, TGLUPDATE = CURRENT_DATE, JAMUPDATE = CURRENT_TIME
+                            WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
+                            """, new { K = kode }, tx);
+                        if (upd > 0)
+                        {
+                            deactivated++;
+                            await UserLogService.WriteAsync(conn, tx, userId, kode, $"Nonaktifkan Barang : {kode} (punya riwayat transaksi)", "Update");
+                        }
+                        else skipped++;
+                    }
+                    else
+                    {
+                        await conn.ExecuteAsync("DELETE FROM KONVERSI_SATUAN WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", new { K = kode }, tx);
+                        await conn.ExecuteAsync("DELETE FROM BARANG_GABUNGAN WHERE UPPER(TRIM(KODE_GABUNGAN)) = UPPER(@K) OR UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", new { K = kode }, tx);
+                        int del = await conn.ExecuteAsync("DELETE FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", new { K = kode }, tx);
+                        if (del > 0)
+                        {
+                            deleted++;
+                            await UserLogService.WriteAsync(conn, tx, userId, kode, $"Delete Barang : {kode}", "Delete");
+                        }
+                        else skipped++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add($"{kode}: {ex.Message}");
+                }
+            }
+            return new BulkOperationResult(Affected: deleted + deactivated, Deleted: deleted, Deactivated: deactivated, Skipped: skipped, Errors: errors.Count > 0 ? errors : null);
+        });
+
+        return Ok(ApiResponse<BulkOperationResult>.Ok(result));
+    }
+
+    [HttpPost("items/barcode-pdf")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> GenerateBarcodePdf([FromBody] BarcodePdfRequest req)
+    {
+        if (req.Items is null || req.Items.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 barang untuk dicetak."));
+
+        var (expanded, companyName) = await _catalog.GetLabelItemsAsync(req.Items);
+        if (expanded.Count == 0)
+            return NotFound(ApiResponse<object>.Fail("Data barang terpilih tidak ditemukan."));
+
+        // Otomatis pakai SETING.NAMA_PERUSAHAAN bila StoreName kosong atau masih default "TOKO"
+        var effectiveReq = (string.IsNullOrWhiteSpace(req.StoreName) || string.Equals(req.StoreName.Trim(), "TOKO", StringComparison.OrdinalIgnoreCase))
+            && !string.IsNullOrWhiteSpace(companyName)
+            ? req with { StoreName = companyName }
+            : req;
+
+        var doc = new BarcodeLabelPdfDocument(effectiveReq, expanded);
+        var pdfBytes = doc.GeneratePdf();
+        var prefix = effectiveReq.Template?.ToLowerInvariant() switch
+        {
+            "barcode_label" => "label_barcode",
+            "pricetag_promo" => "pricetag_promo",
+            "pricetag_compact" => "pricetag_ringkas",
+            _ => "pricetag_rak"
+        };
+        return File(pdfBytes, "application/pdf", $"{prefix}_{DateTime.Now:yyyyMMdd_HHmm}.pdf");
+    }
+
+    [HttpPost("items/export-pdf")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> ExportSelectedItemsPdf([FromBody] ItemsExportPdfRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 barang untuk diekspor."));
+
+        var rows = await _catalog.GetExportRowsAsync(codes);
+        if (rows.Count == 0)
+            return NotFound(ApiResponse<object>.Fail("Data barang terpilih tidak ditemukan."));
+
+        var doc = new SelectedItemsCatalogPdfDocument(req.Title ?? "Daftar Barang Terpilih", User.Identity?.Name ?? "Admin", rows);
+        var pdfBytes = doc.GeneratePdf();
+        return File(pdfBytes, "application/pdf", $"katalog_terpilih_{DateTime.Now:yyyyMMdd_HHmm}.pdf");
+    }
+
+    private static List<string> NormalizeCodes(IEnumerable<string>? raw)
+    {
+        if (raw is null) return [];
+        return raw.Select(c => c?.Trim() ?? string.Empty)
+                  .Where(c => !string.IsNullOrEmpty(c))
+                  .Distinct(StringComparer.OrdinalIgnoreCase)
+                  .ToList();
     }
 
     [HttpGet("items/next-plu")]
@@ -840,112 +1151,1293 @@ public sealed class MasterController : ControllerBase
     };
 
     // ==================== PEMASOK (MN0067) ====================
-    [HttpGet("suppliers")]
-    public async Task<IActionResult> GetSuppliers([FromQuery] string? q = null) =>
-        await QueryLookupAsync("SELECT PID, TRIM(KODE_PEMASOK) AS KODE_PEMASOK, TRIM(NAMA_PEMASOK) AS NAMA_PEMASOK, ALAMAT, KOTA, NO_TLP, NO_HP, EMAIL, AKTIF FROM PEMASOK WHERE (@Q IS NULL OR UPPER(NAMA_PEMASOK) CONTAINING UPPER(@Q)) ORDER BY NAMA_PEMASOK", q);
-
-    [HttpPost("suppliers")]
-    [RequireMenu("MN0067")]
-    public async Task<IActionResult> UpsertSupplier([FromBody] Dictionary<string, string?> body)
+    private async Task<List<SupplierListItemDto>> LoadSuppliersInternalAsync()
     {
-        string kode = (body.GetValueOrDefault("kodePemasok") ?? "").Trim();
-        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("kodePemasok wajib diisi."));
-        string nama = body.GetValueOrDefault("namaPemasok") ?? kode;
-        string alamat = body.GetValueOrDefault("alamat") ?? "";
-        string kota = body.GetValueOrDefault("kota") ?? "";
-        string hp = body.GetValueOrDefault("noHp") ?? "";
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var raw = (await conn.QueryAsync<dynamic>("""
+            SELECT PID,
+                   TRIM(COALESCE(KODE_PEMASOK, '')) AS KODE_PEMASOK,
+                   TRIM(COALESCE(NAMA_PEMASOK, '')) AS NAMA_PEMASOK,
+                   TRIM(COALESCE(ALAMAT, '')) AS ALAMAT,
+                   TRIM(COALESCE(KOTA, '')) AS KOTA,
+                   TRIM(COALESCE(NO_TLP, '')) AS NO_TLP,
+                   TRIM(COALESCE(NO_HP, '')) AS NO_HP,
+                   TRIM(COALESCE(EMAIL, '')) AS EMAIL,
+                   TGL_LAHIR,
+                   COALESCE(BATAS_KREDIT, 0) AS BATAS_KREDIT,
+                   COALESCE(AKTIF, 1) AS AKTIF
+            FROM PEMASOK
+            ORDER BY NAMA_PEMASOK
+            """)).ToList();
+
+        var skuCounts = (await conn.QueryAsync<dynamic>("""
+            SELECT UPPER(TRIM(COALESCE(PEMASOK, ''))) AS K, COUNT(*) AS CNT
+            FROM BARANG
+            WHERE COALESCE(AKTIF, 1) = 1 AND TRIM(COALESCE(PEMASOK, '')) <> ''
+            GROUP BY 1
+            """)).ToDictionary(r => (string)r.K, r => Convert.ToInt32(r.CNT), StringComparer.OrdinalIgnoreCase);
+
+        var txStats = (await conn.QueryAsync<dynamic>("""
+            SELECT UPPER(TRIM(COALESCE(KODE_PEMASOK, ''))) AS K,
+                   COUNT(*) AS PO_CNT,
+                   MAX(TGL_TRANS) AS LAST_DT,
+                   SUM(CASE WHEN COALESCE(STATUS_TERBAYAR, 1) = 0 AND COALESCE(TOTAL_KREDIT, 0) > COALESCE(JML_BAYAR, 0)
+                            THEN COALESCE(TOTAL_KREDIT, 0) - COALESCE(JML_BAYAR, 0) ELSE 0 END) AS SISA_HUTANG
+            FROM TRANS_BELI
+            WHERE TRIM(COALESCE(KODE_PEMASOK, '')) <> ''
+            GROUP BY 1
+            """)).ToDictionary(
+                r => (string)r.K,
+                r => (Po: Convert.ToInt32(r.PO_CNT), LastDt: r.LAST_DT is null or DBNull ? (DateTime?)null : Convert.ToDateTime(r.LAST_DT), Hutang: r.SISA_HUTANG is null or DBNull ? 0m : Convert.ToDecimal(r.SISA_HUTANG)),
+                StringComparer.OrdinalIgnoreCase);
+
+        var list = new List<SupplierListItemDto>(raw.Count);
+        foreach (var r in raw)
+        {
+            string k = Convert.ToString(r.KODE_PEMASOK)?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(k)) continue;
+            int sku = skuCounts.TryGetValue(k, out var sc) ? sc : 0;
+            var tx = txStats.TryGetValue(k, out var st) ? st : (Po: 0, LastDt: (DateTime?)null, Hutang: 0m);
+            list.Add(new SupplierListItemDto(
+                Pid: Convert.ToInt64(r.PID),
+                KodePemasok: k,
+                NamaPemasok: Convert.ToString(r.NAMA_PEMASOK)?.Trim() ?? k,
+                Alamat: Convert.ToString(r.ALAMAT)?.Trim() ?? string.Empty,
+                Kota: Convert.ToString(r.KOTA)?.Trim() ?? string.Empty,
+                NoTlp: Convert.ToString(r.NO_TLP)?.Trim() ?? string.Empty,
+                NoHp: Convert.ToString(r.NO_HP)?.Trim() ?? string.Empty,
+                Email: Convert.ToString(r.EMAIL)?.Trim() ?? string.Empty,
+                TglLahir: r.TGL_LAHIR is null or DBNull ? null : Convert.ToDateTime(r.TGL_LAHIR),
+                BatasKredit: r.BATAS_KREDIT is null or DBNull ? 0m : Convert.ToDecimal(r.BATAS_KREDIT),
+                Aktif: r.AKTIF is null or DBNull ? 1 : Convert.ToInt32(r.AKTIF),
+                SkuCount: sku,
+                TotalPoCount: tx.Po,
+                SisaHutang: tx.Hutang,
+                TglBeliAkhir: tx.LastDt));
+        }
+        return list;
+    }
+
+    [HttpGet("suppliers")]
+    public async Task<IActionResult> GetSuppliers(
+        [FromQuery] string? q = null,
+        [FromQuery] string? kota = null,
+        [FromQuery] string? status = null, // all | active | inactive
+        [FromQuery] string? debt = null,   // all | debt | clear | limit
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
+    {
+        var items = await LoadSuppliersInternalAsync();
+        IEnumerable<SupplierListItemDto> f = items;
+
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            var t = q.Trim();
+            f = f.Where(s =>
+                s.KodePemasok.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                s.NamaPemasok.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                s.Alamat.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                s.Kota.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                s.NoHp.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                s.NoTlp.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                s.Email.Contains(t, StringComparison.OrdinalIgnoreCase));
+        }
+        if (!string.IsNullOrWhiteSpace(kota))
+            f = f.Where(s => string.Equals(s.Kota, kota.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        f = (status?.Trim().ToLowerInvariant()) switch
+        {
+            "active" => f.Where(s => s.Aktif == 1),
+            "inactive" => f.Where(s => s.Aktif == 0),
+            _ => f
+        };
+
+        f = (debt?.Trim().ToLowerInvariant()) switch
+        {
+            "debt" => f.Where(s => s.SisaHutang > 0m),
+            "clear" => f.Where(s => s.SisaHutang <= 0m),
+            "limit" => f.Where(s => s.BatasKredit > 0m),
+            _ => f
+        };
+
+        bool desc = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase);
+        var sorted = (sortBy?.Trim().ToLowerInvariant()) switch
+        {
+            "kode" => desc ? f.OrderByDescending(s => s.KodePemasok, StringComparer.OrdinalIgnoreCase) : f.OrderBy(s => s.KodePemasok, StringComparer.OrdinalIgnoreCase),
+            "kota" => desc ? f.OrderByDescending(s => s.Kota, StringComparer.OrdinalIgnoreCase) : f.OrderBy(s => s.Kota, StringComparer.OrdinalIgnoreCase),
+            "limit" => desc ? f.OrderByDescending(s => s.BatasKredit) : f.OrderBy(s => s.BatasKredit),
+            "hutang" => desc ? f.OrderByDescending(s => s.SisaHutang) : f.OrderBy(s => s.SisaHutang),
+            "sku" => desc ? f.OrderByDescending(s => s.SkuCount) : f.OrderBy(s => s.SkuCount),
+            "status" => desc ? f.OrderByDescending(s => s.Aktif) : f.OrderBy(s => s.Aktif),
+            _ => desc ? f.OrderByDescending(s => s.NamaPemasok, StringComparer.OrdinalIgnoreCase) : f.OrderBy(s => s.NamaPemasok, StringComparer.OrdinalIgnoreCase)
+        };
+
+        return Ok(ApiResponse<List<SupplierListItemDto>>.Ok(sorted.ToList()));
+    }
+
+    [HttpGet("suppliers/summary")]
+    public async Task<IActionResult> GetSuppliersSummary()
+    {
+        var items = await LoadSuppliersInternalAsync();
+        var cities = items.Select(s => s.Kota).Where(c => !string.IsNullOrWhiteSpace(c)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(c => c).ToList();
+        return Ok(ApiResponse<SupplierSummaryDto>.Ok(new SupplierSummaryDto(
+            Total: items.Count,
+            Aktif: items.Count(s => s.Aktif == 1),
+            Nonaktif: items.Count(s => s.Aktif == 0),
+            WithDebt: items.Count(s => s.SisaHutang > 0m),
+            TotalHutang: items.Sum(s => s.SisaHutang),
+            TotalCreditLimit: items.Sum(s => s.BatasKredit),
+            DistinctCities: cities.Count,
+            TotalSkuSupplied: items.Sum(s => s.SkuCount),
+            Cities: cities)));
+    }
+
+    [HttpGet("suppliers/next-code")]
+    public async Task<IActionResult> GetNextSupplierCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var codes = await conn.QueryAsync<string>("SELECT TRIM(KODE_PEMASOK) FROM PEMASOK");
+        int maxNum = 0;
+        foreach (var c in codes)
+        {
+            if (string.IsNullOrWhiteSpace(c)) continue;
+            var s = c.Trim();
+            if (s.StartsWith("S", StringComparison.OrdinalIgnoreCase) && int.TryParse(s[1..], out int n) && n > maxNum)
+                maxNum = n;
+        }
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse($"S{maxNum + 1:D4}")));
+    }
+
+    [HttpGet("suppliers/{kode}")]
+    public async Task<IActionResult> GetSupplierDetail(string kode)
+    {
+        var all = await LoadSuppliersInternalAsync();
+        var profile = all.FirstOrDefault(s => string.Equals(s.KodePemasok, kode.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (profile is null) return NotFound(ApiResponse<object>.Fail("Pemasok tidak ditemukan."));
 
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        await conn.ExecuteAsync("""
-            UPDATE OR INSERT INTO PEMASOK (KODE_PEMASOK, NAMA_PEMASOK, ALAMAT, KOTA, NO_HP, AKTIF)
-            VALUES (@K, @Nm, @Alm, @Kt, @Hp, 1)
-            MATCHING (KODE_PEMASOK)
-            """, new { K = kode, Nm = nama, Alm = alamat, Kt = kota, Hp = hp });
-        _catalog.Invalidate();
-        return Ok(ApiResponse<object>.Ok(new { KodePemasok = kode }));
+        var recent = (await conn.QueryAsync<dynamic>("""
+            SELECT FIRST 5 TRIM(NOTRANS) AS NOTRANS, TGL_TRANS,
+                   TRIM(COALESCE(CARA_BAYAR, '')) AS CARA_BAYAR,
+                   COALESCE(JML_BAYAR, 0) AS JML_BAYAR,
+                   COALESCE(STATUS_TERBAYAR, 1) AS STATUS_TERBAYAR
+            FROM TRANS_BELI
+            WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)
+            ORDER BY TGL_TRANS DESC, TID DESC
+            """, new { K = profile.KodePemasok }))
+            .Select(r => new SupplierRecentTxDto(
+                Convert.ToString(r.NOTRANS)?.Trim() ?? "",
+                r.TGL_TRANS is null or DBNull ? null : Convert.ToDateTime(r.TGL_TRANS),
+                Convert.ToString(r.CARA_BAYAR)?.Trim() ?? "",
+                r.JML_BAYAR is null or DBNull ? 0m : Convert.ToDecimal(r.JML_BAYAR),
+                r.STATUS_TERBAYAR is null or DBNull ? 1 : Convert.ToInt32(r.STATUS_TERBAYAR)))
+            .ToList();
+
+        return Ok(ApiResponse<SupplierDetailDto>.Ok(new SupplierDetailDto(profile, recent)));
+    }
+
+    [HttpPost("suppliers")]
+    [RequireMenu("MN0067")]
+    public async Task<IActionResult> UpsertSupplier([FromBody] UpsertSupplierRequest req)
+    {
+        string kode = (req.KodePemasok ?? "").Trim();
+        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("Kode pemasok wajib diisi."));
+        string nama = string.IsNullOrWhiteSpace(req.NamaPemasok) ? kode : req.NamaPemasok.Trim();
+        var userId = User.Identity?.Name ?? "API";
+
+        bool isInsert = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var exists = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { K = kode }, tx) > 0;
+            if (exists)
+            {
+                await conn.ExecuteAsync("""
+                    UPDATE PEMASOK SET
+                        NAMA_PEMASOK = @Nm, ALAMAT = @Alm, KOTA = @Kt,
+                        NO_TLP = @Tlp, NO_HP = @Hp, EMAIL = @Email,
+                        TGL_LAHIR = @Lhr, BATAS_KREDIT = @Lim, AKTIF = @Aktif
+                    WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)
+                    """, new
+                {
+                    K = kode, Nm = nama, Alm = req.Alamat?.Trim() ?? "", Kt = req.Kota?.Trim() ?? "",
+                    Tlp = req.NoTlp?.Trim() ?? "", Hp = req.NoHp?.Trim() ?? "", Email = req.Email?.Trim() ?? "",
+                    Lhr = req.TglLahir?.Date, Lim = req.BatasKredit, Aktif = req.Aktif != 0 ? 1 : 0
+                }, tx);
+                await UserLogService.WriteAsync(conn, tx, userId, kode, $"Edit Pemasok : {kode} - {nama}", "Update");
+                return false;
+            }
+            else
+            {
+                await conn.ExecuteAsync("""
+                    INSERT INTO PEMASOK (PID, KODE_PEMASOK, NAMA_PEMASOK, ALAMAT, KOTA, NO_TLP, NO_HP, EMAIL, TGL_LAHIR, BATAS_KREDIT, AKTIF)
+                    VALUES (NULL, @K, @Nm, @Alm, @Kt, @Tlp, @Hp, @Email, @Lhr, @Lim, @Aktif)
+                    """, new
+                {
+                    K = kode, Nm = nama, Alm = req.Alamat?.Trim() ?? "", Kt = req.Kota?.Trim() ?? "",
+                    Tlp = req.NoTlp?.Trim() ?? "", Hp = req.NoHp?.Trim() ?? "", Email = req.Email?.Trim() ?? "",
+                    Lhr = req.TglLahir?.Date, Lim = req.BatasKredit, Aktif = req.Aktif != 0 ? 1 : 0
+                }, tx);
+                await UserLogService.WriteAsync(conn, tx, userId, kode, $"Add Data Pemasok : {kode}", "Insert");
+                return true;
+            }
+        });
+
+        return Ok(ApiResponse<object>.Ok(new { KodePemasok = kode, Inserted = isInsert }));
     }
 
     [HttpDelete("suppliers/{kode}")]
     [RequireMenu("MN0067")]
     public async Task<IActionResult> DeleteSupplier(string kode)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        var used = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_BELI WHERE TRIM(KODE_PEMASOK) = @K", new { K = kode.Trim() });
-        if (used > 0)
+        var k = kode.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        bool softDeleted = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            await conn.ExecuteAsync("UPDATE PEMASOK SET AKTIF = 0 WHERE TRIM(KODE_PEMASOK) = @K", new { K = kode.Trim() });
-            _catalog.Invalidate();
-            return Ok(ApiResponse<object>.Ok(new { SoftDeleted = true }));
-        }
-        await conn.ExecuteAsync("DELETE FROM PEMASOK WHERE TRIM(KODE_PEMASOK) = @K", new { K = kode.Trim() });
-        _catalog.Invalidate();
-        return Ok(ApiResponse<object>.Ok(new { SoftDeleted = false }));
+            var usedTx = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_BELI WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { K = k }, tx);
+            var usedBrg = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BARANG WHERE UPPER(TRIM(PEMASOK)) = UPPER(@K)", new { K = k }, tx);
+            if (usedTx > 0 || usedBrg > 0)
+            {
+                await conn.ExecuteAsync("UPDATE PEMASOK SET AKTIF = 0 WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { K = k }, tx);
+                await UserLogService.WriteAsync(conn, tx, userId, k, $"Nonaktifkan Pemasok : {k}", "Update");
+                return true;
+            }
+            await conn.ExecuteAsync("DELETE FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { K = k }, tx);
+            await UserLogService.WriteAsync(conn, tx, userId, k, $"Delete Pemasok : {k}", "Delete");
+            return false;
+        });
+        return Ok(ApiResponse<object>.Ok(new { SoftDeleted = softDeleted }));
+    }
+
+    [HttpPost("suppliers/bulk-status")]
+    [RequireMenu("MN0067")]
+    public async Task<IActionResult> BulkSupplierStatus([FromBody] PartnerBulkStatusRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 pemasok."));
+        var userId = User.Identity?.Name ?? "API";
+        int aktif = req.Aktif ? 1 : 0;
+        var label = req.Aktif ? "Aktifkan Pemasok" : "Nonaktifkan Pemasok";
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int c = 0;
+            foreach (var k in codes)
+            {
+                int upd = await conn.ExecuteAsync("UPDATE PEMASOK SET AKTIF = @A WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { A = aktif, K = k }, tx);
+                if (upd > 0) { c++; await UserLogService.WriteAsync(conn, tx, userId, k, $"{label} : {k}", "Update"); }
+            }
+            return c;
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected, Deactivated: req.Aktif ? 0 : affected)));
+    }
+
+    [HttpPost("suppliers/bulk-delete")]
+    [RequireMenu("MN0067")]
+    public async Task<IActionResult> BulkDeleteSuppliers([FromBody] PartnerBulkDeleteRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 pemasok."));
+        var userId = User.Identity?.Name ?? "API";
+        var result = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int deleted = 0, deactivated = 0;
+            foreach (var k in codes)
+            {
+                var usedTx = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_BELI WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { K = k }, tx);
+                var usedBrg = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BARANG WHERE UPPER(TRIM(PEMASOK)) = UPPER(@K)", new { K = k }, tx);
+                if (usedTx > 0 || usedBrg > 0)
+                {
+                    if (await conn.ExecuteAsync("UPDATE PEMASOK SET AKTIF = 0 WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { K = k }, tx) > 0)
+                    { deactivated++; await UserLogService.WriteAsync(conn, tx, userId, k, $"Nonaktifkan Pemasok : {k}", "Update"); }
+                }
+                else
+                {
+                    if (await conn.ExecuteAsync("DELETE FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { K = k }, tx) > 0)
+                    { deleted++; await UserLogService.WriteAsync(conn, tx, userId, k, $"Delete Pemasok : {k}", "Delete"); }
+                }
+            }
+            return new BulkOperationResult(deleted + deactivated, deleted, deactivated);
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(result));
+    }
+
+    [HttpPost("suppliers/export-pdf")]
+    [RequireMenu("MN0067")]
+    public async Task<IActionResult> ExportSuppliersPdf([FromBody] PartnersExportPdfRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var all = await LoadSuppliersInternalAsync();
+        var rows = codes.Count == 0 ? all : all.Where(s => codes.Contains(s.KodePemasok)).ToList();
+        var pdf = new SuppliersExportPdfDocument(req.Title ?? "Daftar Pemasok Terpilih", User.Identity?.Name ?? "Admin", rows).GeneratePdf();
+        return File(pdf, "application/pdf", $"pemasok_{DateTime.Now:yyyyMMdd_HHmm}.pdf");
     }
 
     // ==================== PELANGGAN (MN0068) ====================
-    [HttpGet("customers")]
-    public async Task<IActionResult> GetCustomers([FromQuery] string? q = null) =>
-        await QueryLookupAsync("SELECT PID, TRIM(KODE_PELANGGAN) AS KODE_PELANGGAN, TRIM(NAMA_PELANGGAN) AS NAMA_PELANGGAN, ALAMAT, KOTA, NO_HP, PLEVEL, POIN, AKTIF FROM PELANGGAN WHERE (@Q IS NULL OR UPPER(NAMA_PELANGGAN) CONTAINING UPPER(@Q)) ORDER BY NAMA_PELANGGAN", q);
-
-    [HttpPost("customers")]
-    [RequireMenu("MN0068")]
-    public async Task<IActionResult> UpsertCustomer([FromBody] Dictionary<string, string?> body)
+    private async Task<List<CustomerListItemDto>> LoadCustomersInternalAsync()
     {
-        string kode = (body.GetValueOrDefault("kodePelanggan") ?? "").Trim();
-        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("kodePelanggan wajib diisi."));
-        string nama = body.GetValueOrDefault("namaPelanggan") ?? kode;
-        string alamat = body.GetValueOrDefault("alamat") ?? "";
-        string kota = body.GetValueOrDefault("kota") ?? "";
-        string hp = body.GetValueOrDefault("noHp") ?? "";
-        int.TryParse(body.GetValueOrDefault("plevel") ?? "1", out int plevel);
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var raw = (await conn.QueryAsync<dynamic>("""
+            SELECT PID,
+                   TRIM(COALESCE(KODE_PELANGGAN, '')) AS KODE_PELANGGAN,
+                   TRIM(COALESCE(KODE_PELANGGAN2, '')) AS KODE_PELANGGAN2,
+                   TRIM(COALESCE(NAMA_PELANGGAN, '')) AS NAMA_PELANGGAN,
+                   TRIM(COALESCE(ALAMAT, '')) AS ALAMAT,
+                   TRIM(COALESCE(KOTA, '')) AS KOTA,
+                   TRIM(COALESCE(NO_TLP, '')) AS NO_TLP,
+                   TRIM(COALESCE(NO_HP, '')) AS NO_HP,
+                   TRIM(COALESCE(EMAIL, '')) AS EMAIL,
+                   TGL_LAHIR,
+                   COALESCE(BATAS_KREDIT, 0) AS BATAS_KREDIT,
+                   COALESCE(AKTIF, 1) AS AKTIF,
+                   TRIM(COALESCE(JENIS_PELANGGAN, '')) AS JENIS_PELANGGAN,
+                   TRIM(COALESCE(PLEVEL, 'Level 1')) AS PLEVEL,
+                   COALESCE(POIN, 0) AS POIN,
+                   TGL_DAFTAR,
+                   EXPIRED,
+                   COALESCE(STPOIN, 0) AS STPOIN,
+                   COALESCE(STDISKON, 0) AS STDISKON,
+                   CASE WHEN GAMBAR IS NOT NULL THEN 1 ELSE 0 END AS HAS_GAMBAR
+            FROM PELANGGAN
+            ORDER BY NAMA_PELANGGAN
+            """)).ToList();
+
+        var txStats = (await conn.QueryAsync<dynamic>("""
+            SELECT UPPER(TRIM(COALESCE(KODE_PELANGGAN, ''))) AS K,
+                   COUNT(*) AS CNT,
+                   SUM(COALESCE(TOTAL_TRANS, 0)) AS TOTAL_BELANJA,
+                   SUM(CASE WHEN COALESCE(STATUS_TERBAYAR, 1) = 0 AND COALESCE(TOTAL_KREDIT, 0) > COALESCE(JML_BAYAR, 0)
+                            THEN COALESCE(TOTAL_KREDIT, 0) - COALESCE(JML_BAYAR, 0) ELSE 0 END) AS SISA_PIUTANG
+            FROM TRANS_JUAL
+            WHERE TRIM(COALESCE(KODE_PELANGGAN, '')) <> ''
+            GROUP BY 1
+            """)).ToDictionary(
+                r => (string)r.K,
+                r => (Cnt: Convert.ToInt32(r.CNT), Belanja: r.TOTAL_BELANJA is null or DBNull ? 0m : Convert.ToDecimal(r.TOTAL_BELANJA), Piutang: r.SISA_PIUTANG is null or DBNull ? 0m : Convert.ToDecimal(r.SISA_PIUTANG)),
+                StringComparer.OrdinalIgnoreCase);
+
+        var today = DateTime.Today;
+        var soon = today.AddDays(30);
+        var list = new List<CustomerListItemDto>(raw.Count);
+        foreach (var r in raw)
+        {
+            string k = Convert.ToString(r.KODE_PELANGGAN)?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(k)) continue;
+            var tx = txStats.TryGetValue(k, out var st) ? st : (Cnt: 0, Belanja: 0m, Piutang: 0m);
+            DateTime? exp = r.EXPIRED is null or DBNull ? null : Convert.ToDateTime(r.EXPIRED);
+            bool isExp = exp.HasValue && exp.Value.Date < today;
+            bool isSoon = exp.HasValue && !isExp && exp.Value.Date <= soon;
+
+            list.Add(new CustomerListItemDto(
+                Pid: Convert.ToInt32(r.PID),
+                KodePelanggan: k,
+                KodePelanggan2: Convert.ToString(r.KODE_PELANGGAN2)?.Trim() ?? string.Empty,
+                NamaPelanggan: Convert.ToString(r.NAMA_PELANGGAN)?.Trim() ?? k,
+                Alamat: Convert.ToString(r.ALAMAT)?.Trim() ?? string.Empty,
+                Kota: Convert.ToString(r.KOTA)?.Trim() ?? string.Empty,
+                NoTlp: Convert.ToString(r.NO_TLP)?.Trim() ?? string.Empty,
+                NoHp: Convert.ToString(r.NO_HP)?.Trim() ?? string.Empty,
+                Email: Convert.ToString(r.EMAIL)?.Trim() ?? string.Empty,
+                TglLahir: r.TGL_LAHIR is null or DBNull ? null : Convert.ToDateTime(r.TGL_LAHIR),
+                BatasKredit: r.BATAS_KREDIT is null or DBNull ? 0m : Convert.ToDecimal(r.BATAS_KREDIT),
+                Aktif: r.AKTIF is null or DBNull ? 1 : Convert.ToInt32(r.AKTIF),
+                JenisPelanggan: Convert.ToString(r.JENIS_PELANGGAN)?.Trim() ?? string.Empty,
+                Plevel: string.IsNullOrWhiteSpace(Convert.ToString(r.PLEVEL)) ? "Level 1" : Convert.ToString(r.PLEVEL)!.Trim(),
+                Poin: r.POIN is null or DBNull ? 0 : Convert.ToInt32(r.POIN),
+                TglDaftar: r.TGL_DAFTAR is null or DBNull ? null : Convert.ToDateTime(r.TGL_DAFTAR),
+                Expired: exp,
+                StPoin: r.STPOIN is null or DBNull ? 0 : Convert.ToInt32(r.STPOIN),
+                StDiskon: r.STDISKON is null or DBNull ? 0 : Convert.ToInt32(r.STDISKON),
+                HasGambar: Convert.ToInt32(r.HAS_GAMBAR) == 1,
+                TotalTransCount: tx.Cnt,
+                TotalBelanja: tx.Belanja,
+                SisaPiutang: tx.Piutang,
+                IsExpired: isExp,
+                IsExpiringSoon: isSoon));
+        }
+        return list;
+    }
+
+    [HttpGet("customers")]
+    public async Task<IActionResult> GetCustomers(
+        [FromQuery] string? q = null,
+        [FromQuery] string? kota = null,
+        [FromQuery] string? plevel = null,
+        [FromQuery] string? memberStatus = null, // all | active | expiring | expired | points | debt
+        [FromQuery] string? status = null,       // all | active | inactive
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
+    {
+        var items = await LoadCustomersInternalAsync();
+        IEnumerable<CustomerListItemDto> f = items;
+
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            var t = q.Trim();
+            f = f.Where(c =>
+                c.KodePelanggan.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                c.KodePelanggan2.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                c.NamaPelanggan.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                c.Kota.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                c.NoHp.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                c.NoTlp.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                c.Email.Contains(t, StringComparison.OrdinalIgnoreCase));
+        }
+        if (!string.IsNullOrWhiteSpace(kota))
+            f = f.Where(c => string.Equals(c.Kota, kota.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrWhiteSpace(plevel))
+            f = f.Where(c => string.Equals(c.Plevel, plevel.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        f = (status?.Trim().ToLowerInvariant()) switch
+        {
+            "active" => f.Where(c => c.Aktif == 1),
+            "inactive" => f.Where(c => c.Aktif == 0),
+            _ => f
+        };
+
+        f = (memberStatus?.Trim().ToLowerInvariant()) switch
+        {
+            "active" => f.Where(c => !c.IsExpired),
+            "expiring" => f.Where(c => c.IsExpiringSoon),
+            "expired" => f.Where(c => c.IsExpired),
+            "points" => f.Where(c => c.Poin > 0),
+            "debt" => f.Where(c => c.SisaPiutang > 0m),
+            _ => f
+        };
+
+        bool desc = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase);
+        var sorted = (sortBy?.Trim().ToLowerInvariant()) switch
+        {
+            "kode" => desc ? f.OrderByDescending(c => c.KodePelanggan, StringComparer.OrdinalIgnoreCase) : f.OrderBy(c => c.KodePelanggan, StringComparer.OrdinalIgnoreCase),
+            "kota" => desc ? f.OrderByDescending(c => c.Kota, StringComparer.OrdinalIgnoreCase) : f.OrderBy(c => c.Kota, StringComparer.OrdinalIgnoreCase),
+            "level" => desc ? f.OrderByDescending(c => c.Plevel, StringComparer.OrdinalIgnoreCase) : f.OrderBy(c => c.Plevel, StringComparer.OrdinalIgnoreCase),
+            "poin" => desc ? f.OrderByDescending(c => c.Poin) : f.OrderBy(c => c.Poin),
+            "expired" => desc ? f.OrderByDescending(c => c.Expired) : f.OrderBy(c => c.Expired),
+            "limit" => desc ? f.OrderByDescending(c => c.BatasKredit) : f.OrderBy(c => c.BatasKredit),
+            "belanja" => desc ? f.OrderByDescending(c => c.TotalBelanja) : f.OrderBy(c => c.TotalBelanja),
+            "status" => desc ? f.OrderByDescending(c => c.Aktif) : f.OrderBy(c => c.Aktif),
+            _ => desc ? f.OrderByDescending(c => c.NamaPelanggan, StringComparer.OrdinalIgnoreCase) : f.OrderBy(c => c.NamaPelanggan, StringComparer.OrdinalIgnoreCase)
+        };
+
+        return Ok(ApiResponse<List<CustomerListItemDto>>.Ok(sorted.ToList()));
+    }
+
+    [HttpGet("customers/summary")]
+    public async Task<IActionResult> GetCustomersSummary()
+    {
+        var items = await LoadCustomersInternalAsync();
+        var cities = items.Select(c => c.Kota).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x).ToList();
+        var levels = new[] { "Level 1", "Level 2", "Level 3", "Level 4", "Level 5" }
+            .Union(items.Select(c => c.Plevel).Where(x => !string.IsNullOrWhiteSpace(x)), StringComparer.OrdinalIgnoreCase)
+            .OrderBy(x => x).ToList();
+
+        return Ok(ApiResponse<CustomerSummaryDto>.Ok(new CustomerSummaryDto(
+            Total: items.Count,
+            Aktif: items.Count(c => c.Aktif == 1),
+            Nonaktif: items.Count(c => c.Aktif == 0),
+            WithPoints: items.Count(c => c.Poin > 0),
+            TotalPoints: items.Sum(c => (long)c.Poin),
+            ExpiringSoon: items.Count(c => c.IsExpiringSoon),
+            Expired: items.Count(c => c.IsExpired),
+            WithReceivable: items.Count(c => c.SisaPiutang > 0m),
+            TotalPiutang: items.Sum(c => c.SisaPiutang),
+            Cities: cities,
+            Levels: levels)));
+    }
+
+    [HttpGet("customers/next-code")]
+    public async Task<IActionResult> GetNextCustomerCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var codes = await conn.QueryAsync<string>("SELECT TRIM(KODE_PELANGGAN) FROM PELANGGAN");
+        int maxNum = 0;
+        foreach (var c in codes)
+        {
+            if (string.IsNullOrWhiteSpace(c)) continue;
+            var s = c.Trim();
+            if (s.StartsWith("C", StringComparison.OrdinalIgnoreCase) && int.TryParse(s[1..], out int n) && n > maxNum)
+                maxNum = n;
+        }
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse($"C{maxNum + 1:D4}")));
+    }
+
+    [HttpGet("customers/{kode}")]
+    public async Task<IActionResult> GetCustomerDetail(string kode)
+    {
+        var all = await LoadCustomersInternalAsync();
+        var profile = all.FirstOrDefault(c => string.Equals(c.KodePelanggan, kode.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (profile is null) return NotFound(ApiResponse<object>.Fail("Pelanggan tidak ditemukan."));
 
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        await conn.ExecuteAsync("""
-            UPDATE OR INSERT INTO PELANGGAN (KODE_PELANGGAN, NAMA_PELANGGAN, ALAMAT, KOTA, NO_HP, PLEVEL, AKTIF)
-            VALUES (@K, @Nm, @Alm, @Kt, @Hp, @Lvl, 1)
-            MATCHING (KODE_PELANGGAN)
-            """, new { K = kode, Nm = nama, Alm = alamat, Kt = kota, Hp = hp, Lvl = plevel });
-        return Ok(ApiResponse<object>.Ok(new { KodePelanggan = kode }));
+        var recent = (await conn.QueryAsync<dynamic>("""
+            SELECT FIRST 5 TRIM(NOTRANS) AS NOTRANS, TGL_TRANS,
+                   TRIM(COALESCE(CARA_BAYAR, '')) AS CARA_BAYAR,
+                   COALESCE(TOTAL_TRANS, 0) AS TOTAL_TRANS,
+                   COALESCE(STATUS_TERBAYAR, 1) AS STATUS_TERBAYAR
+            FROM TRANS_JUAL
+            WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)
+            ORDER BY TGL_TRANS DESC, TID DESC
+            """, new { K = profile.KodePelanggan }))
+            .Select(r => new CustomerRecentTxDto(
+                Convert.ToString(r.NOTRANS)?.Trim() ?? "",
+                r.TGL_TRANS is null or DBNull ? null : Convert.ToDateTime(r.TGL_TRANS),
+                Convert.ToString(r.CARA_BAYAR)?.Trim() ?? "",
+                r.TOTAL_TRANS is null or DBNull ? 0m : Convert.ToDecimal(r.TOTAL_TRANS),
+                r.STATUS_TERBAYAR is null or DBNull ? 1 : Convert.ToInt32(r.STATUS_TERBAYAR)))
+            .ToList();
+
+        return Ok(ApiResponse<CustomerDetailDto>.Ok(new CustomerDetailDto(profile, recent)));
+    }
+
+    [HttpPost("customers")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> UpsertCustomer([FromBody] UpsertCustomerRequest req)
+    {
+        string kode = (req.KodePelanggan ?? "").Trim();
+        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("Kode pelanggan wajib diisi."));
+        string nama = string.IsNullOrWhiteSpace(req.NamaPelanggan) ? kode : req.NamaPelanggan.Trim();
+        var userId = User.Identity?.Name ?? "API";
+
+        bool isInsert = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var exists = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = kode }, tx) > 0;
+            if (exists)
+            {
+                await conn.ExecuteAsync("""
+                    UPDATE PELANGGAN SET
+                        KODE_PELANGGAN2 = @K2, NAMA_PELANGGAN = @Nm, ALAMAT = @Alm, KOTA = @Kt,
+                        NO_TLP = @Tlp, NO_HP = @Hp, EMAIL = @Email, TGL_LAHIR = @Lhr,
+                        BATAS_KREDIT = @Lim, JENIS_PELANGGAN = @Jns, PLEVEL = @Lvl, POIN = @Poin,
+                        TGL_DAFTAR = @Daftar, EXPIRED = @Exp, STPOIN = @StPoin, STDISKON = @StDiskon, AKTIF = @Aktif
+                    WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)
+                    """, new
+                {
+                    K = kode, K2 = req.KodePelanggan2?.Trim() ?? "", Nm = nama, Alm = req.Alamat?.Trim() ?? "", Kt = req.Kota?.Trim() ?? "",
+                    Tlp = req.NoTlp?.Trim() ?? "", Hp = req.NoHp?.Trim() ?? "", Email = req.Email?.Trim() ?? "", Lhr = req.TglLahir?.Date,
+                    Lim = req.BatasKredit, Jns = req.JenisPelanggan?.Trim() ?? "", Lvl = string.IsNullOrWhiteSpace(req.Plevel) ? "Level 1" : req.Plevel.Trim(),
+                    Poin = req.Poin, Daftar = req.TglDaftar?.Date ?? DateTime.Today, Exp = req.Expired?.Date ?? DateTime.Today.AddYears(1),
+                    StPoin = req.StPoin != 0 ? 1 : 0, StDiskon = req.StDiskon != 0 ? 1 : 0, Aktif = req.Aktif != 0 ? 1 : 0
+                }, tx);
+                await UserLogService.WriteAsync(conn, tx, userId, kode, $"Edit Pelanggan : {kode} - {nama}", "Update");
+                return false;
+            }
+            else
+            {
+                await conn.ExecuteAsync("""
+                    INSERT INTO PELANGGAN (PID, KODE_PELANGGAN, KODE_PELANGGAN2, NAMA_PELANGGAN, ALAMAT, KOTA, NO_TLP, NO_HP, EMAIL, TGL_LAHIR, BATAS_KREDIT, JENIS_PELANGGAN, PLEVEL, POIN, TGL_DAFTAR, EXPIRED, STPOIN, STDISKON, AKTIF)
+                    VALUES (NULL, @K, @K2, @Nm, @Alm, @Kt, @Tlp, @Hp, @Email, @Lhr, @Lim, @Jns, @Lvl, @Poin, @Daftar, @Exp, @StPoin, @StDiskon, @Aktif)
+                    """, new
+                {
+                    K = kode, K2 = req.KodePelanggan2?.Trim() ?? "", Nm = nama, Alm = req.Alamat?.Trim() ?? "", Kt = req.Kota?.Trim() ?? "",
+                    Tlp = req.NoTlp?.Trim() ?? "", Hp = req.NoHp?.Trim() ?? "", Email = req.Email?.Trim() ?? "", Lhr = req.TglLahir?.Date,
+                    Lim = req.BatasKredit, Jns = req.JenisPelanggan?.Trim() ?? "", Lvl = string.IsNullOrWhiteSpace(req.Plevel) ? "Level 1" : req.Plevel.Trim(),
+                    Poin = req.Poin, Daftar = req.TglDaftar?.Date ?? DateTime.Today, Exp = req.Expired?.Date ?? DateTime.Today.AddYears(1),
+                    StPoin = req.StPoin != 0 ? 1 : 0, StDiskon = req.StDiskon != 0 ? 1 : 0, Aktif = req.Aktif != 0 ? 1 : 0
+                }, tx);
+                await UserLogService.WriteAsync(conn, tx, userId, kode, $"Add Data Pelanggan : {kode}", "Insert");
+                return true;
+            }
+        });
+
+        return Ok(ApiResponse<object>.Ok(new { KodePelanggan = kode, Inserted = isInsert }));
+    }
+
+    [HttpGet("customers/{kode}/image")]
+    [AllowAnonymous]
+    public async Task<IActionResult> GetCustomerImage(string kode)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var blob = await conn.QueryFirstOrDefaultAsync<byte[]>(
+            "SELECT FIRST 1 GAMBAR FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)",
+            new { K = kode.Trim() });
+        if (blob is null || blob.Length == 0) return NotFound();
+        string ct = blob.Length > 3 && blob[0] == 0x89 && blob[1] == 0x50 ? "image/png" : "image/jpeg";
+        return File(blob, ct);
+    }
+
+    [HttpPost("customers/{kode}/image")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> UploadCustomerImage(string kode, IFormFile file)
+    {
+        if (file is null || file.Length == 0) return BadRequest(ApiResponse<object>.Fail("File gambar kosong."));
+        if (file.Length > 3 * 1024 * 1024) return BadRequest(ApiResponse<object>.Fail("Ukuran gambar maksimal 3 MB."));
+        using var ms = new MemoryStream();
+        await file.CopyToAsync(ms);
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await conn.ExecuteAsync("UPDATE PELANGGAN SET GAMBAR = @Img WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { Img = ms.ToArray(), K = kode.Trim() });
+        return Ok(ApiResponse<object>.Ok(new { Uploaded = true }));
+    }
+
+    [HttpDelete("customers/{kode}/image")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> DeleteCustomerImage(string kode)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await conn.ExecuteAsync("UPDATE PELANGGAN SET GAMBAR = NULL WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = kode.Trim() });
+        return Ok(ApiResponse<object>.Ok(new { Deleted = true }));
     }
 
     [HttpDelete("customers/{kode}")]
     [RequireMenu("MN0068")]
     public async Task<IActionResult> DeleteCustomer(string kode)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        var used = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_JUAL WHERE TRIM(KODE_PELANGGAN) = @K", new { K = kode.Trim() });
-        if (used > 0)
+        var k = kode.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        bool softDeleted = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            await conn.ExecuteAsync("UPDATE PELANGGAN SET AKTIF = 0 WHERE TRIM(KODE_PELANGGAN) = @K", new { K = kode.Trim() });
-            return Ok(ApiResponse<object>.Ok(new { SoftDeleted = true }));
+            var used = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_JUAL WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = k }, tx);
+            if (used > 0)
+            {
+                await conn.ExecuteAsync("UPDATE PELANGGAN SET AKTIF = 0 WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = k }, tx);
+                await UserLogService.WriteAsync(conn, tx, userId, k, $"Nonaktifkan Pelanggan : {k}", "Update");
+                return true;
+            }
+            await conn.ExecuteAsync("DELETE FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = k }, tx);
+            await UserLogService.WriteAsync(conn, tx, userId, k, $"Delete Pelanggan : {k}", "Delete");
+            return false;
+        });
+        return Ok(ApiResponse<object>.Ok(new { SoftDeleted = softDeleted }));
+    }
+
+    [HttpPost("customers/bulk-status")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> BulkCustomerStatus([FromBody] PartnerBulkStatusRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 pelanggan."));
+        var userId = User.Identity?.Name ?? "API";
+        int aktif = req.Aktif ? 1 : 0;
+        var label = req.Aktif ? "Aktifkan Pelanggan" : "Nonaktifkan Pelanggan";
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int c = 0;
+            foreach (var k in codes)
+            {
+                if (await conn.ExecuteAsync("UPDATE PELANGGAN SET AKTIF = @A WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { A = aktif, K = k }, tx) > 0)
+                { c++; await UserLogService.WriteAsync(conn, tx, userId, k, $"{label} : {k}", "Update"); }
+            }
+            return c;
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected, Deactivated: req.Aktif ? 0 : affected)));
+    }
+
+    [HttpPost("customers/bulk-options")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> BulkCustomerOptions([FromBody] CustomerBulkOptionsRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 pelanggan."));
+        var sets = new List<string>();
+        var p = new DynamicParameters();
+        var log = new List<string>();
+        if (!string.IsNullOrWhiteSpace(req.Plevel)) { sets.Add("PLEVEL = @Lvl"); p.Add("Lvl", req.Plevel.Trim()); log.Add($"Lvl={req.Plevel.Trim()}"); }
+        if (req.StPoin.HasValue) { sets.Add("STPOIN = @Poin"); p.Add("Poin", req.StPoin.Value != 0 ? 1 : 0); log.Add($"Poin={req.StPoin.Value}"); }
+        if (req.StDiskon.HasValue) { sets.Add("STDISKON = @Dsk"); p.Add("Dsk", req.StDiskon.Value != 0 ? 1 : 0); log.Add($"Diskon={req.StDiskon.Value}"); }
+        if (sets.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 opsi untuk diubah."));
+
+        var userId = User.Identity?.Name ?? "API";
+        var setClause = string.Join(", ", sets);
+        var summary = string.Join(", ", log);
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int c = 0;
+            foreach (var k in codes)
+            {
+                var ip = new DynamicParameters(p);
+                ip.Add("K", k);
+                if (await conn.ExecuteAsync($"UPDATE PELANGGAN SET {setClause} WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", ip, tx) > 0)
+                { c++; await UserLogService.WriteAsync(conn, tx, userId, k, $"Edit Massal Pelanggan {k} : {summary}", "Update"); }
+            }
+            return c;
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected)));
+    }
+
+    [HttpPost("customers/bulk-delete")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> BulkDeleteCustomers([FromBody] PartnerBulkDeleteRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 pelanggan."));
+        var userId = User.Identity?.Name ?? "API";
+        var result = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int deleted = 0, deactivated = 0;
+            foreach (var k in codes)
+            {
+                var used = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_JUAL WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = k }, tx);
+                if (used > 0)
+                {
+                    if (await conn.ExecuteAsync("UPDATE PELANGGAN SET AKTIF = 0 WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = k }, tx) > 0)
+                    { deactivated++; await UserLogService.WriteAsync(conn, tx, userId, k, $"Nonaktifkan Pelanggan : {k}", "Update"); }
+                }
+                else
+                {
+                    if (await conn.ExecuteAsync("DELETE FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = k }, tx) > 0)
+                    { deleted++; await UserLogService.WriteAsync(conn, tx, userId, k, $"Delete Pelanggan : {k}", "Delete"); }
+                }
+            }
+            return new BulkOperationResult(deleted + deactivated, deleted, deactivated);
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(result));
+    }
+
+    [HttpPost("customers/member-cards-pdf")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> GenerateMemberCardsPdf([FromBody] MemberCardPdfRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 pelanggan."));
+        var all = await LoadCustomersInternalAsync();
+        var rows = all.Where(c => codes.Contains(c.KodePelanggan)).ToList();
+        if (rows.Count == 0) return NotFound(ApiResponse<object>.Fail("Pelanggan tidak ditemukan."));
+
+        string store = req.StoreName?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(store) || string.Equals(store, "TOKO", StringComparison.OrdinalIgnoreCase))
+        {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync();
+            store = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(COALESCE(NAMA_PERUSAHAAN, '')) FROM SETING") ?? "MARIZ";
         }
-        await conn.ExecuteAsync("DELETE FROM PELANGGAN WHERE TRIM(KODE_PELANGGAN) = @K", new { K = kode.Trim() });
-        return Ok(ApiResponse<object>.Ok(new { SoftDeleted = false }));
+        var pdf = new MemberCardPdfDocument(store, rows).GeneratePdf();
+        return File(pdf, "application/pdf", $"kartu_member_{DateTime.Now:yyyyMMdd_HHmm}.pdf");
+    }
+
+    [HttpPost("customers/export-pdf")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> ExportCustomersPdf([FromBody] PartnersExportPdfRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var all = await LoadCustomersInternalAsync();
+        var rows = codes.Count == 0 ? all : all.Where(c => codes.Contains(c.KodePelanggan)).ToList();
+        var pdf = new CustomersExportPdfDocument(req.Title ?? "Daftar Pelanggan Terpilih", User.Identity?.Name ?? "Admin", rows).GeneratePdf();
+        return File(pdf, "application/pdf", $"pelanggan_{DateTime.Now:yyyyMMdd_HHmm}.pdf");
     }
 
     // ==================== KARYAWAN (MN0069) ====================
+    private async Task<List<EmployeeListItemDto>> LoadEmployeesInternalAsync()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var raw = await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(COALESCE(KODE_KARYAWAN, '')) AS KODE_KARYAWAN,
+                   TRIM(COALESCE(NAMA_KARYAWAN, '')) AS NAMA_KARYAWAN,
+                   TRIM(COALESCE(ALAMAT, '')) AS ALAMAT,
+                   TRIM(COALESCE(KOTA, '')) AS KOTA,
+                   TRIM(COALESCE(JABATAN, '')) AS JABATAN,
+                   TRIM(COALESCE(NO_TLP, '')) AS NO_TLP,
+                   TRIM(COALESCE(NO_HP, '')) AS NO_HP,
+                   TRIM(COALESCE(EMAIL, '')) AS EMAIL,
+                   TGL_LAHIR,
+                   COALESCE(AKTIF, 1) AS AKTIF,
+                   TRIM(COALESCE(JNS_KOMISI, '')) AS JNS_KOMISI,
+                   COALESCE(KOMISI, 0) AS KOMISI,
+                   CASE WHEN GAMBAR IS NOT NULL THEN 1 ELSE 0 END AS HAS_GAMBAR
+            FROM KARYAWAN
+            ORDER BY NAMA_KARYAWAN
+            """);
+
+        return raw.Select(r => new EmployeeListItemDto(
+            KodeKaryawan: Convert.ToString(r.KODE_KARYAWAN)?.Trim() ?? "",
+            NamaKaryawan: Convert.ToString(r.NAMA_KARYAWAN)?.Trim() ?? "",
+            Alamat: Convert.ToString(r.ALAMAT)?.Trim() ?? "",
+            Kota: Convert.ToString(r.KOTA)?.Trim() ?? "",
+            Jabatan: Convert.ToString(r.JABATAN)?.Trim() ?? "",
+            NoTlp: Convert.ToString(r.NO_TLP)?.Trim() ?? "",
+            NoHp: Convert.ToString(r.NO_HP)?.Trim() ?? "",
+            Email: Convert.ToString(r.EMAIL)?.Trim() ?? "",
+            TglLahir: r.TGL_LAHIR is null or DBNull ? null : Convert.ToDateTime(r.TGL_LAHIR),
+            Aktif: r.AKTIF is null or DBNull ? 1 : Convert.ToInt32(r.AKTIF),
+            JnsKomisi: Convert.ToString(r.JNS_KOMISI)?.Trim() ?? "",
+            Komisi: r.KOMISI is null or DBNull ? 0m : Convert.ToDecimal(r.KOMISI),
+            HasGambar: Convert.ToInt32(r.HAS_GAMBAR) == 1))
+            .Where(e => !string.IsNullOrEmpty(e.KodeKaryawan))
+            .ToList();
+    }
+
     [HttpGet("employees")]
-    public async Task<IActionResult> GetEmployees() =>
-        await QueryLookupAsync("SELECT TRIM(KODE_KARYAWAN) AS KODE_KARYAWAN, TRIM(NAMA_KARYAWAN) AS NAMA_KARYAWAN, JABATAN, NO_HP, AKTIF FROM KARYAWAN ORDER BY NAMA_KARYAWAN", null);
+    public async Task<IActionResult> GetEmployees(
+        [FromQuery] string? q = null,
+        [FromQuery] string? jabatan = null,
+        [FromQuery] string? status = null,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
+    {
+        var items = await LoadEmployeesInternalAsync();
+        IEnumerable<EmployeeListItemDto> f = items;
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            var t = q.Trim();
+            f = f.Where(e =>
+                e.KodeKaryawan.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                e.NamaKaryawan.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                e.Jabatan.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                e.NoHp.Contains(t, StringComparison.OrdinalIgnoreCase) ||
+                e.Kota.Contains(t, StringComparison.OrdinalIgnoreCase));
+        }
+        if (!string.IsNullOrWhiteSpace(jabatan))
+            f = f.Where(e => string.Equals(e.Jabatan, jabatan.Trim(), StringComparison.OrdinalIgnoreCase));
+        f = (status?.Trim().ToLowerInvariant()) switch
+        {
+            "active" => f.Where(e => e.Aktif == 1),
+            "inactive" => f.Where(e => e.Aktif == 0),
+            _ => f
+        };
+        bool desc = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase);
+        var sorted = (sortBy?.Trim().ToLowerInvariant()) switch
+        {
+            "kode" => desc ? f.OrderByDescending(e => e.KodeKaryawan, StringComparer.OrdinalIgnoreCase) : f.OrderBy(e => e.KodeKaryawan, StringComparer.OrdinalIgnoreCase),
+            "jabatan" => desc ? f.OrderByDescending(e => e.Jabatan, StringComparer.OrdinalIgnoreCase) : f.OrderBy(e => e.Jabatan, StringComparer.OrdinalIgnoreCase),
+            "kota" => desc ? f.OrderByDescending(e => e.Kota, StringComparer.OrdinalIgnoreCase) : f.OrderBy(e => e.Kota, StringComparer.OrdinalIgnoreCase),
+            "status" => desc ? f.OrderByDescending(e => e.Aktif) : f.OrderBy(e => e.Aktif),
+            _ => desc ? f.OrderByDescending(e => e.NamaKaryawan, StringComparer.OrdinalIgnoreCase) : f.OrderBy(e => e.NamaKaryawan, StringComparer.OrdinalIgnoreCase)
+        };
+        return Ok(ApiResponse<List<EmployeeListItemDto>>.Ok(sorted.ToList()));
+    }
+
+    [HttpGet("employees/summary")]
+    public async Task<IActionResult> GetEmployeesSummary()
+    {
+        var items = await LoadEmployeesInternalAsync();
+        var roles = items.Select(e => e.Jabatan).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x).ToList();
+        var cities = items.Select(e => e.Kota).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x).ToList();
+        return Ok(ApiResponse<EmployeeSummaryDto>.Ok(new EmployeeSummaryDto(
+            items.Count,
+            items.Count(e => e.Aktif == 1),
+            items.Count(e => e.Aktif == 0),
+            items.Count(e => e.Komisi > 0m),
+            roles,
+            cities)));
+    }
+
+    [HttpGet("employees/next-code")]
+    public async Task<IActionResult> GetNextEmployeeCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var codes = await conn.QueryAsync<string>("SELECT TRIM(KODE_KARYAWAN) FROM KARYAWAN");
+        int maxNum = 0;
+        foreach (var c in codes)
+        {
+            var s = c?.Trim() ?? "";
+            if (s.StartsWith("E", StringComparison.OrdinalIgnoreCase) && int.TryParse(s[1..], out int n) && n > maxNum)
+                maxNum = n;
+        }
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse($"E{maxNum + 1:D4}")));
+    }
 
     [HttpPost("employees")]
     [RequireMenu("MN0069")]
-    public async Task<IActionResult> UpsertEmployee([FromBody] Dictionary<string, string?> body)
+    public async Task<IActionResult> UpsertEmployee([FromBody] UpsertEmployeeRequest req)
     {
-        string kode = (body.GetValueOrDefault("kodeKaryawan") ?? "").Trim();
-        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("kodeKaryawan wajib diisi."));
+        string kode = (req.KodeKaryawan ?? "").Trim();
+        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("Kode karyawan wajib diisi."));
+        string nama = string.IsNullOrWhiteSpace(req.NamaKaryawan) ? kode : req.NamaKaryawan.Trim();
+        var userId = User.Identity?.Name ?? "API";
+
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var exists = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM KARYAWAN WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = kode }, tx) > 0;
+            if (exists)
+            {
+                await conn.ExecuteAsync("""
+                    UPDATE KARYAWAN SET
+                        NAMA_KARYAWAN = @Nm, ALAMAT = @Alm, KOTA = @Kt, JABATAN = @Jab,
+                        NO_TLP = @Tlp, NO_HP = @Hp, EMAIL = @Email, TGL_LAHIR = @Lhr,
+                        JNS_KOMISI = @JnsK, KOMISI = @Kom, AKTIF = @Aktif
+                    WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)
+                    """, new
+                {
+                    K = kode, Nm = nama, Alm = req.Alamat?.Trim() ?? "", Kt = req.Kota?.Trim() ?? "", Jab = req.Jabatan?.Trim() ?? "Kasir",
+                    Tlp = req.NoTlp?.Trim() ?? "", Hp = req.NoHp?.Trim() ?? "", Email = req.Email?.Trim() ?? "",
+                    Lhr = req.TglLahir?.Date, JnsK = req.JnsKomisi?.Trim() ?? "", Kom = req.Komisi, Aktif = req.Aktif != 0 ? 1 : 0
+                }, tx);
+                await UserLogService.WriteAsync(conn, tx, userId, kode, $"Edit Karyawan : {kode} - {nama}", "Update");
+            }
+            else
+            {
+                await conn.ExecuteAsync("""
+                    INSERT INTO KARYAWAN (KODE_KARYAWAN, NAMA_KARYAWAN, ALAMAT, KOTA, JABATAN, NO_TLP, NO_HP, EMAIL, TGL_LAHIR, JNS_KOMISI, KOMISI, AKTIF)
+                    VALUES (@K, @Nm, @Alm, @Kt, @Jab, @Tlp, @Hp, @Email, @Lhr, @JnsK, @Kom, @Aktif)
+                    """, new
+                {
+                    K = kode, Nm = nama, Alm = req.Alamat?.Trim() ?? "", Kt = req.Kota?.Trim() ?? "", Jab = req.Jabatan?.Trim() ?? "Kasir",
+                    Tlp = req.NoTlp?.Trim() ?? "", Hp = req.NoHp?.Trim() ?? "", Email = req.Email?.Trim() ?? "",
+                    Lhr = req.TglLahir?.Date, JnsK = req.JnsKomisi?.Trim() ?? "", Kom = req.Komisi, Aktif = req.Aktif != 0 ? 1 : 0
+                }, tx);
+                await UserLogService.WriteAsync(conn, tx, userId, kode, $"Add Data Karyawan : {kode}", "Insert");
+            }
+        });
+        return Ok(ApiResponse<object>.Ok(new { KodeKaryawan = kode }));
+    }
+
+    [HttpGet("employees/{kode}/image")]
+    [AllowAnonymous]
+    public async Task<IActionResult> GetEmployeeImage(string kode)
+    {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        await conn.ExecuteAsync("""
-            UPDATE OR INSERT INTO KARYAWAN (KODE_KARYAWAN, NAMA_KARYAWAN, JABATAN, NO_HP, AKTIF)
-            VALUES (@K, @Nm, @Jab, @Hp, 1)
-            MATCHING (KODE_KARYAWAN)
-            """, new { K = kode, Nm = body.GetValueOrDefault("namaKaryawan") ?? kode, Jab = body.GetValueOrDefault("jabatan") ?? "Kasir", Hp = body.GetValueOrDefault("noHp") ?? "" });
-        return Ok(ApiResponse<object>.Ok(new { KodeKaryawan = kode }));
+        var blob = await conn.QueryFirstOrDefaultAsync<byte[]>("SELECT FIRST 1 GAMBAR FROM KARYAWAN WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = kode.Trim() });
+        if (blob is null || blob.Length == 0) return NotFound();
+        return File(blob, blob.Length > 3 && blob[0] == 0x89 && blob[1] == 0x50 ? "image/png" : "image/jpeg");
+    }
+
+    [HttpPost("employees/{kode}/image")]
+    [RequireMenu("MN0069")]
+    public async Task<IActionResult> UploadEmployeeImage(string kode, IFormFile file)
+    {
+        if (file is null || file.Length == 0) return BadRequest(ApiResponse<object>.Fail("File gambar kosong."));
+        using var ms = new MemoryStream();
+        await file.CopyToAsync(ms);
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await conn.ExecuteAsync("UPDATE KARYAWAN SET GAMBAR = @Img WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { Img = ms.ToArray(), K = kode.Trim() });
+        return Ok(ApiResponse<object>.Ok(new { Uploaded = true }));
+    }
+
+    [HttpDelete("employees/{kode}/image")]
+    [RequireMenu("MN0069")]
+    public async Task<IActionResult> DeleteEmployeeImage(string kode)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await conn.ExecuteAsync("UPDATE KARYAWAN SET GAMBAR = NULL WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = kode.Trim() });
+        return Ok(ApiResponse<object>.Ok(new { Deleted = true }));
+    }
+
+    [HttpDelete("employees/{kode}")]
+    [RequireMenu("MN0069")]
+    public async Task<IActionResult> DeleteEmployee(string kode)
+    {
+        var k = kode.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        bool softDeleted = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var usedJ = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_JUAL WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = k }, tx);
+            var usedB = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_BELI WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = k }, tx);
+            if (usedJ > 0 || usedB > 0)
+            {
+                await conn.ExecuteAsync("UPDATE KARYAWAN SET AKTIF = 0 WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = k }, tx);
+                await UserLogService.WriteAsync(conn, tx, userId, k, $"Nonaktifkan Karyawan : {k}", "Update");
+                return true;
+            }
+            await conn.ExecuteAsync("DELETE FROM KARYAWAN WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = k }, tx);
+            await UserLogService.WriteAsync(conn, tx, userId, k, $"Delete Karyawan : {k}", "Delete");
+            return false;
+        });
+        return Ok(ApiResponse<object>.Ok(new { SoftDeleted = softDeleted }));
+    }
+
+    [HttpGet("employees/{kode}/detail")]
+    public async Task<IActionResult> GetEmployeeDetail(string kode)
+    {
+        var all = await LoadEmployeesInternalAsync();
+        var prof = all.FirstOrDefault(e => string.Equals(e.KodeKaryawan, kode.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (prof is null) return NotFound(ApiResponse<object>.Fail("Karyawan tidak ditemukan."));
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var totalPoin = await conn.ExecuteScalarAsync<decimal>(
+            "SELECT COALESCE(SUM(JML), 0) FROM POIN WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)",
+            new { K = prof.KodeKaryawan });
+
+        var txStat = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+            SELECT COUNT(*) AS CNT, COALESCE(SUM(TOTAL_TRANS), 0) AS OMZET
+            FROM TRANS_JUAL
+            WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K) AND NOREF IS NULL
+            """, new { K = prof.KodeKaryawan });
+
+        int txCnt = txStat?.CNT is null or DBNull ? 0 : Convert.ToInt32(txStat.CNT);
+        decimal omzet = txStat?.OMZET is null or DBNull ? 0m : Convert.ToDecimal(txStat.OMZET);
+        decimal estKomisi = prof.Komisi > 0m ? Math.Round(omzet * (prof.Komisi / 100m), 2) : 0m;
+
+        var rawPts = await conn.QueryAsync("""
+            SELECT FIRST 25 PID, TRIM(COALESCE(KODE_KARYAWAN, '')) AS KODE_KARYAWAN,
+                   TRIM(COALESCE(KODE_SUMBER, '')) AS KODE_SUMBER,
+                   TRIM(COALESCE(NOTRANS_SUMBER, '')) AS NOTRANS_SUMBER,
+                   TGL_TRANS, TRIM(COALESCE(URAIAN, '')) AS URAIAN,
+                   COALESCE(JML, 0) AS JML
+            FROM POIN
+            WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)
+            ORDER BY PID DESC
+            """, new { K = prof.KodeKaryawan });
+
+        var pts = rawPts.Select(r => new EmployeePointEntryDto(
+            Pid: Convert.ToInt64(r.PID ?? 0),
+            KodeKaryawan: Convert.ToString(r.KODE_KARYAWAN)?.Trim() ?? "",
+            KodeSumber: Convert.ToString(r.KODE_SUMBER)?.Trim() ?? "",
+            NoTransSumber: Convert.ToString(r.NOTRANS_SUMBER)?.Trim() ?? "",
+            TglTrans: r.TGL_TRANS is null or DBNull ? null : Convert.ToDateTime(r.TGL_TRANS),
+            Uraian: Convert.ToString(r.URAIAN)?.Trim() ?? "",
+            Jml: Convert.ToDecimal(r.JML ?? 0m))).ToList();
+
+        return Ok(ApiResponse<EmployeeDetailDto>.Ok(new EmployeeDetailDto(prof, totalPoin, txCnt, omzet, estKomisi, pts)));
+    }
+
+    [HttpPost("employees/{kode}/points")]
+    [RequireMenu("MN0069")]
+    public async Task<IActionResult> AdjustEmployeePoints(string kode, [FromBody] EmployeePointAdjustRequest req)
+    {
+        var k = kode.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        if (req.Jml == 0m) return BadRequest(ApiResponse<object>.Fail("Jumlah poin tidak boleh 0."));
+
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await conn.ExecuteAsync("""
+                INSERT INTO POIN (PID, POIN_ID, KODE_KARYAWAN, KODE_SUMBER, NOTRANS_SUMBER, TGL_TRANS, URAIAN, JML)
+                VALUES (NULL, @PId, @K, 'MANUAL', @Ref, CURRENT_DATE, @Ur, @Jml)
+                """, new
+            {
+                PId = $"PN{DateTime.Now:yyMMddHHmmss}",
+                K = k,
+                Ref = req.NoTransSumber?.Trim() ?? "",
+                Ur = string.IsNullOrWhiteSpace(req.Uraian) ? "Koreksi Manual Poin" : req.Uraian.Trim(),
+                Jml = req.Jml
+            }, tx);
+            await UserLogService.WriteAsync(conn, tx, userId, k, $"Koreksi Poin Karyawan {k}: {req.Jml:+0.##;-0.##}", "Update");
+        });
+        return Ok(ApiResponse<object>.Ok(new { Saved = true }));
+    }
+
+    [HttpPost("employees/points/reset")]
+    [RequireMenu("MN0069")]
+    public async Task<IActionResult> ResetEmployeePoints([FromBody] ResetPointsRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 karyawan."));
+        var userId = User.Identity?.Name ?? "API";
+        var alasan = string.IsNullOrWhiteSpace(req.Alasan) ? "Reset Poin Jual Manual" : req.Alasan.Trim();
+
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int count = 0;
+            foreach (var k in codes)
+            {
+                var saldo = await conn.ExecuteScalarAsync<decimal>(
+                    "SELECT COALESCE(SUM(JML), 0) FROM POIN WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)",
+                    new { K = k }, tx);
+                if (saldo != 0m)
+                {
+                    await conn.ExecuteAsync("""
+                        INSERT INTO POIN (PID, POIN_ID, KODE_KARYAWAN, KODE_SUMBER, NOTRANS_SUMBER, TGL_TRANS, URAIAN, JML)
+                        VALUES (NULL, @PId, @K, 'RESET', '', CURRENT_DATE, @Ur, @Jml)
+                        """, new { PId = $"RS{DateTime.Now:yyMMddHHmmss}", K = k, Ur = alasan, Jml = -saldo }, tx);
+                    count++;
+                }
+                await UserLogService.WriteAsync(conn, tx, userId, k, $"Reset Poin Jual Karyawan {k} (Saldo lama: {saldo:N0}) - {alasan}", "Update");
+            }
+            return count;
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected)));
+    }
+
+    [HttpPost("employees/bulk-status")]
+    [RequireMenu("MN0069")]
+    public async Task<IActionResult> BulkUpdateEmployeeStatus([FromBody] PartnerBulkStatusRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 karyawan."));
+        var userId = User.Identity?.Name ?? "API";
+        int aktifVal = req.Aktif ? 1 : 0;
+        var label = req.Aktif ? "Aktifkan Karyawan" : "Nonaktifkan Karyawan";
+
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int count = 0;
+            foreach (var k in codes)
+            {
+                int u = await conn.ExecuteAsync("UPDATE KARYAWAN SET AKTIF = @A WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { A = aktifVal, K = k }, tx);
+                if (u > 0) { count++; await UserLogService.WriteAsync(conn, tx, userId, k, $"{label} : {k}", "Update"); }
+            }
+            return count;
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected, Deactivated: req.Aktif ? 0 : affected)));
+    }
+
+    [HttpPost("employees/bulk-commission")]
+    [RequireMenu("MN0069")]
+    public async Task<IActionResult> BulkUpdateEmployeeCommission([FromBody] EmployeeBulkCommissionRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 karyawan."));
+        var userId = User.Identity?.Name ?? "API";
+        var jns = string.IsNullOrWhiteSpace(req.JnsKomisi) ? "Per Faktur Jual" : req.JnsKomisi.Trim();
+
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int count = 0;
+            foreach (var k in codes)
+            {
+                int u = await conn.ExecuteAsync("UPDATE KARYAWAN SET JNS_KOMISI = @J, KOMISI = @C WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { J = jns, C = req.Komisi, K = k }, tx);
+                if (u > 0) { count++; await UserLogService.WriteAsync(conn, tx, userId, k, $"Ubah Komisi Massal {k}: {req.Komisi}% ({jns})", "Update"); }
+            }
+            return count;
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected)));
+    }
+
+    [HttpPost("employees/bulk-delete")]
+    [RequireMenu("MN0069")]
+    public async Task<IActionResult> BulkDeleteEmployees([FromBody] PartnerBulkDeleteRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 karyawan."));
+        var userId = User.Identity?.Name ?? "API";
+
+        var (deleted, deactivated) = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int del = 0, deact = 0;
+            foreach (var k in codes)
+            {
+                var usedJ = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_JUAL WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = k }, tx);
+                var usedB = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_BELI WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = k }, tx);
+                if (usedJ > 0 || usedB > 0)
+                {
+                    await conn.ExecuteAsync("UPDATE KARYAWAN SET AKTIF = 0 WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = k }, tx);
+                    await UserLogService.WriteAsync(conn, tx, userId, k, $"Nonaktifkan Karyawan (Bulk) : {k}", "Update");
+                    deact++;
+                }
+                else
+                {
+                    await conn.ExecuteAsync("DELETE FROM KARYAWAN WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = k }, tx);
+                    await UserLogService.WriteAsync(conn, tx, userId, k, $"Delete Karyawan (Bulk) : {k}", "Delete");
+                    del++;
+                }
+            }
+            return (del, deact);
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: deleted + deactivated, Deleted: deleted, Deactivated: deactivated)));
+    }
+
+    // ==================== LOYALITAS PELANGGAN (POIN, VOUCHER, HADIAH, EXPIRED) ====================
+    [HttpGet("customers/{kode}/loyalty-history")]
+    public async Task<IActionResult> GetCustomerLoyaltyHistory(string kode)
+    {
+        var k = kode.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var pel = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 TRIM(KODE_PELANGGAN) AS KODE, COALESCE(POIN, 0) AS POIN, EXPIRED FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)",
+            new { K = k });
+        if (pel is null) return NotFound(ApiResponse<object>.Fail("Pelanggan tidak ditemukan."));
+
+        decimal nilaiSatuPoin = await conn.ExecuteScalarAsync<decimal>("SELECT FIRST 1 COALESCE(NILAI_POIN, 0) FROM SETING");
+        int saldo = Convert.ToInt32(pel.POIN ?? 0);
+        DateTime? exp = pel.EXPIRED is null or DBNull ? null : Convert.ToDateTime(pel.EXPIRED).Date;
+
+        var entries = new List<CustomerLoyaltyHistoryItemDto>();
+
+        var tukar = await conn.QueryAsync("""
+            SELECT FIRST 25 TRIM(NOTRANS) AS NOTRANS, TGL, TRIM(COALESCE(KETERANGAN, '')) AS KET, COALESCE(TOTAL_POIN, 0) AS POIN
+            FROM PELANGGAN_TUKAR_POIN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K) ORDER BY TGL DESC, NOTRANS DESC
+            """, new { K = k });
+        foreach (var r in tukar)
+            entries.Add(new("Tukar Poin", Convert.ToString(r.NOTRANS) ?? "", r.TGL is null or DBNull ? null : Convert.ToDateTime(r.TGL), Convert.ToString(r.KET) ?? "Penukaran barang", -Convert.ToDecimal(r.POIN ?? 0)));
+
+        var poinPakai = await conn.QueryAsync("""
+            SELECT FIRST 25 TRIM(p.NOTRANS) AS NOTRANS, p.TGL_PENUKARAN AS TGL, COALESCE(j.POIN_TUKAR, 0) AS POIN, COALESCE(j.NILAI_POIN, 0) AS NILAI
+            FROM POIN_PAKAI p LEFT JOIN TRANS_JUAL j ON TRIM(j.NOTRANS) = TRIM(p.NOTRANS)
+            WHERE UPPER(TRIM(p.KODE_PELANGGAN)) = UPPER(@K) ORDER BY p.TGL_PENUKARAN DESC
+            """, new { K = k });
+        foreach (var r in poinPakai)
+            entries.Add(new("Potong Belanja", Convert.ToString(r.NOTRANS) ?? "", r.TGL is null or DBNull ? null : Convert.ToDateTime(r.TGL), $"Senilai Rp {Convert.ToDecimal(r.NILAI ?? 0):N0}", -Convert.ToDecimal(r.POIN ?? 0)));
+
+        var vchPakai = await conn.QueryAsync("""
+            SELECT FIRST 25 TRIM(vp.NOTRANS) AS NOTRANS, vp.TGL_PENUKARAN AS TGL, TRIM(vp.KODE_VOUCHER) AS KV, COALESCE(v.NILAI, 0) AS NILAI
+            FROM VOUCHER_PAKAI vp LEFT JOIN VOUCHER v ON TRIM(v.KODE_VOUCHER) = TRIM(vp.KODE_VOUCHER)
+            WHERE UPPER(TRIM(vp.KODE_PELANGGAN)) = UPPER(@K) ORDER BY vp.TGL_PENUKARAN DESC
+            """, new { K = k });
+        foreach (var r in vchPakai)
+            entries.Add(new("Voucher", Convert.ToString(r.NOTRANS) ?? "", r.TGL is null or DBNull ? null : Convert.ToDateTime(r.TGL), $"Kode: {Convert.ToString(r.KV)}", Convert.ToDecimal(r.NILAI ?? 0)));
+
+        var hadiah = await conn.QueryAsync("""
+            SELECT FIRST 25 TRIM(NOTRANS) AS NOTRANS, TGL, TRIM(COALESCE(KETERANGAN, '')) AS KET, COALESCE(TOTAL, 0) AS TOT
+            FROM PELANGGAN_HADIAH WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K) ORDER BY TGL DESC
+            """, new { K = k });
+        foreach (var r in hadiah)
+            entries.Add(new("Hadiah", Convert.ToString(r.NOTRANS) ?? "", r.TGL is null or DBNull ? null : Convert.ToDateTime(r.TGL), Convert.ToString(r.KET) ?? "Hadiah member", Convert.ToDecimal(r.TOT ?? 0)));
+
+        return Ok(ApiResponse<CustomerLoyaltyHistoryDto>.Ok(new CustomerLoyaltyHistoryDto(
+            KodePelanggan: Convert.ToString(pel.KODE)?.Trim() ?? k,
+            SaldoPoin: saldo,
+            NilaiSatuPoin: nilaiSatuPoin,
+            EstimasiNilaiPoin: saldo * nilaiSatuPoin,
+            Expired: exp,
+            IsExpired: exp.HasValue && exp.Value < DateTime.Today,
+            Entries: entries.OrderByDescending(e => e.Tanggal ?? DateTime.MinValue).ToList())));
+    }
+
+    [HttpPost("customers/points/reset")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> ResetCustomerPoints([FromBody] ResetPointsRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 pelanggan."));
+        var userId = User.Identity?.Name ?? "API";
+        var alasan = string.IsNullOrWhiteSpace(req.Alasan) ? "Reset Poin Manual" : req.Alasan.Trim();
+
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int count = 0;
+            foreach (var k in codes)
+            {
+                var saldo = await conn.ExecuteScalarAsync<int>("SELECT COALESCE(POIN, 0) FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = k }, tx);
+                int u = await conn.ExecuteAsync("UPDATE PELANGGAN SET POIN = 0 WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = k }, tx);
+                if (u > 0)
+                {
+                    count++;
+                    await UserLogService.WriteAsync(conn, tx, userId, k, $"Reset Poin Pelanggan {k} (Saldo lama: {saldo}) - {alasan}", "Update");
+                }
+            }
+            return count;
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected)));
+    }
+
+    [HttpPost("customers/extend-expired")]
+    [RequireMenu("MN0068")]
+    public async Task<IActionResult> ExtendCustomerExpired([FromBody] ExtendExpiredRequest req)
+    {
+        var codes = NormalizeCodes(req.Codes);
+        if (codes.Count == 0) return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 pelanggan."));
+        var userId = User.Identity?.Name ?? "API";
+
+        int affected = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int count = 0;
+            foreach (var k in codes)
+            {
+                DateTime targetDate;
+                if (req.NewExpiredDate.HasValue)
+                    targetDate = req.NewExpiredDate.Value.Date;
+                else
+                {
+                    var curExp = await conn.ExecuteScalarAsync<DateTime?>("SELECT EXPIRED FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = k }, tx);
+                    var baseDate = (curExp.HasValue && curExp.Value.Date >= DateTime.Today) ? curExp.Value.Date : DateTime.Today;
+                    targetDate = baseDate.AddMonths(Math.Max(1, req.AddMonths ?? 12));
+                }
+
+                int u = await conn.ExecuteAsync("UPDATE PELANGGAN SET EXPIRED = @Exp WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { Exp = targetDate, K = k }, tx);
+                if (u > 0)
+                {
+                    count++;
+                    await UserLogService.WriteAsync(conn, tx, userId, k, $"Perpanjang Expired Pelanggan {k} s/d {targetDate:dd/MM/yyyy}", "Update");
+                }
+            }
+            return count;
+        });
+        return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected)));
     }
 
     // ==================== SERVICE (MN0070) ====================
@@ -1069,6 +2561,82 @@ public sealed class MasterController : ControllerBase
         await ExecUpsertAsync("UPDATE OR INSERT INTO CABANG (KODE_CABANG, NAMA_CABANG, AKTIF) VALUES (@K, @Nm, 1) MATCHING (KODE_CABANG)",
             body.GetValueOrDefault("kodeCabang"), body.GetValueOrDefault("namaCabang"));
 
+    [HttpDelete("branches/{kode}")]
+    [RequireMenu("MN0077")]
+    public async Task<IActionResult> DeleteBranch(string kode)
+    {
+        var k = kode.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await conn.ExecuteAsync("DELETE FROM CABANG WHERE UPPER(TRIM(KODE_CABANG)) = UPPER(@K)", new { K = k }, tx);
+            await UserLogService.WriteAsync(conn, tx, userId, k, $"Delete Cabang : {k}", "Delete");
+        });
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Deleted = true }));
+    }
+
+    [HttpDelete("warehouses/{kode}")]
+    [RequireMenu("MN0074")]
+    public async Task<IActionResult> DeleteWarehouse(string kode)
+    {
+        var k = kode.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var used = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM STOK_BARANG_GUDANG WHERE UPPER(TRIM(KODE_GUDANG)) = UPPER(@K) AND COALESCE(STOK_AKHIR, 0) <> 0", new { K = k });
+        if (used > 0) return Conflict(ApiResponse<object>.Fail($"Gudang [{k}] masih memiliki stok aktif pada {used} item."));
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync("DELETE FROM GUDANG WHERE UPPER(TRIM(KODE_GUDANG)) = UPPER(@K)", new { K = k }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Delete Gudang : {k}", "Delete");
+        });
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Deleted = true }));
+    }
+
+    [HttpDelete("banks/{kode}")]
+    [RequireMenu("MN0076")]
+    public async Task<IActionResult> DeleteBank(string kode)
+    {
+        var k = kode.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var used = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_JUAL WHERE UPPER(TRIM(COALESCE(KODE_BANK, ''))) = UPPER(@K)", new { K = k });
+        if (used > 0) return Conflict(ApiResponse<object>.Fail($"Bank [{k}] sudah terpakai pada {used} transaksi penjualan."));
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync("DELETE FROM BANK WHERE UPPER(TRIM(KODE_BANK)) = UPPER(@K)", new { K = k }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Delete Bank : {k}", "Delete");
+        });
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Deleted = true }));
+    }
+
+    [HttpDelete("services/{kode}")]
+    [RequireMenu("MN0070")]
+    public async Task<IActionResult> DeleteService(string kode)
+    {
+        var k = kode.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var used = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_SERVICE WHERE UPPER(TRIM(COALESCE(KODE_SERVICE, ''))) = UPPER(@K)", new { K = k });
+        if (used > 0)
+        {
+            await _db.ExecuteInTransactionAsync(async (c, tx) =>
+            {
+                await c.ExecuteAsync("UPDATE SERVICE SET AKTIF = 0 WHERE UPPER(TRIM(KODE_SERVICE)) = UPPER(@K)", new { K = k }, tx);
+                await UserLogService.WriteAsync(c, tx, userId, k, $"Nonaktifkan Jasa : {k}", "Update");
+            });
+            return Ok(ApiResponse<object>.Ok(new { Kode = k, SoftDeleted = true }));
+        }
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync("DELETE FROM SERVICE WHERE UPPER(TRIM(KODE_SERVICE)) = UPPER(@K)", new { K = k }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Delete Jasa : {k}", "Delete");
+        });
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Deleted = true }));
+    }
+
     private async Task<IActionResult> QueryLookupAsync(string sql, string? q)
     {
         await using var conn = _db.CreateConnection();
@@ -1081,9 +2649,12 @@ public sealed class MasterController : ControllerBase
     {
         if (string.IsNullOrWhiteSpace(kode))
             return BadRequest(ApiResponse<object>.Fail("Kode wajib diisi."));
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        await conn.ExecuteAsync(sql, new { K = kode.Trim(), Nm = string.IsNullOrWhiteSpace(nama) ? kode.Trim() : nama.Trim() });
+        var userId = User.Identity?.Name ?? "API";
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await conn.ExecuteAsync(sql, new { K = kode.Trim(), Nm = string.IsNullOrWhiteSpace(nama) ? kode.Trim() : nama.Trim() }, tx);
+            await UserLogService.WriteAsync(conn, tx, userId, kode.Trim(), $"Simpan Referensi : {kode.Trim()}", "Update");
+        });
         _catalog.Invalidate();
         return Ok(ApiResponse<object>.Ok(new { Kode = kode.Trim(), Saved = true }));
     }
@@ -1091,6 +2662,7 @@ public sealed class MasterController : ControllerBase
     private async Task<IActionResult> DeleteRefWithBarangGuardAsync(string table, string pkCol, string barangCol, string label, string kode)
     {
         string k = kode.Trim();
+        var userId = User.Identity?.Name ?? "API";
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         var used = await conn.ExecuteScalarAsync<int>(
@@ -1099,7 +2671,11 @@ public sealed class MasterController : ControllerBase
         if (used > 0)
             return Conflict(ApiResponse<object>.Fail($"Maaf {label} [{k}] tidak dapat dihapus karena masih terpakai pada {used} item barang."));
 
-        await conn.ExecuteAsync($"DELETE FROM {table} WHERE UPPER(TRIM({pkCol})) = UPPER(@K)", new { K = k });
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync($"DELETE FROM {table} WHERE UPPER(TRIM({pkCol})) = UPPER(@K)", new { K = k }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Delete {label} : {k}", "Delete");
+        });
         _catalog.Invalidate();
         return Ok(ApiResponse<object>.Ok(new { Kode = k, Deleted = true }));
     }

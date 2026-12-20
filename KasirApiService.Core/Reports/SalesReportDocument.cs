@@ -172,3 +172,4 @@ public sealed class SalesReportDocument : IDocument
             .Text(text).FontSize(7.1f).Bold().FontColor(PdfDocumentStyles.PrimaryColor);
     }
 }
+

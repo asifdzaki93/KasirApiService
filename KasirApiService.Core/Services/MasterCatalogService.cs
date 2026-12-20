@@ -128,6 +128,7 @@ public sealed class MasterCatalogService
         public required Dictionary<string, CatalogItem> ByBarcode2 { get; init; }
         public required Dictionary<string, (CatalogItem Item, UnitConversionDto Unit)> ByUnitBarcode { get; init; }
         public required MasterLookupsResponse Lookups { get; init; }
+        public string NamaPerusahaan { get; init; } = string.Empty;
     }
 
     private async Task<CatalogSnapshot> GetSnapshotAsync(bool forceRefresh = false)
@@ -345,8 +346,10 @@ public sealed class MasterCatalogService
             .Where(x => !string.IsNullOrEmpty(x.Kode))
             .ToList();
 
-        int barcodeSameAsCode = await conn.ExecuteScalarAsync<int?>(
-            "SELECT FIRST 1 COALESCE(BARCODE_SM_KODE, 1) FROM SETING") ?? 1;
+        var settingRow = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 COALESCE(BARCODE_SM_KODE, 1) AS BARCODE_SM_KODE, TRIM(COALESCE(NAMA_PERUSAHAAN, '')) AS NAMA_PERUSAHAAN FROM SETING");
+        int barcodeSameAsCode = settingRow is null ? 1 : Int(settingRow.BARCODE_SM_KODE, 1);
+        string namaPerusahaan = settingRow is null ? string.Empty : Str(settingRow.NAMA_PERUSAHAAN);
 
         var now = DateTime.UtcNow;
         var lookups = new MasterLookupsResponse(divisions, groups, units, racks, suppliers, barcodeSameAsCode, now);
@@ -360,7 +363,8 @@ public sealed class MasterCatalogService
             ByBarcode = byBarcode,
             ByBarcode2 = byBarcode2,
             ByUnitBarcode = byUnitBarcode,
-            Lookups = lookups
+            Lookups = lookups,
+            NamaPerusahaan = namaPerusahaan
         };
     }
 
@@ -377,14 +381,17 @@ public sealed class MasterCatalogService
         string? stockStatus,
         string? sortBy,
         string? sortDir,
-        bool forceRefresh = false)
+        bool forceRefresh = false,
+        string? satuan = null,
+        string? rak = null,
+        string? pemasok = null)
     {
         var snap = await GetSnapshotAsync(forceRefresh);
         limit = Math.Clamp(limit, 1, 200);
         int currentPage = page.HasValue ? Math.Max(1, page.Value) : (offset / limit) + 1;
         int skip = page.HasValue ? (currentPage - 1) * limit : Math.Max(0, offset);
 
-        var filtered = ApplyFilter(snap.Items, q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus).ToList();
+        var filtered = ApplyFilter(snap.Items, q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, satuan, rak, pemasok).ToList();
         bool desc = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase);
 
         IOrderedEnumerable<CatalogItem> sorted = (sortBy?.ToLowerInvariant()) switch
@@ -405,6 +412,42 @@ public sealed class MasterCatalogService
         return (pageRows, PagedMeta.Create(filtered.Count, currentPage, limit));
     }
 
+    public async Task<List<Dictionary<string, object?>>> QueryAllFilteredItemsAsync(
+        string? q,
+        bool includeInactive,
+        string? divisi,
+        string? kelompok,
+        string? jenis,
+        string? konsinyasi,
+        string? stockStatus,
+        string? sortBy,
+        string? sortDir,
+        bool forceRefresh = false,
+        string? satuan = null,
+        string? rak = null,
+        string? pemasok = null)
+    {
+        var snap = await GetSnapshotAsync(forceRefresh);
+        var filtered = ApplyFilter(snap.Items, q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, satuan, rak, pemasok).ToList();
+        bool desc = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase);
+
+        IOrderedEnumerable<CatalogItem> sorted = (sortBy?.ToLowerInvariant()) switch
+        {
+            "kode" or "col1" => desc ? filtered.OrderByDescending(i => i.KodeBarang, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.KodeBarang, StringComparer.OrdinalIgnoreCase),
+            "barcode" or "col2" => desc ? filtered.OrderByDescending(i => i.Barcode, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.Barcode, StringComparer.OrdinalIgnoreCase),
+            "divisi" or "col4" => desc ? filtered.OrderByDescending(i => i.Divisi, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.Divisi, StringComparer.OrdinalIgnoreCase),
+            "satuan" or "col5" => desc ? filtered.OrderByDescending(i => i.Satuan, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.Satuan, StringComparer.OrdinalIgnoreCase),
+            "hrg_beli" or "beli" => desc ? filtered.OrderByDescending(i => i.HrgBeli) : filtered.OrderBy(i => i.HrgBeli),
+            "stok" or "col6" => desc ? filtered.OrderByDescending(i => i.StokAkhir) : filtered.OrderBy(i => i.StokAkhir),
+            "harga" or "col7" => desc ? filtered.OrderByDescending(i => i.HrgJual) : filtered.OrderBy(i => i.HrgJual),
+            "nilai_stok" or "nilai" => desc ? filtered.OrderByDescending(i => i.NilaiStok) : filtered.OrderBy(i => i.NilaiStok),
+            "status" or "col8" => desc ? filtered.OrderByDescending(i => i.Aktif) : filtered.OrderBy(i => i.Aktif),
+            _ => desc ? filtered.OrderByDescending(i => i.NamaBarang, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.NamaBarang, StringComparer.OrdinalIgnoreCase)
+        };
+
+        return sorted.Select(i => i.ToApiRow()).ToList();
+    }
+
     public async Task<ItemsSummaryResponse> GetSummaryAsync(
         string? q,
         bool includeInactive,
@@ -413,13 +456,16 @@ public sealed class MasterCatalogService
         string? jenis,
         string? konsinyasi,
         string? stockStatus,
-        bool forceRefresh = false)
+        bool forceRefresh = false,
+        string? satuan = null,
+        string? rak = null,
+        string? pemasok = null)
     {
         var snap = await GetSnapshotAsync(forceRefresh);
         int totalSku = 0, totalAktif = 0, lowStock = 0, zeroStock = 0, konsinyasiCnt = 0;
         decimal valHpp = 0m, valBeli = 0m, valPosHpp = 0m;
 
-        foreach (var item in ApplyFilter(snap.Items, q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus))
+        foreach (var item in ApplyFilter(snap.Items, q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, satuan, rak, pemasok))
         {
             totalSku++;
             if (item.Aktif == 1) totalAktif++;
@@ -487,6 +533,83 @@ public sealed class MasterCatalogService
         Tiers: item.Tiers,
         Units: item.Units);
 
+    public async Task<(List<LabelRenderItem> Items, string CompanyName)> GetLabelItemsAsync(IEnumerable<BarcodePdfItem> requests, bool forceRefresh = false)
+    {
+        var snap = await GetSnapshotAsync(forceRefresh);
+        var result = new List<LabelRenderItem>();
+        var groupMap = snap.Lookups.Groups.ToDictionary(g => g.Kode, g => g.Nama, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var req in requests)
+        {
+            var code = req.KodeBarang?.Trim();
+            if (string.IsNullOrEmpty(code)) continue;
+            if (!snap.ByKode.TryGetValue(code, out var item)) continue;
+
+            // Paritas query FrmViewPriceTag di KASIR.exe: FIRST 1 konversi_satuan ORDER BY jml_konversi
+            var firstUnit = item.Units.OrderBy(u => u.JmlKonversi).FirstOrDefault();
+            decimal hrgKonversi = firstUnit is not null && firstUnit.JmlKonversi > 0 && firstUnit.HrgPersatuan > 0
+                ? firstUnit.JmlKonversi * firstUnit.HrgPersatuan
+                : 0m;
+            string satuanKonversi = firstUnit is not null && firstUnit.JmlKonversi > 0
+                ? $"{firstUnit.KodeSatuan} (isi {firstUnit.JmlKonversi})"
+                : string.Empty;
+
+            string namaKelompok = !string.IsNullOrWhiteSpace(item.Kelompok) && groupMap.TryGetValue(item.Kelompok, out var gn)
+                ? gn
+                : item.Kelompok;
+
+            var tier1 = item.Tiers.Count > 0 ? item.Tiers[0] : null;
+            int min1 = tier1?.MinQty ?? 0;
+            int max1 = tier1?.MaxQty ?? 0;
+
+            int copies = Math.Clamp(req.Copies, 1, 500);
+            var labelItem = new LabelRenderItem(
+                item.KodeBarang,
+                item.Barcode,
+                item.Barcode2,
+                item.NamaBarang,
+                item.Alias,
+                item.Satuan,
+                item.KodeRak,
+                item.HrgJual,
+                item.HrgTingkat1,
+                min1,
+                max1,
+                hrgKonversi,
+                satuanKonversi,
+                namaKelompok);
+            for (int i = 0; i < copies; i++)
+                result.Add(labelItem);
+        }
+        return (result, snap.NamaPerusahaan);
+    }
+
+    public async Task<List<SelectedCatalogExportRow>> GetExportRowsAsync(IEnumerable<string> codes, bool forceRefresh = false)
+    {
+        var snap = await GetSnapshotAsync(forceRefresh);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var rows = new List<SelectedCatalogExportRow>();
+        foreach (var raw in codes)
+        {
+            var code = raw?.Trim();
+            if (string.IsNullOrEmpty(code) || !seen.Add(code)) continue;
+            if (!snap.ByKode.TryGetValue(code, out var item)) continue;
+            rows.Add(new SelectedCatalogExportRow(
+                item.KodeBarang,
+                item.Barcode,
+                item.NamaBarang,
+                item.Satuan,
+                item.KodeRak,
+                item.Pemasok,
+                item.HrgBeli,
+                item.HrgJual,
+                item.StokAkhir,
+                item.NilaiStok,
+                item.Aktif));
+        }
+        return rows;
+    }
+
     private static IEnumerable<CatalogItem> ApplyFilter(
         IEnumerable<CatalogItem> source,
         string? q,
@@ -495,11 +618,17 @@ public sealed class MasterCatalogService
         string? kelompok,
         string? jenis,
         string? konsinyasi,
-        string? stockStatus)
+        string? stockStatus,
+        string? satuan = null,
+        string? rak = null,
+        string? pemasok = null)
     {
         var query = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
         var div = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim();
         var kel = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim();
+        var sat = string.IsNullOrWhiteSpace(satuan) ? null : satuan.Trim();
+        var rk = string.IsNullOrWhiteSpace(rak) ? null : rak.Trim();
+        var pms = string.IsNullOrWhiteSpace(pemasok) ? null : pemasok.Trim();
         var jns = string.IsNullOrWhiteSpace(jenis) || string.Equals(jenis.Trim(), "all", StringComparison.OrdinalIgnoreCase) ? null : jenis.Trim();
         int? konsi = konsinyasi?.Trim().ToLowerInvariant() switch
         {
@@ -515,6 +644,9 @@ public sealed class MasterCatalogService
             if (!includeInactive && item.Aktif != 1) continue;
             if (div is not null && !string.Equals(item.Divisi, div, StringComparison.OrdinalIgnoreCase)) continue;
             if (kel is not null && !string.Equals(item.Kelompok, kel, StringComparison.OrdinalIgnoreCase)) continue;
+            if (sat is not null && !string.Equals(item.Satuan, sat, StringComparison.OrdinalIgnoreCase)) continue;
+            if (rk is not null && !string.Equals(item.KodeRak, rk, StringComparison.OrdinalIgnoreCase)) continue;
+            if (pms is not null && !string.Equals(item.Pemasok, pms, StringComparison.OrdinalIgnoreCase)) continue;
             if (jns is not null && !string.Equals(item.Jenis, jns, StringComparison.OrdinalIgnoreCase)) continue;
             if (konsi.HasValue && item.Konsinyasi != konsi.Value) continue;
 
@@ -552,3 +684,4 @@ public sealed class MasterCatalogService
     private static decimal Dec(object? v) => v is null or DBNull ? 0m : Convert.ToDecimal(v);
     private static DateTime? Date(object? v) => v is null or DBNull ? null : Convert.ToDateTime(v);
 }
+

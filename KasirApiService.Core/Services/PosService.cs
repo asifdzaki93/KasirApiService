@@ -50,12 +50,57 @@ public sealed class PosService
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
             var seting = await conn.QueryFirstAsync<dynamic>(
-                "SELECT FIRST 1 TRIM(PREFIK_JUAL) AS PREFIK_JUAL, TRIM(GUDANG_PENJUALAN) AS GUDANG_PENJUALAN FROM SETING",
+                "SELECT FIRST 1 TRIM(PREFIK_JUAL) AS PREFIK_JUAL, TRIM(GUDANG_PENJUALAN) AS GUDANG_PENJUALAN, COALESCE(NILAI_POIN, 0) AS NILAI_POIN FROM SETING",
                 transaction: tx);
             string prefik = Convert.ToString(seting.PREFIK_JUAL) ?? "TS";
+            decimal nilaiSatuPoin = Convert.ToDecimal(seting.NILAI_POIN ?? 0m);
             string gudang = string.IsNullOrWhiteSpace(req.KodeGudang)
                 ? (Convert.ToString(seting.GUDANG_PENJUALAN) ?? "GD01")
                 : req.KodeGudang.Trim();
+
+            var kdPelClean = string.IsNullOrWhiteSpace(req.KodePelanggan) ? "Tunai" : req.KodePelanggan.Trim();
+
+            // Validasi Voucher bila dipakai
+            if (!string.IsNullOrWhiteSpace(req.KodeVoucher) && req.NilaiVoucher > 0)
+            {
+                var v = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                    "SELECT FIRST 1 STATUS, TGL_MULAI, TGL_AKHIR, COALESCE(JML, 0) AS JML, COALESCE(PENUKARAN, 0) AS PENUKARAN FROM VOUCHER WHERE UPPER(TRIM(KODE_VOUCHER)) = UPPER(@Kv)",
+                    new { Kv = req.KodeVoucher.Trim() }, tx)
+                    ?? throw new InvalidOperationException($"Voucher '{req.KodeVoucher}' tidak ditemukan.");
+                int vStatus = Convert.ToInt32(v.STATUS ?? 0);
+                if (vStatus != 1)
+                    throw new InvalidOperationException($"Voucher '{req.KodeVoucher}' tidak aktif.");
+                DateTime? tMulai = v.TGL_MULAI is null or DBNull ? null : Convert.ToDateTime(v.TGL_MULAI).Date;
+                DateTime? tAkhir = v.TGL_AKHIR is null or DBNull ? null : Convert.ToDateTime(v.TGL_AKHIR).Date;
+                if ((tMulai.HasValue && DateTime.Today < tMulai.Value) || (tAkhir.HasValue && DateTime.Today > tAkhir.Value))
+                    throw new InvalidOperationException($"Voucher '{req.KodeVoucher}' di luar masa berlaku.");
+                int jml = Convert.ToInt32(v.JML ?? 0);
+                int pakai = Convert.ToInt32(v.PENUKARAN ?? 0);
+                if (jml > 0 && pakai >= jml)
+                    throw new InvalidOperationException($"Kuota voucher '{req.KodeVoucher}' sudah habis.");
+            }
+
+            // Validasi Poin Tukar bila dipakai
+            decimal nilaiPoinEfektif = req.NilaiPoin;
+            if (req.PoinTukar > 0)
+            {
+                if (kdPelClean.Equals("Tunai", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Penukaran poin hanya berlaku untuk pelanggan member.");
+                var pel = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                    "SELECT FIRST 1 COALESCE(POIN, 0) AS POIN, COALESCE(STPOIN, 0) AS STPOIN, EXPIRED FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@Kp)",
+                    new { Kp = kdPelClean }, tx)
+                    ?? throw new KeyNotFoundException($"Pelanggan '{kdPelClean}' tidak ditemukan.");
+                if (Convert.ToInt32(pel.STPOIN ?? 0) != 1)
+                    throw new InvalidOperationException("Program poin untuk pelanggan ini tidak aktif.");
+                DateTime? exp = pel.EXPIRED is null or DBNull ? null : Convert.ToDateTime(pel.EXPIRED).Date;
+                if (exp.HasValue && exp.Value < DateTime.Today)
+                    throw new InvalidOperationException($"Keanggotaan member telah kadaluarsa pada {exp.Value:dd/MM/yyyy}.");
+                int saldoPoin = Convert.ToInt32(pel.POIN ?? 0);
+                if (saldoPoin < req.PoinTukar)
+                    throw new InvalidOperationException($"Saldo poin tidak cukup (tersedia {saldoPoin}, dibutuhkan {req.PoinTukar}).");
+                if (nilaiPoinEfektif <= 0 && nilaiSatuPoin > 0)
+                    nilaiPoinEfektif = req.PoinTukar * nilaiSatuPoin;
+            }
 
             var periode = await conn.ExecuteScalarAsync<string?>(
                 "SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1",
@@ -111,7 +156,7 @@ public sealed class PosService
                 req.NoRefBank,
                 req.NilaiKartu,
                 req.PoinTukar,
-                req.NilaiPoin,
+                NilaiPoin = nilaiPoinEfektif,
                 TotalTrans = totalJual,
                 req.Dibayar,
                 req.AdminKartuNilai,
@@ -170,7 +215,15 @@ public sealed class PosService
                 await conn.ExecuteAsync("""
                     INSERT INTO VOUCHER_PAKAI (KODE_VOUCHER, KODE_PELANGGAN, TGL_PENUKARAN, JAM_PENUKARAN, NOTRANS)
                     VALUES (@Kv, @Kp, CURRENT_DATE, CURRENT_TIME, @Notrans)
-                    """, new { Kv = req.KodeVoucher.Trim(), Kp = req.KodePelanggan ?? "Tunai", Notrans = notrans }, tx);
+                    """, new { Kv = req.KodeVoucher.Trim(), Kp = kdPelClean, Notrans = notrans }, tx);
+            }
+
+            // Deduct customer points (trigger TRANS_JUAL_RELASI inserts POIN_PAKAI automatically)
+            if (req.PoinTukar > 0 && !kdPelClean.Equals("Tunai", StringComparison.OrdinalIgnoreCase))
+            {
+                await conn.ExecuteAsync(
+                    "UPDATE PELANGGAN SET POIN = COALESCE(POIN, 0) - @P WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@Kp)",
+                    new { P = req.PoinTukar, Kp = kdPelClean }, tx);
             }
 
             // Handle Credit Installments
@@ -385,18 +438,36 @@ public sealed class PosService
 
     public async Task<object> RedeemPointsAsync(PointOrGiftRedeemRequest req, string kodeKaryawan)
     {
+        if (req.Items.Count == 0)
+            throw new ArgumentException("Daftar barang penukaran poin tidak boleh kosong.");
+
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
+            var kp = req.KodePelanggan.Trim();
+            var pel = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                "SELECT FIRST 1 COALESCE(POIN, 0) AS POIN, COALESCE(STPOIN, 0) AS STPOIN, EXPIRED FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@Kp)",
+                new { Kp = kp }, tx)
+                ?? throw new KeyNotFoundException($"Pelanggan '{kp}' tidak ditemukan.");
+            if (Convert.ToInt32(pel.STPOIN ?? 0) != 1)
+                throw new InvalidOperationException("Program poin untuk pelanggan ini tidak aktif.");
+            DateTime? exp = pel.EXPIRED is null or DBNull ? null : Convert.ToDateTime(pel.EXPIRED).Date;
+            if (exp.HasValue && exp.Value < DateTime.Today)
+                throw new InvalidOperationException($"Keanggotaan member telah kadaluarsa pada {exp.Value:dd/MM/yyyy}.");
+
+            int totalPoin = req.Items.Sum(x => x.PoinTukar * (int)x.Jml);
+            int saldoPoin = Convert.ToInt32(pel.POIN ?? 0);
+            if (saldoPoin < totalPoin)
+                throw new InvalidOperationException($"Saldo poin tidak cukup (tersedia {saldoPoin}, dibutuhkan {totalPoin}).");
+
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
             var gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? "GD01" : req.KodeGudang.Trim();
             string notrans = $"TP{DateTime.Now:yyMMddHHmmss}";
-            int totalPoin = req.Items.Sum(x => x.PoinTukar * (int)x.Jml);
             decimal totalNilai = req.Items.Sum(x => x.Nilai * x.Jml);
 
             await conn.ExecuteAsync("""
                 INSERT INTO PELANGGAN_TUKAR_POIN (NOTRANS, KODE_PELANGGAN, TGL, JAM, KODE_KARYAWAN, TOTAL_NILAI, TOTAL_POIN, KETERANGAN)
                 VALUES (@No, @Kp, CURRENT_DATE, CURRENT_TIME, @KdKar, @Nilai, @Poin, @Ket)
-                """, new { No = notrans, Kp = req.KodePelanggan.Trim(), KdKar = kodeKaryawan, Nilai = totalNilai, Poin = totalPoin, Ket = req.Keterangan ?? "" }, tx);
+                """, new { No = notrans, Kp = kp, KdKar = kodeKaryawan, Nilai = totalNilai, Poin = totalPoin, Ket = req.Keterangan ?? "" }, tx);
 
             int ur = 1;
             foreach (var it in req.Items)
@@ -413,10 +484,11 @@ public sealed class PosService
                 await InsertKartuStokAsync(conn, tx, periode, it.KodeBarang.Trim(), nm, notrans, 0, it.Jml);
             }
 
-            await conn.ExecuteAsync("UPDATE PELANGGAN SET POIN = COALESCE(POIN, 0) - @P WHERE TRIM(KODE_PELANGGAN) = @Kp",
-                new { P = totalPoin, Kp = req.KodePelanggan.Trim() }, tx);
+            await conn.ExecuteAsync("UPDATE PELANGGAN SET POIN = COALESCE(POIN, 0) - @P WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@Kp)",
+                new { P = totalPoin, Kp = kp }, tx);
+            await UserLogService.WriteAsync(conn, tx, kodeKaryawan, notrans, $"Tukar Poin Pelanggan {kp} ({totalPoin} poin)", "Insert");
 
-            return new { Notrans = notrans, TotalPoin = totalPoin };
+            return new { Notrans = notrans, TotalPoin = totalPoin, SisaPoin = saldoPoin - totalPoin };
         });
     }
 
@@ -448,6 +520,7 @@ public sealed class PosService
                 await UpdateGudangStockAsync(conn, tx, periode, gudang, it.KodeBarang.Trim(), 0, it.Jml);
                 await InsertKartuStokAsync(conn, tx, periode, it.KodeBarang.Trim(), nm, notrans, 0, it.Jml);
             }
+            await UserLogService.WriteAsync(conn, tx, kodeKaryawan, notrans, $"Pemberian Hadiah Pelanggan {req.KodePelanggan.Trim()}", "Insert");
             return new { Notrans = notrans, Total = total };
         });
     }
