@@ -33,12 +33,22 @@ public sealed class ReportsAdminController : ControllerBase
 
     // ==================== LAPORAN & STATISTIK (MN0078–MN0144) ====================
     [HttpGet("reports/dashboard")]
+    [ProducesResponseType(typeof(ApiResponse<DashboardSummaryDto>), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetDashboard([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null) =>
-        Ok(ApiResponse<object>.Ok(await _reports.GetDashboardSummaryAsync(from, to)));
+        Ok(ApiResponse<DashboardSummaryDto>.Ok(await _reports.GetDashboardSummaryAsync(from, to)));
 
     [HttpGet("reports/trends")]
+    [ProducesResponseType(typeof(ApiResponse<TrendResponseDto>), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetTrends([FromQuery] string granularity = "daily", [FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null) =>
-        Ok(ApiResponse<object>.Ok(await _reports.GetTrendsAsync(granularity, from, to)));
+        Ok(ApiResponse<TrendResponseDto>.Ok(await _reports.GetTrendsAsync(granularity, from, to)));
+
+    [HttpGet("reports/sales-by-group")]
+    [ProducesResponseType(typeof(ApiResponse<SalesByGroupResponseDto>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetSalesByGroup(
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] int limit = 50) =>
+        Ok(ApiResponse<SalesByGroupResponseDto>.Ok(await _reports.GetSalesByGroupSummaryAsync(from, to, limit)));
 
     [HttpGet("reports/expiring")]
     public async Task<IActionResult> GetExpiring([FromQuery] int days = 30) =>
@@ -487,9 +497,9 @@ public sealed class ReportsAdminController : ControllerBase
                 COALESCE(JML_BAYAR, 0) AS TOTAL_TRANS
             FROM TRANS_BELI
             WHERE UPPER(TRIM(KODE)) = 'PR'
-              AND TGL_TRANS BETWEEN @From AND @To
+              AND TGL_TRANS >= @From AND TGL_TRANS < @ToNext
             ORDER BY TGL_TRANS DESC, NOTRANS DESC
-            """, new { From = dFrom, To = dTo });
+            """, new { From = dFrom, ToNext = dTo.AddDays(1) });
         return Ok(ApiResponse<object>.Ok(rows));
     }
 

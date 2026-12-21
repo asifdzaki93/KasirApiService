@@ -352,7 +352,7 @@ public sealed class ReportService
 
     // ==================== DASHBOARD & UTILITIES ====================
 
-    public async Task<object> GetDashboardSummaryAsync(DateTime? from = null, DateTime? to = null)
+    public async Task<DashboardSummaryDto> GetDashboardSummaryAsync(DateTime? from = null, DateTime? to = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -362,6 +362,7 @@ public sealed class ReportService
         var headerAgg = await conn.QueryFirstAsync<dynamic>("""
             SELECT
                 COUNT(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN 1 END) AS TOTAL_TRANSAKSI,
+                COUNT(CASE WHEN UPPER(TRIM(KODE)) = 'TS' AND COALESCE(STATUS_TERBAYAR, 1) = 1 THEN 1 END) AS TRANSAKSI_LUNAS,
                 COALESCE(SUM(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN COALESCE(POTONGAN, 0) ELSE 0 END), 0) AS TOTAL_POTONGAN
             FROM TRANS_JUAL
             WHERE TGL_TRANS >= @From AND TGL_TRANS < @ToNext
@@ -381,16 +382,34 @@ public sealed class ReportService
             WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
             """, new { From = dFrom, ToNext = dToNext });
 
-        var lowStockCount = await conn.ExecuteScalarAsync<int>("""
-            SELECT COUNT(*) FROM BARANG
+        var stockAgg = await conn.QueryFirstAsync<dynamic>("""
+            SELECT
+                COUNT(*) AS TOTAL_BARANG_AKTIF,
+                COUNT(CASE WHEN COALESCE(STOK_AKHIR, 0) > 0
+                    AND COALESCE(STOK_AKHIR, 0) <= CASE WHEN COALESCE(STOK_MIN, 0) > 0 THEN STOK_MIN ELSE 5 END
+                    THEN 1 END) AS STOK_MENIPIS,
+                COALESCE(SUM(CASE WHEN COALESCE(STOK_AKHIR, 0) > 0
+                    THEN COALESCE(STOK_AKHIR, 0) * COALESCE(HRG_BELI, 0)
+                    ELSE 0 END), 0) AS TOTAL_NILAI_STOK
+            FROM BARANG
             WHERE COALESCE(AKTIF, 1) = 1
-              AND COALESCE(STOK_MIN, 0) > 0
-              AND COALESCE(STOK_AKHIR, 0) > 0
-              AND COALESCE(STOK_AKHIR, 0) <= COALESCE(STOK_MIN, 0)
             """);
 
-        var totalItems = await conn.ExecuteScalarAsync<int>(
-            "SELECT COUNT(*) FROM BARANG WHERE COALESCE(AKTIF, 1) = 1");
+        var poAgg = await conn.QueryFirstAsync<dynamic>("""
+            SELECT
+                COUNT(*) AS PO_AKTIF_COUNT,
+                COALESCE(SUM(COALESCE(POTONGAN, 0)), 0) AS PO_POTONGAN,
+                COALESCE(SUM(COALESCE(BIAYA_LAIN, 0)), 0) AS PO_BIAYA_LAIN
+            FROM TRANS_BELI
+            WHERE COALESCE(STATUS_BELI, 0) = 0
+            """);
+
+        var poDetilTotal = await conn.ExecuteScalarAsync<decimal>("""
+            SELECT COALESCE(SUM(COALESCE(d.SUBTOTAL, COALESCE(d.QTY, 0) * COALESCE(d.HRG_BELI, 0))), 0)
+            FROM TRANS_BELI b
+            JOIN TRANS_BELI_DETIL d ON TRIM(d.NOTRANS) = TRIM(b.NOTRANS)
+            WHERE COALESCE(b.STATUS_BELI, 0) = 0
+            """);
 
         var piutangSaldo = await conn.ExecuteScalarAsync<decimal>(
             "SELECT COALESCE(SUM(JML_SALDO), 0) FROM VIEW_CICILAN");
@@ -398,17 +417,35 @@ public sealed class ReportService
         var hutangSaldo = await conn.ExecuteScalarAsync<decimal>(
             "SELECT COALESCE(SUM(JML_SALDO), 0) FROM VIEW_HUTANG");
 
-        decimal omzet = Convert.ToDecimal(detailAgg.NET_OMZET) - Convert.ToDecimal(headerAgg.TOTAL_POTONGAN);
-        decimal hpp = Convert.ToDecimal(detailAgg.NET_HPP);
+        decimal totalOmzet = Convert.ToDecimal(detailAgg.NET_OMZET) - Convert.ToDecimal(headerAgg.TOTAL_POTONGAN);
+        decimal totalHpp = Convert.ToDecimal(detailAgg.NET_HPP);
+        decimal totalLaba = totalOmzet - totalHpp;
+        int totalTransaksi = Convert.ToInt32(headerAgg.TOTAL_TRANSAKSI);
+        int transaksiLunas = Convert.ToInt32(headerAgg.TRANSAKSI_LUNAS);
+        int totalItems = Convert.ToInt32(stockAgg.TOTAL_BARANG_AKTIF);
+        int stokMenipis = Convert.ToInt32(stockAgg.STOK_MENIPIS);
+        decimal totalNilaiStok = Convert.ToDecimal(stockAgg.TOTAL_NILAI_STOK);
+        int poAktifCount = Convert.ToInt32(poAgg.PO_AKTIF_COUNT);
+        decimal poAktifTotal = Math.Max(0m, poDetilTotal - Convert.ToDecimal(poAgg.PO_POTONGAN) + Convert.ToDecimal(poAgg.PO_BIAYA_LAIN));
 
-        return new
+        return new DashboardSummaryDto
         {
+            TotalOmzet = totalOmzet,
+            TotalHpp = totalHpp,
+            TotalLaba = totalLaba,
+            TotalTransaksi = totalTransaksi,
+            TransaksiLunas = transaksiLunas,
+            TotalNilaiStok = totalNilaiStok,
+            StokMenipis = stokMenipis,
+            PoAktifCount = poAktifCount,
+            PoAktifTotal = poAktifTotal,
+
             Tanggal = dFrom == dTo ? dFrom.ToString("yyyy-MM-dd") : $"{dFrom:yyyy-MM-dd} s/d {dTo:yyyy-MM-dd}",
-            TotalTransaksiHariIni = Convert.ToInt32(headerAgg.TOTAL_TRANSAKSI),
-            OmzetHariIni = omzet,
-            LabaKotorHariIni = omzet - hpp,
+            TotalTransaksiHariIni = totalTransaksi,
+            OmzetHariIni = totalOmzet,
+            LabaKotorHariIni = totalLaba,
             TotalBarangAktif = totalItems,
-            BarangStokMinimum = lowStockCount,
+            BarangStokMinimum = stokMenipis,
             TotalPiutang = piutangSaldo,
             TotalHutang = hutangSaldo
         };
@@ -460,7 +497,7 @@ public sealed class ReportService
         return result;
     }
 
-    public async Task<object> GetTrendsAsync(string granularity = "daily", DateTime? from = null, DateTime? to = null)
+    public async Task<TrendResponseDto> GetTrendsAsync(string granularity = "daily", DateTime? from = null, DateTime? to = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -503,10 +540,17 @@ public sealed class ReportService
             ORDER BY 1
             """, new { From = dFrom, ToNext = dToNext })).ToList();
 
-        string FormatBucket(DateTime dt) => granularity.ToLowerInvariant() switch
+        static DateTime StartOfWeekMonday(DateTime dt)
+        {
+            int diff = ((int)dt.DayOfWeek + 6) % 7;
+            return dt.Date.AddDays(-diff);
+        }
+
+        string FormatBucket(DateTime dt) => granularity.Trim().ToLowerInvariant() switch
         {
             "yearly" => dt.ToString("yyyy"),
             "monthly" => dt.ToString("yyyy-MM"),
+            "weekly" => StartOfWeekMonday(dt).ToString("yyyy-MM-dd"),
             _ => dt.ToString("yyyy-MM-dd")
         };
 
@@ -548,16 +592,82 @@ public sealed class ReportService
                 cur.TotalBeli + Convert.ToDecimal(p.TOTAL_BELI));
         }
 
-        return map.Select(kv => new
+        var items = map.Select(kv =>
         {
-            Periode = kv.Key,
-            kv.Value.JmlJual,
-            kv.Value.Omzet,
-            kv.Value.Hpp,
-            LabaKotor = kv.Value.Omzet - kv.Value.Hpp,
-            kv.Value.JmlBeli,
-            kv.Value.TotalBeli
+            decimal laba = kv.Value.Omzet - kv.Value.Hpp;
+            return new TrendItemDto
+            {
+                Periode = kv.Key,
+                Omzet = kv.Value.Omzet,
+                Hpp = kv.Value.Hpp,
+                Laba = laba,
+                JmlTrans = kv.Value.JmlJual,
+                JmlJual = kv.Value.JmlJual,
+                LabaKotor = laba,
+                JmlBeli = kv.Value.JmlBeli,
+                TotalBeli = kv.Value.TotalBeli
+            };
         }).ToList();
+
+        return new TrendResponseDto { Items = items };
+    }
+
+    public async Task<SalesByGroupResponseDto> GetSalesByGroupSummaryAsync(DateTime? from = null, DateTime? to = null, int limit = 50)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
+        int safeLimit = Math.Clamp(limit, 1, 500);
+        var master = await LoadMasterLookupsAsync(conn);
+
+        var raw = await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
+                   COALESCE(TJUAL, 1) AS TJUAL,
+                   COALESCE(SUM(COALESCE(QTY, 0)), 0) AS QTY,
+                   COALESCE(SUM((COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0)) - COALESCE(DISKON, 0)), 0) AS OMZET,
+                   COALESCE(SUM(COALESCE(QTY, 0) * COALESCE(HRG_BELI, 0)), 0) AS HPP
+            FROM TRANS_JUAL_DETIL
+            WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
+            GROUP BY 1, 2
+            """, new { From = dFrom, ToNext = dToNext });
+
+        var groupMap = new Dictionary<string, (string Nama, decimal Omzet, decimal Hpp, decimal Qty)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in raw)
+        {
+            string kb = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
+            int sign = Convert.ToInt32(r.TJUAL) == 1 ? 1 : -1;
+            bool hasMeta = master.BarangMap.TryGetValue(kb, out var bm);
+            string kodeKel = hasMeta ? master.KelompokKey(bm!.KelompokKode) : "-";
+            string namaKel = hasMeta ? master.KelompokDisplayName(bm!.KelompokKode) : "Tanpa Kelompok";
+            if (string.IsNullOrWhiteSpace(namaKel)) namaKel = "Tanpa Kelompok";
+
+            groupMap.TryGetValue(kodeKel, out var cur);
+            groupMap[kodeKel] = (
+                namaKel,
+                cur.Omzet + sign * Convert.ToDecimal(r.OMZET),
+                cur.Hpp + sign * Convert.ToDecimal(r.HPP),
+                cur.Qty + sign * Convert.ToDecimal(r.QTY));
+        }
+
+        var ordered = groupMap
+            .Select(kv => new SalesByGroupItemDto
+            {
+                KodeKelompok = kv.Key,
+                NamaKelompok = kv.Value.Nama,
+                Omzet = kv.Value.Omzet,
+                Hpp = kv.Value.Hpp,
+                Laba = kv.Value.Omzet - kv.Value.Hpp,
+                Qty = kv.Value.Qty
+            })
+            .OrderByDescending(x => x.Omzet)
+            .ToList();
+
+        return new SalesByGroupResponseDto
+        {
+            TotalOmzet = ordered.Sum(x => x.Omzet),
+            Items = ordered.Take(safeLimit).ToList()
+        };
     }
 
     public async Task<IEnumerable<object>> GetExpiringItemsAsync(int days = 30)

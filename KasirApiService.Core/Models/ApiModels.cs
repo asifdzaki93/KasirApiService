@@ -118,6 +118,65 @@ public sealed record ItemsSummaryResponse(
     decimal TotalAssetBeli,
     decimal TotalAssetPositiveHpp);
 
+public sealed class DashboardSummaryDto
+{
+    public decimal TotalOmzet { get; set; }
+    public decimal TotalHpp { get; set; }
+    public decimal TotalLaba { get; set; }
+    public int TotalTransaksi { get; set; }
+    public int TransaksiLunas { get; set; }
+    public decimal TotalNilaiStok { get; set; }
+    public int StokMenipis { get; set; }
+    public int PoAktifCount { get; set; }
+    public decimal PoAktifTotal { get; set; }
+
+    // Kompatibilitas field lama (BackOffice)
+    public string Tanggal { get; set; } = string.Empty;
+    public int TotalTransaksiHariIni { get; set; }
+    public decimal OmzetHariIni { get; set; }
+    public decimal LabaKotorHariIni { get; set; }
+    public int TotalBarangAktif { get; set; }
+    public int BarangStokMinimum { get; set; }
+    public decimal TotalPiutang { get; set; }
+    public decimal TotalHutang { get; set; }
+}
+
+public sealed class TrendItemDto
+{
+    public string Periode { get; set; } = string.Empty;
+    public decimal Omzet { get; set; }
+    public decimal Hpp { get; set; }
+    public decimal Laba { get; set; }
+    public int JmlTrans { get; set; }
+
+    // Kompatibilitas field lama
+    public int JmlJual { get; set; }
+    public decimal LabaKotor { get; set; }
+    public int JmlBeli { get; set; }
+    public decimal TotalBeli { get; set; }
+}
+
+public sealed class TrendResponseDto
+{
+    public List<TrendItemDto> Items { get; set; } = [];
+}
+
+public sealed class SalesByGroupItemDto
+{
+    public string KodeKelompok { get; set; } = string.Empty;
+    public string NamaKelompok { get; set; } = string.Empty;
+    public decimal Omzet { get; set; }
+    public decimal Hpp { get; set; }
+    public decimal Laba { get; set; }
+    public decimal Qty { get; set; }
+}
+
+public sealed class SalesByGroupResponseDto
+{
+    public decimal TotalOmzet { get; set; }
+    public List<SalesByGroupItemDto> Items { get; set; } = [];
+}
+
 public sealed record LookupRefDto(
     string Kode,
     string Nama,

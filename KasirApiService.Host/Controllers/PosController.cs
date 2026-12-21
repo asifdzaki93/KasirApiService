@@ -79,7 +79,7 @@ public sealed class PosController : ControllerBase
         var pay = string.IsNullOrWhiteSpace(payment) ? "all" : payment.Trim().ToLowerInvariant();
         var paySt = string.IsNullOrWhiteSpace(paymentStatus) ? "all" : paymentStatus.Trim().ToLowerInvariant();
 
-        var clauses = new List<string> { "TGL_TRANS BETWEEN @From AND @To" };
+        var clauses = new List<string> { "TGL_TRANS >= @From AND TGL_TRANS < @ToNext" };
         if (qTrim is not null)
         {
             clauses.Add("(UPPER(NOTRANS) CONTAINING @Q OR UPPER(NAMA_PELANGGAN) CONTAINING @Q OR UPPER(KODE_PELANGGAN) CONTAINING @Q)");
@@ -113,7 +113,7 @@ public sealed class PosController : ControllerBase
         else if (paySt == "piutang") clauses.Add("COALESCE(STATUS_TERBAYAR, 1) = 0");
 
         var where = string.Join(" AND ", clauses);
-        var param = new { From = dFrom, To = dTo, Q = qTrim, Cust = cust, Cash = cash };
+        var param = new { From = dFrom, ToNext = dTo.AddDays(1), Q = qTrim, Cust = cust, Cash = cash };
 
         int total = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM TRANS_JUAL WHERE {where}", param);
         var summary = await conn.QueryFirstAsync<dynamic>($"""
