@@ -87,57 +87,79 @@ public sealed class PurchasingInventoryController : ControllerBase
             : payment.Trim().ToUpperInvariant();
         var paySt = string.IsNullOrWhiteSpace(paymentStatus) ? "all" : paymentStatus.Trim().ToLowerInvariant();
 
-        var clauses = new List<string> { "TGL_TRANS BETWEEN @From AND @To" };
+        var clauses = new List<string> { "b.TGL_TRANS >= @From AND b.TGL_TRANS < @ToNext" };
         if (qTrim is not null)
         {
-            clauses.Add("(UPPER(NOTRANS) CONTAINING @Q OR UPPER(NAMA_PEMASOK) CONTAINING @Q OR UPPER(KODE_PEMASOK) CONTAINING @Q)");
+            clauses.Add("(UPPER(b.NOTRANS) CONTAINING @Q OR UPPER(b.NAMA_PEMASOK) CONTAINING @Q OR UPPER(b.KODE_PEMASOK) CONTAINING @Q)");
         }
-        if (sup is not null) clauses.Add("UPPER(TRIM(COALESCE(KODE_PEMASOK, ''))) = @Sup");
-        if (pay is not null) clauses.Add("UPPER(TRIM(COALESCE(CARA_BAYAR, ''))) = @Pay");
-        if (st == "po") clauses.Add("COALESCE(STATUS_BELI, 0) = 0");
-        else if (st == "received") clauses.Add("COALESCE(STATUS_BELI, 0) = 1");
-        if (paySt == "lunas") clauses.Add("COALESCE(STATUS_TERBAYAR, 1) = 1");
-        else if (paySt == "hutang") clauses.Add("COALESCE(STATUS_TERBAYAR, 1) = 0");
+        if (sup is not null) clauses.Add("UPPER(TRIM(COALESCE(b.KODE_PEMASOK, ''))) = @Sup");
+        if (pay is not null) clauses.Add("UPPER(TRIM(COALESCE(b.CARA_BAYAR, ''))) = @Pay");
+        if (st == "po") clauses.Add("COALESCE(b.STATUS_BELI, 0) = 0");
+        else if (st == "received") clauses.Add("COALESCE(b.STATUS_BELI, 0) = 1");
+        if (paySt == "lunas") clauses.Add("COALESCE(b.STATUS_TERBAYAR, 1) = 1");
+        else if (paySt == "hutang") clauses.Add("COALESCE(b.STATUS_TERBAYAR, 1) = 0");
 
         var where = string.Join(" AND ", clauses);
-        var param = new { From = dFrom, To = dTo, Q = qTrim, Sup = sup, Pay = pay };
+        var param = new { From = dFrom, ToNext = dTo.AddDays(1), Q = qTrim, Sup = sup, Pay = pay };
 
-        int total = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM TRANS_BELI WHERE {where}", param);
+        int total = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM TRANS_BELI b WHERE {where}", param);
         var summary = await conn.QueryFirstAsync<dynamic>($"""
             SELECT
-                SUM(CASE WHEN COALESCE(STATUS_BELI, 1) = 0 THEN 1 ELSE 0 END) AS PO_COUNT,
-                SUM(CASE WHEN COALESCE(STATUS_BELI, 1) = 1 THEN 1 ELSE 0 END) AS RECEIVED_COUNT,
-                COALESCE(SUM(JML_BAYAR), 0) AS TOTAL_BELI
-            FROM TRANS_BELI
+                SUM(CASE WHEN COALESCE(b.STATUS_BELI, 0) = 0 THEN 1 ELSE 0 END) AS PO_COUNT,
+                SUM(CASE WHEN COALESCE(b.STATUS_BELI, 0) = 1 THEN 1 ELSE 0 END) AS RECEIVED_COUNT,
+                COALESCE(SUM(CASE WHEN COALESCE(b.STATUS_BELI, 0) = 0 THEN COALESCE(b.POTONGAN, 0) ELSE 0 END), 0) AS PO_POTONGAN,
+                COALESCE(SUM(CASE WHEN COALESCE(b.STATUS_BELI, 0) = 0 THEN COALESCE(b.BIAYA_LAIN, 0) ELSE 0 END), 0) AS PO_BIAYA,
+                COALESCE(SUM(CASE WHEN COALESCE(b.STATUS_BELI, 0) = 1 THEN COALESCE(b.JML_BAYAR, 0) ELSE 0 END), 0) AS RECEIVED_TOTAL,
+                COALESCE(SUM(COALESCE(b.JML_BAYAR, 0)), 0) AS TOTAL_BAYAR
+            FROM TRANS_BELI b
             WHERE {where}
             """, param);
+
+        var poDetilTotal = await conn.ExecuteScalarAsync<decimal>($"""
+            SELECT COALESCE(SUM(COALESCE(d.SUBTOTAL, COALESCE(d.QTY, 0) * COALESCE(d.HRG_BELI, 0))), 0)
+            FROM TRANS_BELI b
+            JOIN TRANS_BELI_DETIL d ON d.NOTRANS = b.NOTRANS
+            WHERE {where} AND COALESCE(b.STATUS_BELI, 0) = 0
+            """, param);
+
+        decimal poTotal = Math.Max(0m, poDetilTotal - Convert.ToDecimal(summary.PO_POTONGAN) + Convert.ToDecimal(summary.PO_BIAYA));
+        decimal receivedTotal = Convert.ToDecimal(summary.RECEIVED_TOTAL);
+        decimal totalBeli = poTotal + receivedTotal;
+
         var totalHutang = await conn.ExecuteScalarAsync<decimal>("SELECT COALESCE(SUM(JML_SALDO), 0) FROM VIEW_HUTANG");
 
         string pDir = string.Equals(sortDir, "asc", StringComparison.OrdinalIgnoreCase) ? "ASC" : "DESC";
         string pOrderBy = sortBy?.ToLowerInvariant() switch
         {
-            "col1" => $"NOTRANS {pDir}",
-            "col2" => $"TGL_TRANS {pDir}, NOTRANS {pDir}",
-            "col3" => $"COALESCE(NAMA_PEMASOK, '') {pDir}, NOTRANS DESC",
-            "col4" => $"COALESCE(CARA_BAYAR, '') {pDir}, NOTRANS DESC",
-            "col5" => $"COALESCE(JML_BAYAR, 0) {pDir}, NOTRANS DESC",
-            "col6" => $"COALESCE(STATUS_BELI, 1) {pDir}, NOTRANS DESC",
-            _ => "TGL_TRANS DESC, NOTRANS DESC"
+            "col1" => $"b.NOTRANS {pDir}",
+            "col2" => $"b.TGL_TRANS {pDir}, b.NOTRANS {pDir}",
+            "col3" => $"COALESCE(b.NAMA_PEMASOK, '') {pDir}, b.NOTRANS DESC",
+            "col4" => $"COALESCE(b.CARA_BAYAR, '') {pDir}, b.NOTRANS DESC",
+            "col5" => $"COALESCE(b.JML_BAYAR, 0) {pDir}, b.NOTRANS DESC",
+            "col6" => $"COALESCE(b.STATUS_BELI, 0) {pDir}, b.NOTRANS DESC",
+            _ => "b.TGL_TRANS DESC, b.NOTRANS DESC"
         };
 
         var rows = await conn.QueryAsync($"""
             SELECT FIRST {limit} SKIP {skip}
-                TRIM(NOTRANS) AS NOTRANS,
-                TRIM(NOFAKTUR) AS NOFAKTUR,
-                TGL_TRANS,
-                TRIM(KODE_PEMASOK) AS KODE_PEMASOK,
-                TRIM(NAMA_PEMASOK) AS NAMA_PEMASOK,
-                TRIM(CARA_BAYAR) AS CARA_BAYAR,
-                COALESCE(STATUS_BELI, 1) AS STATUS_BELI,
-                COALESCE(JML_BAYAR, 0) AS JML_BAYAR,
-                COALESCE(JML_BAYAR, 0) AS TOTAL_TRANS,
-                COALESCE(STATUS_TERBAYAR, 1) AS STATUS_TERBAYAR
-            FROM TRANS_BELI
+                TRIM(b.NOTRANS) AS NOTRANS,
+                TRIM(b.NOFAKTUR) AS NOFAKTUR,
+                b.TGL_TRANS,
+                TRIM(b.KODE_PEMASOK) AS KODE_PEMASOK,
+                TRIM(b.NAMA_PEMASOK) AS NAMA_PEMASOK,
+                TRIM(b.CARA_BAYAR) AS CARA_BAYAR,
+                COALESCE(b.STATUS_BELI, 0) AS STATUS_BELI,
+                COALESCE(b.JML_BAYAR, 0) AS JML_BAYAR,
+                CASE
+                    WHEN COALESCE(b.JML_BAYAR, 0) > 0 THEN COALESCE(b.JML_BAYAR, 0)
+                    ELSE COALESCE((
+                        SELECT SUM(COALESCE(d.SUBTOTAL, COALESCE(d.QTY, 0) * COALESCE(d.HRG_BELI, 0)))
+                        FROM TRANS_BELI_DETIL d
+                        WHERE d.NOTRANS = b.NOTRANS
+                    ), 0) - COALESCE(b.POTONGAN, 0) + COALESCE(b.BIAYA_LAIN, 0)
+                END AS TOTAL_TRANS,
+                COALESCE(b.STATUS_TERBAYAR, 1) AS STATUS_TERBAYAR
+            FROM TRANS_BELI b
             WHERE {where}
             ORDER BY {pOrderBy}
             """, param);
@@ -149,8 +171,10 @@ public sealed class PurchasingInventoryController : ControllerBase
             TotalPages = Math.Max(1, (int)Math.Ceiling(total / (double)limit)),
             HasMore = page * limit < total,
             PoCount = Convert.ToInt32(summary.PO_COUNT ?? 0),
+            PoTotal = poTotal,
             ReceivedCount = Convert.ToInt32(summary.RECEIVED_COUNT ?? 0),
-            TotalBeli = Convert.ToDecimal(summary.TOTAL_BELI),
+            ReceivedTotal = receivedTotal,
+            TotalBeli = totalBeli,
             TotalHutang = totalHutang
         }));
     }
