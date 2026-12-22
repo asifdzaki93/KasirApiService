@@ -144,46 +144,264 @@ public sealed class InventoryPurchasingService
         });
     }
 
-    public async Task<object> ReceiveOrderAsync(string notrans, string? kodeGudang, string kodeKaryawan, string namaKaryawan)
+    public async Task<object> ReceiveOrderAsync(
+        string notrans,
+        string? kodeGudang,
+        string kodeKaryawan,
+        string namaKaryawan,
+        ReceiveOrderRequest? req = null)
     {
+        string no = notrans.Trim();
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            var po = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM TRANS_BELI WHERE TRIM(NOTRANS) = @N", new { N = notrans.Trim() }, tx)
-                ?? throw new KeyNotFoundException($"PO '{notrans}' tidak ditemukan.");
-            if (Convert.ToInt32(po.TERKIRIM ?? 0) == 1)
-                throw new ArgumentException($"PO '{notrans}' sudah diterima.");
+            var po = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                "SELECT FIRST 1 * FROM TRANS_BELI WHERE TRIM(NOTRANS) = @N",
+                new { N = no }, tx)
+                ?? throw new KeyNotFoundException($"PO '{no}' tidak ditemukan.");
 
-            var gudang = string.IsNullOrWhiteSpace(kodeGudang)
-                ? (await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(GUDANG_PEMBELIAN) FROM SETING", transaction: tx) ?? "GD01")
-                : kodeGudang.Trim();
-            var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
+            int stBeli = po.STATUS_BELI is null or DBNull ? 0 : Convert.ToInt32(po.STATUS_BELI);
+            int terkirim = po.TERKIRIM is null or DBNull ? 0 : Convert.ToInt32(po.TERKIRIM);
+            if (stBeli == 1 || terkirim == 1)
+                throw new ArgumentException($"PO '{no}' sudah diterima.");
 
-            var details = await conn.QueryAsync<dynamic>("SELECT * FROM TRANS_BELI_DETIL WHERE TRIM(NOTRANS) = @N", new { N = notrans.Trim() }, tx);
-            foreach (var d in details)
+            var seting = await conn.QueryFirstAsync<dynamic>(
+                "SELECT FIRST 1 TRIM(GUDANG_PEMBELIAN) AS GUDANG_PEMBELIAN, COALESCE(UPDATE_HRGBELI, 1) AS UPD_BELI, COALESCE(UPDATE_HRGJUAL, 0) AS UPD_JUAL FROM SETING",
+                transaction: tx);
+            var gudang = !string.IsNullOrWhiteSpace(req?.KodeGudang)
+                ? req!.KodeGudang!.Trim()
+                : !string.IsNullOrWhiteSpace(kodeGudang)
+                    ? kodeGudang.Trim()
+                    : (Convert.ToString(seting.GUDANG_PEMBELIAN) ?? "GD01");
+            int updBeli = Convert.ToInt32(seting.UPD_BELI);
+            int updJual = Convert.ToInt32(seting.UPD_JUAL);
+
+            var periode = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx)
+                ?? DateTime.Now.ToString("yyyyMM");
+
+            var poDetails = (await conn.QueryAsync<dynamic>(
+                "SELECT * FROM TRANS_BELI_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN",
+                new { N = no }, tx)).ToList();
+
+            bool replaceItems = req?.Items is not null;
+            List<PurchaseItemRequest> realizedItems;
+            if (replaceItems)
             {
-                string kb = ((string)d.KODE_BARANG).Trim();
-                string nm = Convert.ToString(d.NAMA_BARANG) ?? kb;
-                decimal qty = Convert.ToDecimal(d.QTY);
+                realizedItems = req!.Items!.Where(i => i.Qty > 0).ToList();
+                if (realizedItems.Count == 0)
+                    throw new ArgumentException("Minimal 1 item dengan Qty > 0 harus diterima.");
+            }
+            else
+            {
+                realizedItems = poDetails.Select(d => new PurchaseItemRequest
+                {
+                    KodeBarang = Convert.ToString(d.KODE_BARANG)?.Trim() ?? string.Empty,
+                    Qty = d.QTY is null or DBNull ? 0m : Convert.ToDecimal(d.QTY),
+                    HargaBeli = d.HRG_BELI is null or DBNull ? 0m : Convert.ToDecimal(d.HRG_BELI),
+                    HargaJual = d.HRG_JUAL is null or DBNull ? 0m : Convert.ToDecimal(d.HRG_JUAL),
+                    Diskon = d.DISKON is null or DBNull ? 0m : Convert.ToDecimal(d.DISKON)
+                }).Where(i => !string.IsNullOrWhiteSpace(i.KodeBarang) && i.Qty > 0).ToList();
+            }
+
+            // Bandingkan PO awal vs realisasi penerimaan untuk catatan audit
+            var diffs = new List<string>();
+            if (replaceItems)
+            {
+                var origMap = new Dictionary<string, (decimal Qty, decimal Hrg)>(StringComparer.OrdinalIgnoreCase);
+                foreach (var d in poDetails)
+                {
+                    string k = Convert.ToString(d.KODE_BARANG)?.Trim() ?? string.Empty;
+                    if (string.IsNullOrEmpty(k)) continue;
+                    decimal q = d.QTY is null or DBNull ? 0m : Convert.ToDecimal(d.QTY);
+                    decimal h = d.HRG_BELI is null or DBNull ? 0m : Convert.ToDecimal(d.HRG_BELI);
+                    origMap.TryGetValue(k, out var cur);
+                    origMap[k] = (cur.Qty + q, h > 0 ? h : cur.Hrg);
+                }
+
+                var newMap = new Dictionary<string, (decimal Qty, decimal Hrg)>(StringComparer.OrdinalIgnoreCase);
+                foreach (var it in realizedItems)
+                {
+                    string k = it.KodeBarang.Trim();
+                    newMap.TryGetValue(k, out var cur);
+                    newMap[k] = (cur.Qty + it.Qty, it.HargaBeli > 0 ? it.HargaBeli : cur.Hrg);
+                }
+
+                foreach (var (k, orig) in origMap)
+                {
+                    if (!newMap.TryGetValue(k, out var nw))
+                        diffs.Add($"-{k}({orig.Qty:0.##})");
+                    else
+                    {
+                        if (nw.Qty != orig.Qty) diffs.Add($"{k}:qty {orig.Qty:0.##}->{nw.Qty:0.##}");
+                        if (nw.Hrg != orig.Hrg) diffs.Add($"{k}:hrg {orig.Hrg:0}->{nw.Hrg:0}");
+                    }
+                }
+                foreach (var (k, nw) in newMap)
+                {
+                    if (!origMap.ContainsKey(k)) diffs.Add($"+{k}({nw.Qty:0.##})");
+                }
+            }
+
+            string diffSummary = diffs.Count > 0 ? $"Revisi PO: {string.Join(", ", diffs)}" : string.Empty;
+            if (diffSummary.Length > 300) diffSummary = diffSummary[..297] + "...";
+
+            string? poCaraBayar = Convert.ToString(po.CARA_BAYAR)?.Trim();
+            string caraBayar = !string.IsNullOrWhiteSpace(req?.CaraBayar)
+                ? req!.CaraBayar!.Trim()
+                : (!string.IsNullOrEmpty(poCaraBayar) ? poCaraBayar : "Tunai");
+            decimal potongan = req?.Potongan ?? (po.POTONGAN is null or DBNull ? 0m : Convert.ToDecimal(po.POTONGAN));
+            decimal biayaLain = req?.BiayaLain ?? (po.BIAYA_LAIN is null or DBNull ? 0m : Convert.ToDecimal(po.BIAYA_LAIN));
+            string? poNoFaktur = Convert.ToString(po.NOFAKTUR)?.Trim();
+            string noFaktur = !string.IsNullOrWhiteSpace(req?.NoFaktur)
+                ? req!.NoFaktur!.Trim()
+                : (!string.IsNullOrEmpty(poNoFaktur) ? poNoFaktur : no);
+            string catatan = !string.IsNullOrWhiteSpace(req?.Catatan)
+                ? req!.Catatan!.Trim()
+                : (Convert.ToString(po.CATATAN)?.Trim() ?? string.Empty);
+
+            decimal subtotalItems = realizedItems.Sum(i => (i.HargaBeli * i.Qty) - i.Diskon);
+            decimal totalBeli = Math.Max(0m, subtotalItems - potongan + biayaLain);
+            int statusTerbayar = caraBayar.Equals("Kredit", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+            decimal jmlBayar = req?.JmlBayar is > 0 ? req.JmlBayar.Value : (statusTerbayar == 1 ? totalBeli : 0m);
+            int jmlCicilan = statusTerbayar == 0 ? (req?.JmlCicilan ?? 0) : 0;
+            DateTime? tglJthTempo = req?.TglJatuhTempo?.Date ?? (po.TGL_JTH_TEMPO is null or DBNull ? null : Convert.ToDateTime(po.TGL_JTH_TEMPO).Date);
+
+            // Jika ada revisi item, ganti isi TRANS_BELI_DETIL sesuai realisasi (sama seperti KASIR.exe)
+            if (replaceItems)
+            {
+                await conn.ExecuteAsync("DELETE FROM TRANS_BELI_DETIL WHERE TRIM(NOTRANS) = @N", new { N = no }, tx);
+            }
+
+            int urutan = 1;
+            foreach (var item in realizedItems)
+            {
+                string kb = item.KodeBarang.Trim();
+                var brg = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                    "SELECT FIRST 1 TRIM(NAMA_BARANG) AS NAMA_BARANG, TRIM(SATUAN) AS SATUAN FROM BARANG WHERE TRIM(KODE_BARANG) = @Kd",
+                    new { Kd = kb }, tx)
+                    ?? throw new KeyNotFoundException($"Barang '{kb}' tidak ditemukan.");
+
+                string nm = Convert.ToString(brg.NAMA_BARANG) ?? kb;
+                string sat = Convert.ToString(brg.SATUAN) ?? "PCS";
+                decimal sub = (item.HargaBeli * item.Qty) - item.Diskon;
+
+                if (replaceItems)
+                {
+                    await conn.ExecuteAsync("""
+                        INSERT INTO TRANS_BELI_DETIL (
+                            NOTRANS, URUTAN, KODE_BARANG, NAMA_BARANG, SATUAN, HRG_BELI, HRG_JUAL,
+                            QTY, SATUAN_BELI, HRG_BELI2, QTY_BELI, DISKON, JML_RETUR, SUBTOTAL, KONVERSI
+                        ) VALUES (
+                            @Notrans, @Urutan, @Kd, @Nm, @Sat, @HrgBeli, @HrgJual,
+                            @Qty, @Sat, @HrgBeli, @Qty, @Diskon, 0, @Subtotal, 1
+                        )
+                        """, new
+                    {
+                        Notrans = no,
+                        Urutan = urutan++,
+                        Kd = kb,
+                        Nm = nm,
+                        Sat = sat,
+                        HrgBeli = item.HargaBeli,
+                        HrgJual = item.HargaJual ?? 0m,
+                        Qty = item.Qty,
+                        Diskon = item.Diskon,
+                        Subtotal = sub
+                    }, tx);
+                }
 
                 await conn.ExecuteAsync("""
                     UPDATE BARANG
                     SET STOK_MASUK = COALESCE(STOK_MASUK, 0) + @Qty,
                         STOK_AKHIR = COALESCE(STOK_AWAL, 0) + (COALESCE(STOK_MASUK, 0) + @Qty) - COALESCE(STOK_KELUAR, 0) + COALESCE(STOK_OPNAME, 0),
+                        HRG_BELI = CASE WHEN @UpdBeli = 1 AND @HrgBeli > 0 THEN @HrgBeli ELSE HRG_BELI END,
+                        HRG_JUAL = CASE WHEN @UpdJual = 1 AND @HrgJual > 0 THEN @HrgJual ELSE HRG_JUAL END,
                         TGL_BELI_AKHIR = CURRENT_DATE,
                         STATUS_TRANS = 1
                     WHERE TRIM(KODE_BARANG) = @Kd
-                    """, new { Qty = qty, Kd = kb }, tx);
+                    """, new
+                {
+                    Qty = item.Qty,
+                    UpdBeli = updBeli,
+                    HrgBeli = item.HargaBeli,
+                    UpdJual = updJual,
+                    HrgJual = item.HargaJual ?? 0m,
+                    Kd = kb
+                }, tx);
 
-                await PosService.UpdateGudangStockAsync(conn, tx, periode, gudang, kb, qty, 0);
-                await PosService.InsertKartuStokAsync(conn, tx, periode, kb, nm, notrans.Trim(), qty, 0);
+                await PosService.UpdateGudangStockAsync(conn, tx, periode, gudang, kb, item.Qty, 0);
+                await PosService.InsertKartuStokAsync(conn, tx, periode, kb, nm, no, item.Qty, 0);
             }
 
             await conn.ExecuteAsync("""
-                UPDATE TRANS_BELI SET STATUS_BELI = 1, TERKIRIM = 1, KODE_PENERIMA = @KdKar, NAMA_PENERIMA = @NmKar, TGL_TERIMA_PO = CURRENT_DATE
+                UPDATE TRANS_BELI
+                SET STATUS_BELI = 1,
+                    TERKIRIM = 1,
+                    NOFAKTUR = @NoFaktur,
+                    CARA_BAYAR = @CaraBayar,
+                    POTONGAN = @Potongan,
+                    BIAYA_LAIN = @BiayaLain,
+                    JML_BAYAR = @JmlBayar,
+                    TOTAL_KREDIT = @TotalKredit,
+                    STATUS_TERBAYAR = @StatusTerbayar,
+                    JML_CICILAN = @JmlCicilan,
+                    TGL_JTH_TEMPO = @TglJthTempo,
+                    CATATAN = @Catatan,
+                    CATATAN_PENERIMAAN = CASE WHEN @Diff <> '' THEN @Diff ELSE CATATAN_PENERIMAAN END,
+                    KODE_PENERIMA = @KdKar,
+                    NAMA_PENERIMA = @NmKar,
+                    TGL_TERIMA_PO = CURRENT_DATE
                 WHERE TRIM(NOTRANS) = @N
-                """, new { KdKar = kodeKaryawan, NmKar = namaKaryawan, N = notrans.Trim() }, tx);
+                """, new
+            {
+                NoFaktur = noFaktur,
+                CaraBayar = caraBayar,
+                Potongan = potongan,
+                BiayaLain = biayaLain,
+                JmlBayar = jmlBayar,
+                TotalKredit = statusTerbayar == 0 ? Math.Max(0m, totalBeli - jmlBayar) : 0m,
+                StatusTerbayar = statusTerbayar,
+                JmlCicilan = jmlCicilan,
+                TglJthTempo = tglJthTempo,
+                Catatan = catatan,
+                Diff = diffSummary,
+                KdKar = kodeKaryawan,
+                NmKar = namaKaryawan,
+                N = no
+            }, tx);
 
-            return new { Notrans = notrans.Trim(), Received = true, Gudang = gudang };
+            if (statusTerbayar == 0 && jmlCicilan > 0)
+            {
+                await conn.ExecuteAsync("DELETE FROM TRANS_BELI_CICILAN WHERE TRIM(NOTRANS) = @No", new { No = no }, tx);
+                decimal sisa = Math.Max(0m, totalBeli - jmlBayar);
+                decimal per = Math.Round(sisa / jmlCicilan, 2);
+                var baseDate = tglJthTempo ?? DateTime.Today.AddMonths(1);
+                for (int i = 1; i <= jmlCicilan; i++)
+                {
+                    await conn.ExecuteAsync("""
+                        INSERT INTO TRANS_BELI_CICILAN (NOTRANS, SETORANKE, TGLSETOR, JMLBAYAR, JMLTERBAYAR, TERBAYAR, KODE_KARYAWAN, NAMA_KARYAWAN)
+                        VALUES (@No, @Ke, @Tgl, @Jml, 0, 0, @KdKar, @NmKar)
+                        """, new { No = no, Ke = i, Tgl = baseDate.AddMonths(i - 1).Date, Jml = per, KdKar = kodeKaryawan, NmKar = namaKaryawan }, tx);
+                }
+            }
+
+            if (diffs.Count > 0)
+            {
+                await UserLogService.WriteAsync(conn, tx, kodeKaryawan, no, diffSummary, "TERIMA_PO");
+            }
+
+            return new
+            {
+                Notrans = no,
+                Received = true,
+                Gudang = gudang,
+                ItemCount = realizedItems.Count,
+                TotalBeli = totalBeli,
+                CaraBayar = caraBayar,
+                StatusTerbayar = statusTerbayar,
+                HasChanges = diffs.Count > 0,
+                DiffSummary = diffSummary
+            };
         });
     }
 

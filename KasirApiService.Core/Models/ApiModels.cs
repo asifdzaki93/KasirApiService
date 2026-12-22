@@ -357,6 +357,20 @@ public sealed class PurchaseItemRequest
     public decimal Diskon { get; set; }
 }
 
+public sealed class ReceiveOrderRequest
+{
+    public string? KodeGudang { get; set; }
+    public string? NoFaktur { get; set; }
+    public string? CaraBayar { get; set; }
+    public decimal? Potongan { get; set; }
+    public decimal? BiayaLain { get; set; }
+    public decimal? JmlBayar { get; set; }
+    public int JmlCicilan { get; set; }
+    public DateTime? TglJatuhTempo { get; set; }
+    public string? Catatan { get; set; }
+    public List<PurchaseItemRequest>? Items { get; set; }
+}
+
 public sealed class PurchaseReturnRequest
 {
     public string NoRefPembelian { get; set; } = string.Empty;

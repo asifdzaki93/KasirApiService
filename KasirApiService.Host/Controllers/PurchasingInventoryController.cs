@@ -7,6 +7,7 @@ using KasirApiService.Core.Services;
 using KasirApiService.Host.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using QuestPDF.Fluent;
 using QuestPDF.Helpers;
 using QuestPDF.Infrastructure;
@@ -49,11 +50,19 @@ public sealed class PurchasingInventoryController : ControllerBase
 
     [HttpPost("purchasing/orders/{notrans}/receive")]
     [RequireMenu("MN0027")]
-    public async Task<IActionResult> ReceiveOrder(string notrans, [FromQuery] string? kodeGudang = null)
+    public async Task<IActionResult> ReceiveOrder(
+        string notrans,
+        [FromQuery] string? kodeGudang = null,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] ReceiveOrderRequest? req = null)
     {
-        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
-        var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        return Ok(ApiResponse<object>.Ok(await _svc.ReceiveOrderAsync(notrans, kodeGudang, kdKar, nmKar)));
+        try
+        {
+            var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+            var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+            return Ok(ApiResponse<object>.Ok(await _svc.ReceiveOrderAsync(notrans, kodeGudang, kdKar, nmKar, req)));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
+        catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
     }
 
     [HttpGet("purchasing/receipts")]
