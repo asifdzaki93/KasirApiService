@@ -70,6 +70,7 @@ public partial class Program
         builder.Services.AddScoped<InventoryPurchasingService>();
         builder.Services.AddScoped<ReportService>();
         builder.Services.AddScoped<ReportPdfService>();
+        builder.Services.AddScoped<ExcelImportExportService>();
 
         builder.Services.AddResponseCompression(opts =>
         {
