@@ -182,6 +182,15 @@ public sealed record LookupRefDto(
     string Nama,
     string? ParentKode = null);
 
+public sealed record MasterEnumsResponse(
+    List<string> PaymentMethods,
+    List<string> MemberLevels,
+    List<string> ItemTypes,
+    List<string> Positions,
+    List<string> Shifts,
+    List<string> CashGroups,
+    List<string> UserLevels);
+
 public sealed record MasterLookupsResponse(
     List<LookupRefDto> Divisions,
     List<LookupRefDto> Groups,
@@ -189,7 +198,8 @@ public sealed record MasterLookupsResponse(
     List<LookupRefDto> Racks,
     List<LookupRefDto> Suppliers,
     int BarcodeSameAsCode,
-    DateTime CatalogTimestampUtc);
+    DateTime CatalogTimestampUtc,
+    MasterEnumsResponse? Enums = null);
 
 public sealed record PriceLevelDto(int Level, decimal DiscountPercent, decimal Price);
 public sealed record PriceTierDto(int Tier, int MinQty, int MaxQty, decimal Price);

@@ -71,12 +71,18 @@ public sealed class PricingPromoService
             }
         }
 
-        // 2. Customer level price (if member has PLEVEL 1..5)
+        // 2. Customer level price (if member has PLEVEL "Level 1".."Level 5" or "1".."5")
         if (!string.IsNullOrWhiteSpace(kodePelanggan) && !string.Equals(kodePelanggan, "Tunai", StringComparison.OrdinalIgnoreCase))
         {
-            var plevel = await conn.ExecuteScalarAsync<int?>(
-                "SELECT PLEVEL FROM PELANGGAN WHERE TRIM(KODE_PELANGGAN) = @Kd",
+            var rawPlevel = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(PLEVEL) FROM PELANGGAN WHERE TRIM(KODE_PELANGGAN) = @Kd",
                 new { Kd = kodePelanggan.Trim() });
+            int plevel = 0;
+            if (!string.IsNullOrWhiteSpace(rawPlevel))
+            {
+                var digits = new string(rawPlevel.Where(char.IsDigit).ToArray());
+                int.TryParse(digits, out plevel);
+            }
             if (plevel is >= 1 and <= 5)
             {
                 decimal lvlPrice = plevel switch

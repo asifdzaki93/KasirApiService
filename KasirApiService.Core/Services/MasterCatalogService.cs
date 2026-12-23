@@ -351,8 +351,60 @@ public sealed class MasterCatalogService
         int barcodeSameAsCode = settingRow is null ? 1 : Int(settingRow.BARCODE_SM_KODE, 1);
         string namaPerusahaan = settingRow is null ? string.Empty : Str(settingRow.NAMA_PERUSAHAAN);
 
+        var dbPaymentMethods = (await conn.QueryAsync<string?>(
+            "SELECT DISTINCT TRIM(CARA_BAYAR) FROM TRANS_JUAL WHERE CARA_BAYAR IS NOT NULL AND TRIM(CARA_BAYAR) <> ''"))
+            .Concat(await conn.QueryAsync<string?>(
+                "SELECT DISTINCT TRIM(CARA_BAYAR) FROM TRANS_BELI WHERE CARA_BAYAR IS NOT NULL AND TRIM(CARA_BAYAR) <> ''"))
+            .Where(x => !string.IsNullOrWhiteSpace(x) && !string.Equals(x!.Trim(), "Retur", StringComparison.OrdinalIgnoreCase))
+            .Select(x => x!.Trim());
+
+        var paymentMethods = new[] { "Tunai", "Kredit", "Kartu", "Transfer", "QRIS" }
+            .Union(dbPaymentMethods, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var dbMemberLevels = (await conn.QueryAsync<string?>(
+            "SELECT DISTINCT TRIM(PLEVEL) FROM PELANGGAN WHERE PLEVEL IS NOT NULL AND TRIM(PLEVEL) <> ''"))
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x!.Trim());
+
+        var memberLevels = new[] { "Level 1", "Level 2", "Level 3", "Level 4", "Level 5" }
+            .Union(dbMemberLevels, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var itemTypes = new List<string> { "Barang", "BHP", "Barang Gabungan", "Jasa" };
+
+        var dbPositions = (await conn.QueryAsync<string?>(
+            "SELECT DISTINCT TRIM(JABATAN) FROM KARYAWAN WHERE JABATAN IS NOT NULL AND TRIM(JABATAN) <> ''"))
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x!.Trim());
+
+        var positions = new[] { "Kasir", "Admin", "Gudang", "Supervisor" }
+            .Union(dbPositions, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var shifts = new List<string> { "Shift 1", "Shift 2", "Shift 3" };
+        var cashGroups = new List<string> { "Masuk", "Keluar" };
+
+        var dbUserLevels = (await conn.QueryAsync<string?>(
+            "SELECT DISTINCT TRIM(USR_LEVEL) FROM USR_DATA WHERE USR_LEVEL IS NOT NULL AND TRIM(USR_LEVEL) <> ''"))
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x!.Trim());
+
+        var userLevels = new[] { "Administrator", "Kasir", "Gudang", "Supervisor" }
+            .Union(dbUserLevels, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var enums = new MasterEnumsResponse(
+            paymentMethods,
+            memberLevels,
+            itemTypes,
+            positions,
+            shifts,
+            cashGroups,
+            userLevels);
+
         var now = DateTime.UtcNow;
-        var lookups = new MasterLookupsResponse(divisions, groups, units, racks, suppliers, barcodeSameAsCode, now);
+        var lookups = new MasterLookupsResponse(divisions, groups, units, racks, suppliers, barcodeSameAsCode, now, enums);
 
         return new CatalogSnapshot
         {
@@ -484,6 +536,9 @@ public sealed class MasterCatalogService
 
     public async Task<MasterLookupsResponse> GetLookupsAsync(bool forceRefresh = false) =>
         (await GetSnapshotAsync(forceRefresh)).Lookups;
+
+    public async Task<MasterEnumsResponse> GetEnumsAsync(bool forceRefresh = false) =>
+        (await GetSnapshotAsync(forceRefresh)).Lookups.Enums!;
 
     public async Task<ScannedItemResponse?> ScanByCodeAsync(string code, bool forceRefresh = false)
     {

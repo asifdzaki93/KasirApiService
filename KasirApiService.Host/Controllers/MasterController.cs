@@ -32,10 +32,19 @@ public sealed class MasterController : ControllerBase
 
     // ==================== LOOKUPS & SCANNER (Android / Desktop Ready) ====================
     [HttpGet("lookups")]
+    [ProducesResponseType(typeof(ApiResponse<MasterLookupsResponse>), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetLookups([FromQuery] bool refresh = false)
     {
         var data = await _catalog.GetLookupsAsync(refresh);
         return Ok(ApiResponse<MasterLookupsResponse>.Ok(data));
+    }
+
+    [HttpGet("enums")]
+    [ProducesResponseType(typeof(ApiResponse<MasterEnumsResponse>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetEnums([FromQuery] bool refresh = false)
+    {
+        var data = await _catalog.GetEnumsAsync(refresh);
+        return Ok(ApiResponse<MasterEnumsResponse>.Ok(data));
     }
 
     [HttpGet("items/scan/{code}")]
