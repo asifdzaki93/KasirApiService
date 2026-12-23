@@ -324,7 +324,30 @@ public sealed class InstallmentPayRequest
     public decimal JmlBayar { get; set; }
     public decimal Potongan { get; set; }
     public decimal Denda { get; set; }
+    public string? CaraBayar { get; set; }
+    public DateTime? TglBayar { get; set; }
+    public string? KodeBank { get; set; }
+    public string? NoRef { get; set; }
     public string? Keterangan { get; set; }
+}
+
+public sealed class BatchReceivablePayItem
+{
+    public string Notrans { get; set; } = string.Empty;
+    public int SetoranKe { get; set; } = 1;
+    public decimal JmlBayar { get; set; }
+    public decimal Potongan { get; set; }
+    public decimal Denda { get; set; }
+    public string? CaraBayar { get; set; }
+    public DateTime? TglBayar { get; set; }
+    public string? KodeBank { get; set; }
+    public string? NoRef { get; set; }
+    public string? Keterangan { get; set; }
+}
+
+public sealed class BatchReceivablePayRequest
+{
+    public List<BatchReceivablePayItem> Items { get; set; } = [];
 }
 
 public sealed class PointOrGiftRedeemRequest

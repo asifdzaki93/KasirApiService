@@ -411,28 +411,87 @@ public sealed class PosService
 
     public async Task<object> PayReceivableAsync(string notrans, InstallmentPayRequest req, string kodeKaryawan, string namaKaryawan)
     {
+        if (req.JmlBayar <= 0 && req.Potongan <= 0)
+            throw new ArgumentException("Nominal pembayaran atau potongan harus lebih dari 0.");
+
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
+            var no = notrans.Trim();
+            var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                "SELECT FIRST 1 SETORANKE, COALESCE(JMLBAYAR, 0) AS JMLBAYAR, COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR, COALESCE(POTONGAN, 0) AS POTONGAN, COALESCE(DENDA, 0) AS DENDA, COALESCE(TERBAYAR, 0) AS TERBAYAR, KETERANGAN FROM TRANS_JUAL_CICILAN WHERE TRIM(NOTRANS) = @No AND SETORANKE = @Ke",
+                new { No = no, Ke = req.SetoranKe }, tx)
+                ?? throw new KeyNotFoundException($"Jadwal cicilan ke-{req.SetoranKe} untuk nota '{no}' tidak ditemukan.");
+
+            decimal tagihan = Convert.ToDecimal(row.JMLBAYAR ?? 0m);
+            decimal prevBayar = Convert.ToDecimal(row.JMLTERBAYAR ?? 0m);
+            decimal prevPot = Convert.ToDecimal(row.POTONGAN ?? 0m);
+            decimal prevDenda = Convert.ToDecimal(row.DENDA ?? 0m);
+
+            decimal newBayar = prevBayar + req.JmlBayar;
+            decimal newPot = prevPot + req.Potongan;
+            decimal newDenda = prevDenda + req.Denda;
+            bool terminLunas = (newBayar + newPot) >= tagihan;
+            DateTime tglBayar = (req.TglBayar ?? DateTime.Today).Date;
+
+            var metaParts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(req.CaraBayar)) metaParts.Add(req.CaraBayar.Trim());
+            if (!string.IsNullOrWhiteSpace(req.KodeBank)) metaParts.Add(req.KodeBank.Trim());
+            if (!string.IsNullOrWhiteSpace(req.NoRef)) metaParts.Add($"Ref:{req.NoRef.Trim()}");
+            string prefix = metaParts.Count > 0 ? $"[{string.Join(" | ", metaParts)}] " : string.Empty;
+            string ketFull = (prefix + (req.Keterangan ?? string.Empty).Trim()).Trim();
+            if (ketFull.Length > 100) ketFull = ketFull[..100];
+
             await conn.ExecuteAsync("""
                 UPDATE TRANS_JUAL_CICILAN
-                SET JMLTERBAYAR = COALESCE(JMLTERBAYAR, 0) + @Bayar,
-                    TERBAYAR = 1,
-                    TGLBAYAR = CURRENT_DATE,
-                    POTONGAN = @Pot,
-                    DENDA = @Denda,
+                SET JMLTERBAYAR = @NewBayar,
+                    TERBAYAR = @Terbayar,
+                    TGLBAYAR = @TglBayar,
+                    POTONGAN = @NewPot,
+                    DENDA = @NewDenda,
                     KETERANGAN = @Ket,
                     KODE_KARYAWAN = @KdKar,
                     NAMA_KARYAWAN = @NmKar
                 WHERE TRIM(NOTRANS) = @No AND SETORANKE = @Ke
-                """, new { Bayar = req.JmlBayar, Pot = req.Potongan, Denda = req.Denda, Ket = req.Keterangan ?? "", KdKar = kodeKaryawan, NmKar = namaKaryawan, No = notrans.Trim(), Ke = req.SetoranKe }, tx);
+                """, new
+            {
+                NewBayar = newBayar,
+                Terbayar = terminLunas ? 1 : 0,
+                TglBayar = tglBayar,
+                NewPot = newPot,
+                NewDenda = newDenda,
+                Ket = ketFull,
+                KdKar = kodeKaryawan,
+                NmKar = namaKaryawan,
+                No = no,
+                Ke = req.SetoranKe
+            }, tx);
 
             var unpaid = await conn.ExecuteScalarAsync<int>(
                 "SELECT COUNT(*) FROM TRANS_JUAL_CICILAN WHERE TRIM(NOTRANS) = @No AND COALESCE(TERBAYAR, 0) = 0",
-                new { No = notrans.Trim() }, tx);
+                new { No = no }, tx);
             if (unpaid == 0)
-                await conn.ExecuteAsync("UPDATE TRANS_JUAL SET STATUS_TERBAYAR = 1 WHERE TRIM(NOTRANS) = @No", new { No = notrans.Trim() }, tx);
+                await conn.ExecuteAsync("UPDATE TRANS_JUAL SET STATUS_TERBAYAR = 1 WHERE TRIM(NOTRANS) = @No", new { No = no }, tx);
 
-            return new { Notrans = notrans.Trim(), req.SetoranKe, Lunas = unpaid == 0 };
+            var sisaPiutang = await conn.ExecuteScalarAsync<decimal?>(
+                "SELECT COALESCE(SUM(CASE WHEN COALESCE(TERBAYAR, 0) = 1 THEN 0 ELSE CASE WHEN (COALESCE(JMLBAYAR, 0) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) > 0 THEN (COALESCE(JMLBAYAR, 0) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) ELSE 0 END END), 0) FROM TRANS_JUAL_CICILAN WHERE TRIM(NOTRANS) = @No",
+                new { No = no }, tx) ?? 0m;
+
+            decimal sisaTermin = terminLunas ? 0m : Math.Max(0m, tagihan - newBayar - newPot);
+            await UserLogService.WriteAsync(conn, tx, kodeKaryawan, no,
+                $"Bayar Cicilan #{req.SetoranKe} {no} Rp {req.JmlBayar:N0} ({req.CaraBayar ?? "Tunai"})", "UPDATE");
+
+            return new
+            {
+                Notrans = no,
+                req.SetoranKe,
+                TerminLunas = terminLunas,
+                Lunas = unpaid == 0,
+                JmlTerbayar = newBayar,
+                SisaTermin = sisaTermin,
+                SisaPiutang = sisaPiutang,
+                TglBayar = tglBayar.ToString("yyyy-MM-dd"),
+                CaraBayar = string.IsNullOrWhiteSpace(req.CaraBayar) ? "Tunai" : req.CaraBayar.Trim()
+            };
         });
     }
 
