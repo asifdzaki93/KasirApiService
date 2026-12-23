@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Dapper;
 using KasirApiService.Core.Data;
 using KasirApiService.Core.Models;
@@ -466,18 +467,93 @@ public sealed class MasterController : ControllerBase
             ORDER BY JML_KONVERSI
             """, new { K = kb });
 
-        var bundle = await conn.QueryAsync("""
+        var rawBundle = (await conn.QueryAsync<dynamic>("""
             SELECT TRIM(bg.KODE_GABUNGAN) AS KODE_GABUNGAN,
                    TRIM(bg.KODE_BARANG) AS KODE_BARANG,
                    COALESCE(bg.JML, 1) AS JML,
-                   TRIM(b.NAMA_BARANG) AS NAMA_BARANG,
-                   TRIM(b.SATUAN) AS SATUAN,
-                   COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL
+                   TRIM(COALESCE(b.NAMA_BARANG, '')) AS NAMA_BARANG,
+                   TRIM(COALESCE(b.SATUAN, 'PCS')) AS SATUAN,
+                   COALESCE(b.HRG_BELI, 0) AS HRG_BELI,
+                   COALESCE(b.HPP, b.HRG_BELI, 0) AS HPP,
+                   COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL,
+                   COALESCE(b.STOK_AKHIR, 0) AS STOK_AKHIR,
+                   TRIM(COALESCE(b.JENIS, 'Barang')) AS JENIS
             FROM BARANG_GABUNGAN bg
             LEFT JOIN BARANG b ON UPPER(TRIM(b.KODE_BARANG)) = UPPER(TRIM(bg.KODE_BARANG))
             WHERE UPPER(TRIM(bg.KODE_GABUNGAN)) = UPPER(@K)
             ORDER BY bg.KODE_BARANG
-            """, new { K = kb });
+            """, new { K = kb })).ToList();
+
+        decimal totalEstHpp = 0m;
+        int? minPackages = null;
+        string? bottleneckKode = null;
+        string? bottleneckNama = null;
+        var bundle = new List<Dictionary<string, object?>>(rawBundle.Count);
+
+        foreach (var comp in rawBundle)
+        {
+            decimal jml = Convert.ToDecimal(comp.JML ?? 1m);
+            decimal hrgBeli = Convert.ToDecimal(comp.HRG_BELI ?? 0m);
+            decimal hpp = Convert.ToDecimal(comp.HPP ?? 0m);
+            if (hpp <= 0m) hpp = hrgBeli;
+            decimal stok = Convert.ToDecimal(comp.STOK_AKHIR ?? 0m);
+            decimal subtotalHpp = Math.Round(jml * hpp, 2);
+            int maxPkg = jml > 0m ? (int)Math.Floor(Math.Max(0m, stok) / jml) : 0;
+
+            totalEstHpp += subtotalHpp;
+            if (minPackages is null || maxPkg < minPackages.Value)
+            {
+                minPackages = maxPkg;
+                bottleneckKode = (string)comp.KODE_BARANG;
+                bottleneckNama = (string)comp.NAMA_BARANG;
+            }
+
+            bundle.Add(new Dictionary<string, object?>
+            {
+                ["KODE_GABUNGAN"] = (string)comp.KODE_GABUNGAN,
+                ["KODE_BARANG"] = (string)comp.KODE_BARANG,
+                ["JML"] = jml,
+                ["NAMA_BARANG"] = (string)comp.NAMA_BARANG,
+                ["SATUAN"] = (string)comp.SATUAN,
+                ["HRG_BELI"] = hrgBeli,
+                ["HPP"] = hpp,
+                ["HRG_JUAL"] = Convert.ToDecimal(comp.HRG_JUAL ?? 0m),
+                ["STOK_AKHIR"] = stok,
+                // Alias camelCase terstandar
+                ["kodeBarang"] = (string)comp.KODE_BARANG,
+                ["namaBarang"] = (string)comp.NAMA_BARANG,
+                ["jml"] = jml,
+                ["satuan"] = (string)comp.SATUAN,
+                ["hrgBeli"] = hpp,
+                ["stok"] = stok,
+                ["subtotalHpp"] = subtotalHpp,
+                ["maxPackages"] = maxPkg,
+                ["jenis"] = (string)comp.JENIS
+            });
+        }
+
+        decimal hargaJualInduk = dict.TryGetValue("HRG_JUAL", out var hjObj) && hjObj is not null && hjObj is not DBNull
+            ? Convert.ToDecimal(hjObj) : 0m;
+        decimal estProfit = hargaJualInduk - totalEstHpp;
+        decimal estMargin = totalEstHpp > 0m ? Math.Round(estProfit / totalEstHpp * 100m, 2) : 0m;
+        int effectiveBundleStock = minPackages ?? 0;
+
+        foreach (var bItem in bundle)
+            bItem["isStockBottleneck"] = bundle.Count > 0 && string.Equals(bItem["kodeBarang"]?.ToString(), bottleneckKode, StringComparison.OrdinalIgnoreCase);
+
+        var bundleSummary = bundle.Count > 0 ? new
+        {
+            ComponentCount = bundle.Count,
+            TotalEstimatedHpp = totalEstHpp,
+            HargaJual = hargaJualInduk,
+            EstimatedProfit = estProfit,
+            EstimatedMarginPercent = estMargin,
+            EffectiveBundleStock = effectiveBundleStock,
+            BottleneckKode = bottleneckKode,
+            BottleneckNama = bottleneckNama
+        } : null;
+
+        dict["effectiveBundleStock"] = bundle.Count > 0 ? effectiveBundleStock : (int?)null;
 
         var promos = await conn.QueryAsync("""
             SELECT TID, TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(OPERATOR) AS OPERATOR,
@@ -495,6 +571,7 @@ public sealed class MasterController : ControllerBase
             Item = dict,
             KonversiSatuan = konversi,
             BundleComponents = bundle,
+            BundleSummary = bundleSummary,
             ActivePromos = promos
         }));
     }
@@ -1008,19 +1085,95 @@ public sealed class MasterController : ControllerBase
 
     [HttpPut("items/{kode}/bundle")]
     [RequireMenu("MN0046")]
-    public async Task<IActionResult> SetBundleComponents(string kode, [FromBody] List<BundleComponentRequest> components)
+    public async Task<IActionResult> SetBundleComponents(
+        string kode,
+        [FromBody] List<BundleComponentRequest> components,
+        [FromQuery] bool syncHpp = false)
     {
-        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        var parentKode = (kode ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(parentKode))
+            return BadRequest(ApiResponse<object>.Fail("Kode barang gabungan tidak boleh kosong."));
+        if (components is null)
+            return BadRequest(ApiResponse<object>.Fail("Daftar komponen tidak valid."));
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in components)
         {
-            await conn.ExecuteAsync("DELETE FROM BARANG_GABUNGAN WHERE TRIM(KODE_GABUNGAN) = @K", new { K = kode.Trim() }, tx);
-            foreach (var c in components)
+            var ck = (c.KodeBarang ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(ck))
+                return BadRequest(ApiResponse<object>.Fail("Kode barang komponen tidak boleh kosong."));
+            if (ck.Equals(parentKode, StringComparison.OrdinalIgnoreCase))
+                return BadRequest(ApiResponse<object>.Fail($"Komponen '{ck}' tidak boleh merujuk ke paket itu sendiri (self-reference)."));
+            if (c.Jml <= 0)
+                return BadRequest(ApiResponse<object>.Fail($"Qty komponen '{ck}' harus lebih dari 0."));
+            if (!seen.Add(ck))
+                return BadRequest(ApiResponse<object>.Fail($"Komponen '{ck}' duplikat dalam daftar."));
+        }
+
+        decimal totalEstHpp = 0m;
+        try
+        {
+            await _db.ExecuteInTransactionAsync(async (conn, tx) =>
             {
-                await conn.ExecuteAsync("INSERT INTO BARANG_GABUNGAN (KODE_GABUNGAN, KODE_BARANG, JML) VALUES (@G, @B, @J)",
-                    new { G = kode.Trim(), B = c.KodeBarang.Trim(), J = c.Jml }, tx);
-            }
-        });
+                var parentExists = await conn.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(*) FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+                    new { K = parentKode }, tx);
+                if (parentExists == 0)
+                    throw new KeyNotFoundException($"Barang induk '{parentKode}' tidak ditemukan.");
+
+                foreach (var c in components)
+                {
+                    var ck = c.KodeBarang.Trim();
+                    var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                        "SELECT FIRST 1 TRIM(COALESCE(JENIS, 'Barang')) AS JENIS, COALESCE(HPP, HRG_BELI, 0) AS HPP, COALESCE(HRG_BELI, 0) AS HB FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+                        new { K = ck }, tx)
+                        ?? throw new KeyNotFoundException($"Barang komponen '{ck}' tidak ditemukan di katalog.");
+
+                    string jenis = Convert.ToString(row.JENIS) ?? "Barang";
+                    if (jenis.Contains("Gabungan", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException($"Barang '{ck}' bertipe Barang Gabungan dan tidak boleh dijadikan komponen paket lain (mencegah referensi melingkar).");
+
+                    decimal hpp = Convert.ToDecimal(row.HPP ?? 0m);
+                    if (hpp <= 0m) hpp = Convert.ToDecimal(row.HB ?? 0m);
+                    totalEstHpp += c.Jml * hpp;
+                }
+
+                await conn.ExecuteAsync("DELETE FROM BARANG_GABUNGAN WHERE UPPER(TRIM(KODE_GABUNGAN)) = UPPER(@K)", new { K = parentKode }, tx);
+                foreach (var c in components)
+                {
+                    await conn.ExecuteAsync("INSERT INTO BARANG_GABUNGAN (KODE_GABUNGAN, KODE_BARANG, JML) VALUES (@G, @B, @J)",
+                        new { G = parentKode, B = c.KodeBarang.Trim(), J = c.Jml }, tx);
+                }
+
+                if (syncHpp && totalEstHpp > 0m)
+                {
+                    await conn.ExecuteAsync(
+                        "UPDATE BARANG SET HRG_BELI = @Hpp, HPP = @Hpp, TGLUPDATE = CURRENT_DATE, JAMUPDATE = CURRENT_TIME WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+                        new { Hpp = Math.Round(totalEstHpp, 2), K = parentKode }, tx);
+                }
+
+                var usrId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "ADMIN";
+                await UserLogService.WriteAsync(conn, tx, usrId, parentKode,
+                    $"Update Komponen Paket {parentKode} ({components.Count} komponen{(syncHpp ? ", sync HPP" : "")})", "UPDATE");
+            });
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(ApiResponse<object>.Fail(ex.Message));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(ApiResponse<object>.Fail(ex.Message));
+        }
+
         _catalog.Invalidate();
-        return Ok(ApiResponse<object>.Ok(new { KodeGabungan = kode.Trim(), Count = components.Count }));
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            KodeGabungan = parentKode,
+            Count = components.Count,
+            TotalEstimatedHpp = Math.Round(totalEstHpp, 2),
+            SyncedHpp = syncHpp && totalEstHpp > 0m
+        }));
     }
 
     [HttpPost("items/{kode}/image")]

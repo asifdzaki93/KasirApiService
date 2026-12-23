@@ -502,19 +502,44 @@ public sealed class ReportsAdminController : ControllerBase
         await conn.OpenAsync();
         var dFrom = (from ?? DateTime.Today.AddDays(-30)).Date;
         var dTo = (to ?? DateTime.Today).Date;
-        var rows = await conn.QueryAsync("""
+        var rows = (await conn.QueryAsync<dynamic>("""
             SELECT FIRST 200
                 TRIM(NOTRANS) AS NOTRANS,
                 TGL_TRANS,
-                TRIM(NOREF) AS NOREF,
-                TRIM(NAMA_PELANGGAN) AS NAMA_PELANGGAN,
+                TRIM(COALESCE(NOREF, '')) AS NOREF,
+                TRIM(COALESCE(KODE_PELANGGAN, '')) AS KODE_PELANGGAN,
+                TRIM(COALESCE(NAMA_PELANGGAN, '')) AS NAMA_PELANGGAN,
+                TRIM(COALESCE(CARA_BAYAR, 'Tunai')) AS CARA_BAYAR,
                 COALESCE(TOTAL_TRANS, JML_BAYAR, 0) AS TOTAL_TRANS
             FROM TRANS_JUAL
-            WHERE UPPER(TRIM(KODE)) = 'TR'
+            WHERE (UPPER(TRIM(COALESCE(KODE, ''))) = 'TR' OR UPPER(TRIM(NOTRANS)) STARTING WITH 'TR')
               AND TGL_TRANS >= @From AND TGL_TRANS < @ToNext
             ORDER BY TGL_TRANS DESC, NOTRANS DESC
-            """, new { From = dFrom, ToNext = dTo.AddDays(1) });
-        return Ok(ApiResponse<object>.Ok(rows));
+            """, new { From = dFrom, ToNext = dTo.AddDays(1) })).ToList();
+
+        var result = new List<Dictionary<string, object?>>(rows.Count);
+        foreach (var r in rows)
+        {
+            string no = (string)r.NOTRANS;
+            var items = (await conn.QueryAsync(
+                "SELECT TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(NAMA_BARANG) AS NAMA_BARANG, TRIM(SATUAN) AS SATUAN, COALESCE(QTY, 0) AS QTY, COALESCE(HRG_JUAL, 0) AS HRG_JUAL, COALESCE(SUBTOTAL, 0) AS SUBTOTAL FROM TRANS_JUAL_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN",
+                new { N = no })).ToList();
+
+            result.Add(new Dictionary<string, object?>
+            {
+                ["NOTRANS"] = no,
+                ["TGL_TRANS"] = r.TGL_TRANS,
+                ["NOREF"] = (string)r.NOREF,
+                ["KODE_PELANGGAN"] = (string)r.KODE_PELANGGAN,
+                ["NAMA_PELANGGAN"] = (string)r.NAMA_PELANGGAN,
+                ["CARA_BAYAR"] = (string)r.CARA_BAYAR,
+                ["TOTAL_TRANS"] = Convert.ToDecimal(r.TOTAL_TRANS),
+                ["metodeRefund"] = (string)r.CARA_BAYAR,
+                ["status"] = "Selesai",
+                ["items"] = items
+            });
+        }
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpGet("reports/returns/purchases")]
@@ -525,19 +550,46 @@ public sealed class ReportsAdminController : ControllerBase
         await conn.OpenAsync();
         var dFrom = (from ?? DateTime.Today.AddDays(-30)).Date;
         var dTo = (to ?? DateTime.Today).Date;
-        var rows = await conn.QueryAsync("""
+        var rows = (await conn.QueryAsync<dynamic>("""
             SELECT FIRST 200
                 TRIM(NOTRANS) AS NOTRANS,
                 TGL_TRANS,
-                TRIM(NOREF) AS NOREF,
-                TRIM(NAMA_PEMASOK) AS NAMA_PEMASOK,
+                TRIM(COALESCE(NOREF, '')) AS NOREF,
+                TRIM(COALESCE(KODE_PEMASOK, '')) AS KODE_PEMASOK,
+                TRIM(COALESCE(NAMA_PEMASOK, '')) AS NAMA_PEMASOK,
+                TRIM(COALESCE(CARA_BAYAR, 'Tunai')) AS CARA_BAYAR,
+                TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN,
                 COALESCE(JML_BAYAR, 0) AS TOTAL_TRANS
             FROM TRANS_BELI
-            WHERE UPPER(TRIM(KODE)) = 'PR'
+            WHERE (UPPER(TRIM(COALESCE(KODE, ''))) = 'PR' OR UPPER(TRIM(NOTRANS)) STARTING WITH 'PR')
               AND TGL_TRANS >= @From AND TGL_TRANS < @ToNext
             ORDER BY TGL_TRANS DESC, NOTRANS DESC
-            """, new { From = dFrom, ToNext = dTo.AddDays(1) });
-        return Ok(ApiResponse<object>.Ok(rows));
+            """, new { From = dFrom, ToNext = dTo.AddDays(1) })).ToList();
+
+        var result = new List<Dictionary<string, object?>>(rows.Count);
+        foreach (var r in rows)
+        {
+            string no = (string)r.NOTRANS;
+            var items = (await conn.QueryAsync(
+                "SELECT TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(NAMA_BARANG) AS NAMA_BARANG, TRIM(SATUAN) AS SATUAN, COALESCE(QTY, 0) AS QTY, COALESCE(HRG_BELI, 0) AS HRG_BELI, COALESCE(SUBTOTAL, 0) AS SUBTOTAL FROM TRANS_BELI_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN",
+                new { N = no })).ToList();
+
+            result.Add(new Dictionary<string, object?>
+            {
+                ["NOTRANS"] = no,
+                ["TGL_TRANS"] = r.TGL_TRANS,
+                ["NOREF"] = (string)r.NOREF,
+                ["KODE_PEMASOK"] = (string)r.KODE_PEMASOK,
+                ["NAMA_PEMASOK"] = (string)r.NAMA_PEMASOK,
+                ["CARA_BAYAR"] = (string)r.CARA_BAYAR,
+                ["KETERANGAN"] = (string)r.KETERANGAN,
+                ["TOTAL_TRANS"] = Convert.ToDecimal(r.TOTAL_TRANS),
+                ["metodePenyelesaian"] = (string)r.CARA_BAYAR,
+                ["status"] = "Selesai",
+                ["items"] = items
+            });
+        }
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     // ==================== ADMINISTRATOR (MN0145–MN0152) ====================

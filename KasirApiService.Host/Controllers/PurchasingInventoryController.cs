@@ -175,7 +175,13 @@ public sealed class PurchasingInventoryController : ControllerBase
             : payment.Trim().ToUpperInvariant();
         var paySt = string.IsNullOrWhiteSpace(paymentStatus) ? "all" : paymentStatus.Trim().ToLowerInvariant();
 
-        var clauses = new List<string> { "b.TGL_TRANS >= @From AND b.TGL_TRANS < @ToNext" };
+        var clauses = new List<string>
+        {
+            "b.TGL_TRANS >= @From AND b.TGL_TRANS < @ToNext",
+            "COALESCE(TRIM(b.NOREF), '') = ''",
+            "UPPER(TRIM(COALESCE(b.KODE, ''))) <> 'PR'",
+            "NOT (UPPER(TRIM(b.NOTRANS)) STARTING WITH 'PR')"
+        };
         if (qTrim is not null)
         {
             clauses.Add("(UPPER(b.NOTRANS) CONTAINING @Q OR UPPER(b.NAMA_PEMASOK) CONTAINING @Q OR UPPER(b.KODE_PEMASOK) CONTAINING @Q)");
@@ -570,9 +576,30 @@ public sealed class PurchasingInventoryController : ControllerBase
     [RequireMenu("MN0031")]
     public async Task<IActionResult> CreatePurchaseReturn([FromBody] PurchaseReturnRequest req)
     {
-        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
-        var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        return Ok(ApiResponse<object>.Ok(await _svc.CreatePurchaseReturnAsync(req, kdKar, nmKar)));
+        try
+        {
+            var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+            var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+            return Ok(ApiResponse<object>.Ok(await _svc.CreatePurchaseReturnAsync(req, kdKar, nmKar)));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
+        catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
+    }
+
+    [HttpGet("purchasing/returns/{notrans}")]
+    [RequireMenu("MN0110")]
+    public async Task<IActionResult> GetPurchaseReturnDetail(string notrans)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var no = notrans.Trim();
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 * FROM TRANS_BELI WHERE TRIM(NOTRANS) = @N AND (UPPER(TRIM(COALESCE(KODE, ''))) = 'PR' OR COALESCE(TRIM(NOREF), '') <> '')",
+            new { N = no });
+        if (header is null) return NotFound(ApiResponse<object>.Fail("Bukti retur pembelian tidak ditemukan."));
+        var items = await conn.QueryAsync("SELECT * FROM TRANS_BELI_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN", new { N = no });
+        return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items }));
     }
 
     [HttpGet("purchasing/giro")]

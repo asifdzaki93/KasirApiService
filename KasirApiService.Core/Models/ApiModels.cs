@@ -309,6 +309,9 @@ public sealed class SaleReturnRequest
 {
     public string NoRefPenjualan { get; set; } = string.Empty;
     public string? KodeGudang { get; set; }
+    public string? Keterangan { get; set; }
+    public string? MetodeRefund { get; set; }
+    public DateTime? TglRetur { get; set; }
     public List<SaleReturnItem> Items { get; set; } = [];
 }
 
@@ -433,6 +436,8 @@ public sealed class PurchaseReturnRequest
     public string NoRefPembelian { get; set; } = string.Empty;
     public string? KodeGudang { get; set; }
     public string? Keterangan { get; set; }
+    public string? MetodePenyelesaian { get; set; }
+    public DateTime? TglRetur { get; set; }
     public List<SaleReturnItem> Items { get; set; } = [];
 }
 

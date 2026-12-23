@@ -79,7 +79,13 @@ public sealed class PosController : ControllerBase
         var pay = string.IsNullOrWhiteSpace(payment) ? "all" : payment.Trim().ToLowerInvariant();
         var paySt = string.IsNullOrWhiteSpace(paymentStatus) ? "all" : paymentStatus.Trim().ToLowerInvariant();
 
-        var clauses = new List<string> { "TGL_TRANS >= @From AND TGL_TRANS < @ToNext" };
+        var clauses = new List<string>
+        {
+            "TGL_TRANS >= @From AND TGL_TRANS < @ToNext",
+            "COALESCE(TRIM(NOREF), '') = ''",
+            "UPPER(TRIM(COALESCE(KODE, ''))) <> 'TR'",
+            "NOT (UPPER(TRIM(NOTRANS)) STARTING WITH 'TR')"
+        };
         if (qTrim is not null)
         {
             clauses.Add("(UPPER(NOTRANS) CONTAINING @Q OR UPPER(NAMA_PELANGGAN) CONTAINING @Q OR UPPER(KODE_PELANGGAN) CONTAINING @Q)");
@@ -529,9 +535,30 @@ public sealed class PosController : ControllerBase
     [RequireMenu("MN0014")]
     public async Task<IActionResult> CreateReturn([FromBody] SaleReturnRequest req)
     {
-        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
-        var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        return Ok(ApiResponse<object>.Ok(await _pos.CreateReturnAsync(req, kdKar, nmKar)));
+        try
+        {
+            var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+            var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+            return Ok(ApiResponse<object>.Ok(await _pos.CreateReturnAsync(req, kdKar, nmKar)));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
+        catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
+    }
+
+    [HttpGet("returns/{notrans}")]
+    [RequireMenu("MN0095")]
+    public async Task<IActionResult> GetSaleReturnDetail(string notrans)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var no = notrans.Trim();
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 * FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @N AND (UPPER(TRIM(COALESCE(KODE, ''))) = 'TR' OR COALESCE(TRIM(NOREF), '') <> '')",
+            new { N = no });
+        if (header is null) return NotFound(ApiResponse<object>.Fail("Bukti retur penjualan tidak ditemukan."));
+        var items = await conn.QueryAsync("SELECT * FROM TRANS_JUAL_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN", new { N = no });
+        return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items }));
     }
 
     [HttpGet("receivables")]

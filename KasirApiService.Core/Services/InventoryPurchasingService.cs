@@ -427,36 +427,65 @@ public sealed class InventoryPurchasingService
 
     public async Task<object> CreatePurchaseReturnAsync(PurchaseReturnRequest req, string kodeKaryawan, string namaKaryawan)
     {
+        if (string.IsNullOrWhiteSpace(req.NoRefPembelian))
+            throw new ArgumentException("Nomor faktur pembelian asal wajib diisi.");
+        if (req.Items is null || req.Items.Count == 0)
+            throw new ArgumentException("Daftar barang retur pembelian tidak boleh kosong.");
+
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            var orig = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM TRANS_BELI WHERE TRIM(NOTRANS) = @N", new { N = req.NoRefPembelian.Trim() }, tx)
-                ?? throw new KeyNotFoundException($"Pembelian '{req.NoRefPembelian}' tidak ditemukan.");
+            var refNo = req.NoRefPembelian.Trim();
+            var orig = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM TRANS_BELI WHERE TRIM(NOTRANS) = @N", new { N = refNo }, tx)
+                ?? throw new KeyNotFoundException($"Pembelian '{refNo}' tidak ditemukan.");
             var seting = await conn.QueryFirstAsync<dynamic>("SELECT FIRST 1 TRIM(PREFIK_RETUR_BELI) AS PREFIK, TRIM(GUDANG_PEMBELIAN) AS GUDANG FROM SETING", transaction: tx);
             string prefik = Convert.ToString(seting.PREFIK) ?? "PR";
             string gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? (Convert.ToString(seting.GUDANG) ?? "GD01") : req.KodeGudang.Trim();
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
 
             var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_TRANS_BELI_ID, 0) + 1 FROM RDB$DATABASE", transaction: tx);
-            string notrans = $"{prefik}{DateTime.Now:yyMMdd}{nextTid:D6}";
+            DateTime tglRetur = (req.TglRetur ?? DateTime.Today).Date;
+            string notrans = $"{prefik}{tglRetur:yyMMdd}{nextTid:D6}";
 
             decimal total = 0m;
             var items = new List<(string Kd, string Nm, string Sat, decimal Hb, decimal Qty)>();
             foreach (var it in req.Items)
             {
+                if (it.Qty <= 0)
+                    throw new ArgumentException($"Qty retur untuk '{it.KodeBarang}' harus lebih dari 0.");
+
                 var d = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM TRANS_BELI_DETIL WHERE TRIM(NOTRANS) = @N AND TRIM(KODE_BARANG) = @K",
-                    new { N = req.NoRefPembelian.Trim(), K = it.KodeBarang.Trim() }, tx)
-                    ?? throw new KeyNotFoundException($"Barang '{it.KodeBarang}' tidak ditemukan di faktur '{req.NoRefPembelian}'.");
+                    new { N = refNo, K = it.KodeBarang.Trim() }, tx)
+                    ?? throw new KeyNotFoundException($"Barang '{it.KodeBarang}' tidak ditemukan di faktur '{refNo}'.");
+
+                decimal qtyAsal = Convert.ToDecimal(d.QTY ?? 0m);
+                decimal alreadyRet = Convert.ToDecimal(d.JML_RETUR ?? 0m);
+                decimal maxRet = Math.Max(0m, qtyAsal - alreadyRet);
+                if (it.Qty > maxRet)
+                    throw new InvalidOperationException($"Qty retur '{it.KodeBarang}' ({it.Qty:0.##}) melebihi sisa yang dapat diretur ({maxRet:0.##}).");
+
                 decimal hb = Convert.ToDecimal(d.HRG_BELI);
                 total += hb * it.Qty;
                 items.Add((it.KodeBarang.Trim(), Convert.ToString(d.NAMA_BARANG) ?? it.KodeBarang, Convert.ToString(d.SATUAN) ?? "PCS", hb, it.Qty));
             }
 
+            bool origDebtUnpaid = Convert.ToInt32(orig.STATUS_TERBAYAR ?? 1) == 0;
+            string settlement = !string.IsNullOrWhiteSpace(req.MetodePenyelesaian)
+                ? req.MetodePenyelesaian.Trim()
+                : (origDebtUnpaid ? "Potong Hutang" : "Refund Tunai");
+
             await conn.ExecuteAsync("""
                 INSERT INTO TRANS_BELI (NOTRANS, KODE, TGL_TRANS, KETERANGAN, KODE_PEMASOK, NAMA_PEMASOK, CARA_BAYAR, KODE_KARYAWAN, NAMA_KARYAWAN, STATUS_BELI, TERKIRIM, JML_BAYAR, STATUS_TERBAYAR, NOREF, KODE_PERIODE)
-                VALUES (@No, @Kd, CURRENT_DATE, @Ket, @Kp, @Np, 'Tunai', @KdKar, @NmKar, 1, 1, @Tot, 1, @Ref, @Per)
-                """, new { No = notrans, Kd = prefik, Ket = req.Keterangan ?? "", Kp = Convert.ToString(orig.KODE_PEMASOK), Np = Convert.ToString(orig.NAMA_PEMASOK), KdKar = kodeKaryawan, NmKar = namaKaryawan, Tot = total, Ref = req.NoRefPembelian.Trim(), Per = periode }, tx);
+                VALUES (@No, @Kd, @Tgl, @Ket, @Kp, @Np, @Cb, @KdKar, @NmKar, 1, 1, @Tot, 1, @Ref, @Per)
+                """, new
+            {
+                No = notrans, Kd = prefik, Tgl = tglRetur, Ket = req.Keterangan ?? "",
+                Kp = Convert.ToString(orig.KODE_PEMASOK), Np = Convert.ToString(orig.NAMA_PEMASOK),
+                Cb = settlement.Length > 20 ? settlement[..20] : settlement,
+                KdKar = kodeKaryawan, NmKar = namaKaryawan, Tot = total, Ref = refNo, Per = periode
+            }, tx);
 
             int ur = 1;
+            int stockUpdatedCount = 0;
             foreach (var it in items)
             {
                 await conn.ExecuteAsync("UPDATE BARANG SET STOK_KELUAR = COALESCE(STOK_KELUAR, 0) + @Q WHERE TRIM(KODE_BARANG) = @K", new { Q = it.Qty, K = it.Kd }, tx);
@@ -465,12 +494,28 @@ public sealed class InventoryPurchasingService
                     VALUES (@No, @Ur, @Kd, @Nm, @Sat, @Hb, @Qty, @Qty, @Sub, 1)
                     """, new { No = notrans, Ur = ur++, Kd = it.Kd, Nm = it.Nm, Sat = it.Sat, Hb = it.Hb, Qty = it.Qty, Sub = it.Hb * it.Qty }, tx);
                 await conn.ExecuteAsync("UPDATE TRANS_BELI_DETIL SET JML_RETUR = COALESCE(JML_RETUR, 0) + @Q WHERE TRIM(NOTRANS) = @Ref AND TRIM(KODE_BARANG) = @K",
-                    new { Q = it.Qty, Ref = req.NoRefPembelian.Trim(), K = it.Kd }, tx);
+                    new { Q = it.Qty, Ref = refNo, K = it.Kd }, tx);
                 await PosService.UpdateGudangStockAsync(conn, tx, periode, gudang, it.Kd, 0, it.Qty);
                 await PosService.InsertKartuStokAsync(conn, tx, periode, it.Kd, it.Nm, notrans, 0, it.Qty);
+                stockUpdatedCount++;
             }
 
-            return new { Notrans = notrans, TotalRetur = total };
+            await UserLogService.WriteAsync(conn, tx, kodeKaryawan, notrans,
+                $"Retur Beli {notrans} (Ref {refNo}) Rp {total:N0} [{settlement}] {(req.Keterangan ?? "").Trim()}", "INSERT");
+
+            return new
+            {
+                Notrans = notrans,
+                TotalRetur = total,
+                ReturnNo = notrans,
+                RefNo = refNo,
+                TotalReturn = total,
+                SettlementMethod = settlement,
+                StockUpdatedCount = stockUpdatedCount,
+                BalanceAdjusted = 0m,
+                Keterangan = req.Keterangan ?? string.Empty,
+                Items = items.Select(i => new { KodeBarang = i.Kd, NamaBarang = i.Nm, Satuan = i.Sat, Qty = i.Qty, Harga = i.Hb, Subtotal = i.Hb * i.Qty }).ToList()
+            };
         });
     }
 
