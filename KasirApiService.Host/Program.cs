@@ -143,6 +143,7 @@ public partial class Program
         app.UseCors();
         app.UseAuthentication();
         app.UseAuthorization();
+        app.UseMiddleware<IdempotencyMiddleware>();
         app.MapControllers();
 
         // Warm-up pool koneksi Firebird & cache katalog secara non-blocking

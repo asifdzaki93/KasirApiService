@@ -65,6 +65,85 @@ public sealed class PurchasingInventoryController : ControllerBase
         catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
     }
 
+    [HttpGet("purchasing/last-prices")]
+    [ProducesResponseType(typeof(ApiResponse<List<LastPurchasePriceDto>>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetLastPurchasePrices(
+        [FromQuery] string? codes = null,
+        [FromQuery] string? supplier = null,
+        [FromQuery] int limit = 2000)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        limit = Math.Clamp(limit, 1, 5000);
+
+        var codeList = string.IsNullOrWhiteSpace(codes)
+            ? new List<string>()
+            : codes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                   .Distinct(StringComparer.OrdinalIgnoreCase)
+                   .Take(500)
+                   .ToList();
+
+        var sup = string.IsNullOrWhiteSpace(supplier) ? null : supplier.Trim().ToUpperInvariant();
+
+        var masterPrices = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_BARANG) AS KD, COALESCE(HRG_BELI, 0) AS HB FROM BARANG"))
+        {
+            string kd = Convert.ToString(b.KD)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(kd)) masterPrices[kd] = Convert.ToDecimal(b.HB);
+        }
+
+        var supClause = sup is null ? "" : " AND UPPER(TRIM(COALESCE(b.KODE_PEMASOK, ''))) = @Sup";
+        var histRows = await conn.QueryAsync<dynamic>($"""
+            SELECT FIRST 25000
+                TRIM(d.KODE_BARANG) AS KODE_BARANG,
+                COALESCE(d.HRG_BELI, 0) AS HRG_BELI,
+                b.TGL_TRANS,
+                TRIM(b.NOTRANS) AS NOTRANS,
+                TRIM(b.KODE_PEMASOK) AS KODE_PEMASOK,
+                TRIM(b.NAMA_PEMASOK) AS NAMA_PEMASOK
+            FROM TRANS_BELI_DETIL d
+            JOIN TRANS_BELI b ON b.NOTRANS = d.NOTRANS
+            WHERE COALESCE(b.STATUS_BELI, 0) = 1 AND COALESCE(d.HRG_BELI, 0) > 0{supClause}
+            ORDER BY b.TGL_TRANS DESC, b.TID DESC
+            """, new { Sup = sup });
+
+        var latest = new Dictionary<string, LastPurchasePriceDto>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in histRows)
+        {
+            string kd = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(kd) || latest.ContainsKey(kd)) continue;
+            decimal hrg = Convert.ToDecimal(r.HRG_BELI);
+            string? tgl = r.TGL_TRANS is null or DBNull ? null : Convert.ToDateTime(r.TGL_TRANS).ToString("yyyy-MM-dd");
+            masterPrices.TryGetValue(kd, out decimal masterHb);
+            latest[kd] = new LastPurchasePriceDto(
+                KodeBarang: kd,
+                LastPurchasePrice: hrg,
+                LastPurchaseDate: tgl,
+                LastNotrans: Convert.ToString(r.NOTRANS)?.Trim(),
+                KodePemasok: Convert.ToString(r.KODE_PEMASOK)?.Trim(),
+                NamaPemasok: Convert.ToString(r.NAMA_PEMASOK)?.Trim(),
+                MasterHrgBeli: masterHb);
+            if (codeList.Count == 0 && latest.Count >= limit) break;
+        }
+
+        List<LastPurchasePriceDto> result;
+        if (codeList.Count > 0)
+        {
+            result = codeList.Select(kd =>
+            {
+                if (latest.TryGetValue(kd, out var hit)) return hit;
+                masterPrices.TryGetValue(kd, out decimal masterHb);
+                return new LastPurchasePriceDto(kd, masterHb, null, null, null, null, masterHb);
+            }).ToList();
+        }
+        else
+        {
+            result = latest.Values.Take(limit).ToList();
+        }
+
+        return Ok(ApiResponse<List<LastPurchasePriceDto>>.Ok(result, new { Total = result.Count }));
+    }
+
     [HttpGet("purchasing/receipts")]
     [RequireMenu("MN0057")]
     public async Task<IActionResult> GetPurchases(

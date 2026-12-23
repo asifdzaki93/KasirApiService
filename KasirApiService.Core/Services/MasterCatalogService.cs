@@ -362,6 +362,8 @@ public sealed class MasterCatalogService
             .Union(dbPaymentMethods, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        var purchaseTerms = new List<string> { "Tunai", "Tempo 7 Hari", "Tempo 14 Hari", "Tempo 30 Hari", "Kredit" };
+
         var dbMemberLevels = (await conn.QueryAsync<string?>(
             "SELECT DISTINCT TRIM(PLEVEL) FROM PELANGGAN WHERE PLEVEL IS NOT NULL AND TRIM(PLEVEL) <> ''"))
             .Where(x => !string.IsNullOrWhiteSpace(x))
@@ -383,7 +385,18 @@ public sealed class MasterCatalogService
             .ToList();
 
         var shifts = new List<string> { "Shift 1", "Shift 2", "Shift 3" };
-        var cashGroups = new List<string> { "Masuk", "Keluar" };
+        var cashTypes = new List<string> { "Masuk", "Keluar" };
+
+        var dbPettyGroups = (await conn.QueryAsync<string?>(
+            "SELECT DISTINCT TRIM(KELOMPOK) FROM PETTY_CASH WHERE KELOMPOK IS NOT NULL AND TRIM(KELOMPOK) <> ''"))
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x!.Trim());
+
+        var pettyCashGroups = new[] { "Kasir", "Kantor", "Bank", "Operasional" }
+            .Union(dbPettyGroups, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var cashGroups = new List<string>(cashTypes);
 
         var dbUserLevels = (await conn.QueryAsync<string?>(
             "SELECT DISTINCT TRIM(USR_LEVEL) FROM USR_DATA WHERE USR_LEVEL IS NOT NULL AND TRIM(USR_LEVEL) <> ''"))
@@ -396,10 +409,13 @@ public sealed class MasterCatalogService
 
         var enums = new MasterEnumsResponse(
             paymentMethods,
+            purchaseTerms,
             memberLevels,
             itemTypes,
             positions,
             shifts,
+            cashTypes,
+            pettyCashGroups,
             cashGroups,
             userLevels);
 

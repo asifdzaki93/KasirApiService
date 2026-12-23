@@ -20,15 +20,52 @@ public sealed class ReportsAdminController : ControllerBase
     private readonly ReportPdfService _pdf;
     private readonly InventoryPurchasingService _inv;
     private readonly AuthService _auth;
+    private readonly MasterCatalogService _catalog;
     private readonly IFirebirdDbFactory _db;
 
-    public ReportsAdminController(ReportService reports, ReportPdfService pdf, InventoryPurchasingService inv, AuthService auth, IFirebirdDbFactory db)
+    public ReportsAdminController(ReportService reports, ReportPdfService pdf, InventoryPurchasingService inv, AuthService auth, MasterCatalogService catalog, IFirebirdDbFactory db)
     {
         _reports = reports;
         _pdf = pdf;
         _inv = inv;
         _auth = auth;
+        _catalog = catalog;
         _db = db;
+    }
+
+    // ==================== SYNC VERSIONS (LIGHTWEIGHT MOBILE SYNC) ====================
+    [HttpGet("sync/versions")]
+    [ProducesResponseType(typeof(ApiResponse<SyncVersionsResponse>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetSyncVersions()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var lookups = await _catalog.GetLookupsAsync(false);
+        var brg = await conn.QueryFirstAsync<dynamic>("SELECT COUNT(*) AS CNT, COALESCE(SUM(COALESCE(STOK_AKHIR, 0)), 0) AS SUM_STOK, MAX(TGLUPDATE) AS MAX_UPD FROM BARANG");
+        var pel = await conn.QueryFirstAsync<dynamic>("SELECT COUNT(*) AS CNT, COALESCE(MAX(PID), 0) AS MAX_ID, COALESCE(SUM(COALESCE(POIN, 0)), 0) AS SUM_POIN FROM PELANGGAN");
+        var pem = await conn.QueryFirstAsync<dynamic>("SELECT COUNT(*) AS CNT, COALESCE(MAX(TRIM(KODE_PEMASOK)), '') AS MAX_KD FROM PEMASOK");
+        var kar = await conn.QueryFirstAsync<dynamic>("SELECT COUNT(*) AS CNT, COALESCE(MAX(TRIM(KODE_KARYAWAN)), '') AS MAX_KD FROM KARYAWAN");
+        var jual = await conn.QueryFirstAsync<dynamic>("SELECT COUNT(*) AS CNT, COALESCE(MAX(TID), 0) AS MAX_ID FROM TRANS_JUAL");
+        var beli = await conn.QueryFirstAsync<dynamic>("SELECT COUNT(*) AS CNT, COALESCE(MAX(TID), 0) AS MAX_ID, SUM(CASE WHEN COALESCE(STATUS_BELI, 0) = 0 THEN 1 ELSE 0 END) AS PO_CNT FROM TRANS_BELI");
+        var kas = await conn.QueryFirstAsync<dynamic>("SELECT COUNT(*) AS CNT, COALESCE(MAX(TID), 0) AS MAX_ID FROM PETTY_CASH");
+
+        string maxUpd = brg.MAX_UPD is null or DBNull ? "0" : Convert.ToDateTime(brg.MAX_UPD).ToString("yyyyMMdd");
+        string catVer = lookups.CatalogTimestampUtc.Ticks.ToString();
+
+        var resp = new SyncVersionsResponse(
+            ServerTimeUtc: DateTime.UtcNow,
+            Items: $"{brg.CNT}:{Convert.ToDecimal(brg.SUM_STOK):0.##}:{maxUpd}",
+            Lookups: catVer,
+            Enums: catVer,
+            Customers: $"{pel.CNT}:{pel.MAX_ID}:{pel.SUM_POIN}",
+            Suppliers: $"{pem.CNT}:{pem.MAX_KD}",
+            Employees: $"{kar.CNT}:{kar.MAX_KD}",
+            Sales: $"{jual.CNT}:{jual.MAX_ID}",
+            Purchasing: $"{beli.CNT}:{beli.MAX_ID}:{beli.PO_CNT ?? 0}",
+            Cash: $"{kas.CNT}:{kas.MAX_ID}");
+
+        return Ok(ApiResponse<SyncVersionsResponse>.Ok(resp));
     }
 
     // ==================== LAPORAN & STATISTIK (MN0078–MN0144) ====================

@@ -31,11 +31,24 @@ public sealed class MasterController : ControllerBase
     };
 
     // ==================== LOOKUPS & SCANNER (Android / Desktop Ready) ====================
+    private bool TryMatchETag(string seed)
+    {
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(seed)))[..16];
+        string etag = $"\"{hash}\"";
+        Response.Headers.ETag = etag;
+        Response.Headers.CacheControl = "private, must-revalidate";
+        var inm = Request.Headers.IfNoneMatch.ToString();
+        return !string.IsNullOrWhiteSpace(inm) &&
+               inm.Split(',').Any(v => v.Trim().TrimStart('W', '/') == etag);
+    }
+
     [HttpGet("lookups")]
     [ProducesResponseType(typeof(ApiResponse<MasterLookupsResponse>), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetLookups([FromQuery] bool refresh = false)
     {
         var data = await _catalog.GetLookupsAsync(refresh);
+        if (!refresh && TryMatchETag($"lookups|{data.CatalogTimestampUtc.Ticks}"))
+            return StatusCode(StatusCodes.Status304NotModified);
         return Ok(ApiResponse<MasterLookupsResponse>.Ok(data));
     }
 
@@ -43,8 +56,10 @@ public sealed class MasterController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse<MasterEnumsResponse>), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetEnums([FromQuery] bool refresh = false)
     {
-        var data = await _catalog.GetEnumsAsync(refresh);
-        return Ok(ApiResponse<MasterEnumsResponse>.Ok(data));
+        var lookups = await _catalog.GetLookupsAsync(refresh);
+        if (!refresh && TryMatchETag($"enums|{lookups.CatalogTimestampUtc.Ticks}"))
+            return StatusCode(StatusCodes.Status304NotModified);
+        return Ok(ApiResponse<MasterEnumsResponse>.Ok(lookups.Enums!));
     }
 
     [HttpGet("items/scan/{code}")]
@@ -97,8 +112,13 @@ public sealed class MasterController : ControllerBase
         [FromQuery] string? sortDir = null,
         [FromQuery] bool refresh = false)
     {
+        var lookups = await _catalog.GetLookupsAsync(refresh);
+        var etagSeed = $"items-all|{lookups.CatalogTimestampUtc.Ticks}|{q}|{includeInactive}|{divisi}|{kelompok}|{satuan}|{rak}|{pemasok}|{jenis}|{konsinyasi}|{stockStatus}|{sortBy}|{sortDir}";
+        if (!refresh && TryMatchETag(etagSeed))
+            return StatusCode(StatusCodes.Status304NotModified);
+
         var rows = await _catalog.QueryAllFilteredItemsAsync(
-            q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, sortBy, sortDir, refresh, satuan, rak, pemasok);
+            q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, sortBy, sortDir, false, satuan, rak, pemasok);
         return Ok(ApiResponse<object>.Ok(rows, new { Total = rows.Count }));
     }
 

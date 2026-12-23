@@ -184,12 +184,36 @@ public sealed record LookupRefDto(
 
 public sealed record MasterEnumsResponse(
     List<string> PaymentMethods,
+    List<string> PurchaseTerms,
     List<string> MemberLevels,
     List<string> ItemTypes,
     List<string> Positions,
     List<string> Shifts,
+    List<string> CashTypes,
+    List<string> PettyCashGroups,
     List<string> CashGroups,
     List<string> UserLevels);
+
+public sealed record SyncVersionsResponse(
+    DateTime ServerTimeUtc,
+    string Items,
+    string Lookups,
+    string Enums,
+    string Customers,
+    string Suppliers,
+    string Employees,
+    string Sales,
+    string Purchasing,
+    string Cash);
+
+public sealed record LastPurchasePriceDto(
+    string KodeBarang,
+    decimal LastPurchasePrice,
+    string? LastPurchaseDate,
+    string? LastNotrans,
+    string? KodePemasok,
+    string? NamaPemasok,
+    decimal MasterHrgBeli);
 
 public sealed record MasterLookupsResponse(
     List<LookupRefDto> Divisions,
