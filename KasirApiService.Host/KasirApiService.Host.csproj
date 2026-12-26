@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk.Web">
+<Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
     <TargetFramework>net8.0-windows</TargetFramework>
@@ -8,8 +8,13 @@
     <AssemblyName>KasirApiService</AssemblyName>
     <RootNamespace>KasirApiService.Host</RootNamespace>
     <OutputType>WinExe</OutputType>
+    <ApplicationIcon>Assets\Icon.ico</ApplicationIcon>
     <Version>1.0.0</Version>
   </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\Icon.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="8.0.11" />

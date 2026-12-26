@@ -576,6 +576,13 @@ public sealed class MasterCatalogService
                 : item.HrgJual * unit.JmlKonversi;
             return BuildScanned(item, key, "SBARCODE", unit.KodeSatuan, unit.JmlKonversi, unitPrice);
         }
+        if (PricingPromoService.TryParseScaleBarcode(key, out var plu5, out var pluTrim, out _))
+        {
+            if (snap.ByKode.TryGetValue(plu5, out var s5) || snap.ByBarcode.TryGetValue(plu5, out s5))
+                return BuildScanned(s5, key, "SCALE_PLU", s5.Satuan, 1, s5.HrgJual);
+            if (snap.ByKode.TryGetValue(pluTrim, out var st) || snap.ByBarcode.TryGetValue(pluTrim, out st))
+                return BuildScanned(st, key, "SCALE_PLU", st.Satuan, 1, st.HrgJual);
+        }
 
         return null;
     }

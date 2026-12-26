@@ -660,17 +660,134 @@ public sealed class ReportsAdminController : ControllerBase
     [RequireMenu("MN0147")]
     public async Task<IActionResult> UpdateSettings([FromBody] Dictionary<string, string?> body)
     {
+        var strMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["namaPerusahaan"] = "NAMA_PERUSAHAAN",
+            ["bidangUsaha"] = "BIDANG_USAHA",
+            ["alamat"] = "ALAMAT",
+            ["kota"] = "KOTA",
+            ["kodePos"] = "KODEPOS",
+            ["provinsi"] = "PROVINSI",
+            ["telp"] = "TELP",
+            ["fax"] = "FAX",
+            ["website"] = "WEBSITE",
+            ["email"] = "EMAIL",
+            ["fakturHeader1"] = "FAKTUR_HEADER1",
+            ["fakturHeader2"] = "FAKTUR_HEADER2",
+            ["fakturFooter1"] = "FAKTUR_FOOTER1",
+            ["fakturFooter2"] = "FAKTUR_FOOTER2",
+            ["fakturFooter3"] = "FAKTUR_FOOTER3",
+            ["gudangPembelian"] = "GUDANG_PEMBELIAN",
+            ["gudangPenjualan"] = "GUDANG_PENJUALAN",
+            ["promoVcrKet1"] = "PROMOVCR_KET1",
+            ["promoVcrKet2"] = "PROMOVCR_KET2",
+            ["promoVcrKet3"] = "PROMOVCR_KET3"
+        };
+        var intMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["updateHrgBeli"] = "UPDATE_HRGBELI",
+            ["updateHrgJual"] = "UPDATE_HRGJUAL",
+            ["ijinUserUpdateJual"] = "IJIN_USER_UPDATE_JUAL",
+            ["ijinUserUpdateDiskon"] = "IJIN_USER_UPDATE_DISKON",
+            ["ijinStokMin"] = "IJIN_STOKMIN",
+            ["aktifSetoranKasir"] = "AKTIFSETORANKASIR",
+            ["aktifKas"] = "AKTIFKAS",
+            ["konfirmasiCetak"] = "KONFIRMASI_CETAK",
+            ["fieldNamaStruk"] = "FIELDNAMASTRUK",
+            ["barcodeSmKode"] = "BARCODE_SM_KODE"
+        };
+
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            foreach (var (key, col) in strMap)
+            {
+                if (body.TryGetValue(key, out var val))
+                    await conn.ExecuteAsync($"UPDATE SETING SET {col} = @V", new { V = val ?? string.Empty }, tx);
+            }
+            foreach (var (key, col) in intMap)
+            {
+                if (body.TryGetValue(key, out var raw) && int.TryParse(raw, out var iv))
+                    await conn.ExecuteAsync($"UPDATE SETING SET {col} = @V", new { V = iv }, tx);
+            }
+            if (body.TryGetValue("pembulatan", out var rawPmb) && decimal.TryParse(rawPmb, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var dPmb))
+                await conn.ExecuteAsync("UPDATE SETING SET PEMBULATAN = @V", new { V = dPmb }, tx);
+        });
+
+        return Ok(ApiResponse<object>.Ok(new { Updated = true }));
+    }
+
+    [HttpGet("reports/salesman-commission")]
+    [RequireMenu("MN0100")]
+    public async Task<IActionResult> GetSalesmanCommission([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null)
+    {
+        var f = (from ?? DateTime.Today.AddDays(-30)).Date;
+        var t = (to ?? DateTime.Today).Date;
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        if (body.TryGetValue("namaPerusahaan", out var np))
-            await conn.ExecuteAsync("UPDATE SETING SET NAMA_PERUSAHAAN = @V", new { V = np });
-        if (body.TryGetValue("alamat", out var alm))
-            await conn.ExecuteAsync("UPDATE SETING SET ALAMAT = @V", new { V = alm });
-        if (body.TryGetValue("telp", out var tlp))
-            await conn.ExecuteAsync("UPDATE SETING SET TELP = @V", new { V = tlp });
-        if (body.TryGetValue("updateHrgJual", out var uhj) && int.TryParse(uhj, out var iuhj))
-            await conn.ExecuteAsync("UPDATE SETING SET UPDATE_HRGJUAL = @V", new { V = iuhj });
-        return Ok(ApiResponse<object>.Ok(new { Updated = true }));
+        var rows = await conn.QueryAsync("""
+            SELECT TRIM(COALESCE(KODE_KARYAWAN, '')) AS KODE_KARYAWAN,
+                   COUNT(*) AS JML_KOMISI,
+                   COALESCE(SUM(JML), 0) AS TOTAL_KOMISI
+            FROM POIN
+            WHERE TGL_TRANS BETWEEN @F AND @T
+            GROUP BY TRIM(COALESCE(KODE_KARYAWAN, ''))
+            ORDER BY TOTAL_KOMISI DESC
+            """, new { F = f, T = t });
+        return Ok(ApiResponse<object>.Ok(rows));
+    }
+
+    [HttpGet("reports/loyalty-redemptions")]
+    [RequireMenu("MN0103")]
+    public async Task<IActionResult> GetLoyaltyRedemptions([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null, [FromQuery] bool flat = false)
+    {
+        var f = (from ?? DateTime.Today.AddDays(-30)).Date;
+        var t = (to ?? DateTime.Today).Date;
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var points = (await conn.QueryAsync("SELECT * FROM PELANGGAN_TUKAR_POIN WHERE TGL BETWEEN @F AND @T ORDER BY TGL DESC", new { F = f, T = t })).ToList();
+        var vouchers = (await conn.QueryAsync("SELECT * FROM VOUCHER_PAKAI WHERE TGL_PENUKARAN BETWEEN @F AND @T ORDER BY TGL_PENUKARAN DESC", new { F = f, T = t })).ToList();
+        var gifts = (await conn.QueryAsync("SELECT * FROM PELANGGAN_HADIAH WHERE TGL BETWEEN @F AND @T ORDER BY TGL DESC", new { F = f, T = t })).ToList();
+        if (!flat)
+            return Ok(ApiResponse<object>.Ok(new { Points = points, Vouchers = vouchers, Gifts = gifts }));
+
+        var combined = new List<object>();
+        foreach (var p in points) combined.Add(new { JENIS = "Tukar Poin", NOTRANS = p.NOTRANS, KODE_PELANGGAN = p.KODE_PELANGGAN, TGL = p.TGL, NILAI = p.TOTAL_NILAI, POIN = p.TOTAL_POIN, KETERANGAN = p.KETERANGAN });
+        foreach (var v in vouchers) combined.Add(new { JENIS = "Voucher", NOTRANS = v.NOTRANS, KODE_PELANGGAN = v.KODE_PELANGGAN, TGL = v.TGL_PENUKARAN, NILAI = 0m, POIN = 0, KETERANGAN = v.KODE_VOUCHER });
+        foreach (var g in gifts) combined.Add(new { JENIS = "Hadiah", NOTRANS = g.NOTRANS, KODE_PELANGGAN = g.KODE_PELANGGAN, TGL = g.TGL, NILAI = g.TOTAL, POIN = 0, KETERANGAN = g.KETERANGAN });
+        return Ok(ApiResponse<object>.Ok(combined));
+    }
+
+    [HttpGet("reports/item-history/{kodeBarang?}")]
+    [RequireMenu("MN0127")]
+    public async Task<IActionResult> GetItemHistory(string? kodeBarang = null, [FromQuery] int limit = 100)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        limit = Math.Clamp(limit, 1, 500);
+        var kb = string.IsNullOrWhiteSpace(kodeBarang) || kodeBarang.Equals("ALL", StringComparison.OrdinalIgnoreCase) ? null : kodeBarang.Trim();
+        var rows = await conn.QueryAsync($"""
+            SELECT FIRST {limit} * FROM KARTU_STOK
+            WHERE (@Kb IS NULL OR UPPER(TRIM(KODE_BARANG)) = UPPER(@Kb))
+            ORDER BY TID DESC
+            """, new { Kb = kb });
+        return Ok(ApiResponse<object>.Ok(rows));
+    }
+
+    [HttpGet("reports/service-orders")]
+    [RequireMenu("MN0137")]
+    public async Task<IActionResult> GetServiceOrdersReport([FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null, [FromQuery] string? status = null)
+    {
+        var f = (from ?? DateTime.Today.AddDays(-30)).Date;
+        var t = (to ?? DateTime.Today).Date;
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var rows = await conn.QueryAsync("""
+            SELECT * FROM TRANS_SERVICE
+            WHERE TGL_TERIMA BETWEEN @F AND @T
+              AND (@St IS NULL OR UPPER(TRIM(COALESCE(STATUS, ''))) = UPPER(@St))
+            ORDER BY TGL_TERIMA DESC, TID DESC
+            """, new { F = f, T = t, St = string.IsNullOrWhiteSpace(status) ? null : status.Trim() });
+        return Ok(ApiResponse<object>.Ok(rows));
     }
 
     [HttpGet("admin/logs")]

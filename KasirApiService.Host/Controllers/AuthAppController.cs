@@ -63,6 +63,30 @@ public sealed class AuthAppController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { Message = "Password API berhasil diperbarui." }));
     }
 
+    [HttpPost("auth/verify-supervisor")]
+    [Authorize]
+    public async Task<IActionResult> VerifySupervisor([FromBody] LoginRequest req)
+    {
+        var (ok, user, _, error) = await _auth.LoginAsync(req.UsrId, req.Password);
+        if (!ok || user is null)
+            return Unauthorized(ApiResponse<object>.Fail(error ?? "Kredensial supervisor tidak valid."));
+
+        var lvl = user.UsrLevel?.Trim() ?? string.Empty;
+        bool isPrivileged = lvl.Equals("Administrator", StringComparison.OrdinalIgnoreCase)
+            || lvl.Equals("Supervisor", StringComparison.OrdinalIgnoreCase);
+        if (!isPrivileged)
+            return StatusCode(403, ApiResponse<object>.Fail("User bukan Administrator atau Supervisor."));
+
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            Authorized = true,
+            SupervisorId = user.UsrId,
+            SupervisorCode = user.KodeKaryawan,
+            SupervisorName = user.NamaKaryawan,
+            Level = lvl
+        }));
+    }
+
     [HttpGet("app/health")]
     [AllowAnonymous]
     public async Task<IActionResult> Health([FromServices] CloudflareTunnelService tunnel)

@@ -282,6 +282,7 @@ public sealed class CreateSaleRequest
     public decimal BiayaLain { get; set; }
     public decimal Dibayar { get; set; }
     public string? KodeVoucher { get; set; }
+    public List<string>? KodeVouchers { get; set; }
     public decimal NilaiVoucher { get; set; }
     public string? JenisKartu { get; set; }
     public string? KodeBank { get; set; }
@@ -292,7 +293,16 @@ public sealed class CreateSaleRequest
     public int PoinTukar { get; set; }
     public decimal NilaiPoin { get; set; }
     public int JmlCicilan { get; set; }
+    public string? JenisCicilan { get; set; }
+    public decimal BiayaAdminPersen { get; set; }
+    public decimal BiayaAdmin { get; set; }
     public DateTime? TglJatuhTempo { get; set; }
+    public string? PendingNotrans { get; set; }
+    public string? KodeSetoran { get; set; }
+    public string? NoRek { get; set; }
+    public string? NamaRek { get; set; }
+    public bool BlockBelowCost { get; set; }
+    public bool AllowExceedCreditLimit { get; set; } = false;
     public List<SaleItemRequest> Items { get; set; } = [];
 }
 
@@ -319,6 +329,8 @@ public sealed class SaleReturnItem
 {
     public string KodeBarang { get; set; } = string.Empty;
     public decimal Qty { get; set; }
+    public int? Urutan { get; set; }
+    public string? SatuanJual { get; set; }
 }
 
 public sealed class InstallmentPayRequest
@@ -378,7 +390,54 @@ public sealed class ServiceOrderRequest
     public decimal Biaya { get; set; }
     public int Qty { get; set; } = 1;
     public decimal DiskonNilai { get; set; }
+    public decimal UangMuka { get; set; }
+    public int JmlCicilan { get; set; }
+    public DateTime? TglSelesai { get; set; }
     public string Status { get; set; } = "Proses";
+}
+
+public sealed class ServiceOrderUpdateRequest
+{
+    public string Status { get; set; } = "Proses";
+    public string? Keterangan { get; set; }
+    public decimal? Biaya { get; set; }
+    public DateTime? TglSelesai { get; set; }
+    public DateTime? TglAmbil { get; set; }
+}
+
+public sealed class ServiceInstallmentPayRequest
+{
+    public int CicilanKe { get; set; } = 1;
+    public decimal? JmlBayar { get; set; }
+    public decimal Potongan { get; set; }
+    public decimal Denda { get; set; }
+    public string? Keterangan { get; set; }
+}
+
+public sealed class RedeemPointsToVoucherRequest
+{
+    public string KodePelanggan { get; set; } = string.Empty;
+    public int PoinTukar { get; set; }
+    public decimal NilaiVoucher { get; set; }
+    public int MasaBerlakuHari { get; set; } = 30;
+}
+
+public sealed class InternalUsageRequest
+{
+    public string? KodeGudang { get; set; }
+    public string? Keterangan { get; set; }
+    public List<SaleReturnItem> Items { get; set; } = [];
+}
+
+public sealed class SetCustomerExpiredRequest
+{
+    public DateTime ExpiredDate { get; set; }
+}
+
+public sealed class AdjustCustomerPointsRequest
+{
+    public int NewPoin { get; set; }
+    public string? Keterangan { get; set; }
 }
 
 public sealed class BarcodePrintRequest
@@ -501,6 +560,7 @@ public sealed class CloseShiftRequest
 
 public sealed class SetoranKasirRequest
 {
+    public string? Notrans { get; set; }
     public decimal SaldoAwal { get; set; }
     public decimal JmlSetor { get; set; }
     public decimal JmlTransTunai { get; set; }
@@ -510,9 +570,10 @@ public sealed class SetoranKasirRequest
 
 public sealed class SetoranDenomItem
 {
-    public string Jenis { get; set; } = "Kertas";
+    public string Jenis { get; set; } = "Tunai";
     public decimal Nominal { get; set; }
     public int Jml { get; set; }
+    public string? Keterangan { get; set; }
 }
 
 public sealed class UserCreateUpdateRequest
@@ -668,3 +729,70 @@ public sealed class ReportSummaryMeta
 public sealed record ReportDataset(
     List<Dictionary<string, object?>> Rows,
     ReportSummaryMeta Meta);
+
+public sealed class PromoPeriodItemDto
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public string JenisDiskon { get; set; } = "PERSENTASE";
+    public decimal PotonganPersen { get; set; }
+    public decimal PotonganRp { get; set; }
+    public decimal HargaSatuan { get; set; }
+}
+
+public sealed class PromoPeriodRequest
+{
+    public string KodePromo { get; set; } = string.Empty;
+    public string JenisPeriode { get; set; } = "Per Tanggal";
+    public DateTime DariTgl { get; set; } = DateTime.Today;
+    public DateTime SampaiTgl { get; set; } = DateTime.Today.AddMonths(1);
+    public string DariJam { get; set; } = "00:00:00";
+    public string SampaiJam { get; set; } = "23:59:59";
+    public int Status { get; set; } = 1;
+    public List<PromoPeriodItemDto> Items { get; set; } = [];
+}
+
+public sealed class PromoTotalRequest
+{
+    public string KodePromo { get; set; } = string.Empty;
+    public string Operator { get; set; } = ">=";
+    public decimal Nominal { get; set; }
+    public string PotonganPersen { get; set; } = "0";
+    public string? KodeBarangBonus { get; set; }
+    public string JenisPeriode { get; set; } = "Per Tanggal";
+    public DateTime DariTgl { get; set; } = DateTime.Today;
+    public DateTime SampaiTgl { get; set; } = DateTime.Today.AddMonths(1);
+    public string DariJam { get; set; } = "00:00:00";
+    public string SampaiJam { get; set; } = "23:59:59";
+    public int Status { get; set; } = 1;
+}
+
+public sealed class PromoBonusRequest
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public string Operator { get; set; } = ">=";
+    public decimal Jumlah { get; set; } = 1;
+    public string KodeBarangBonus { get; set; } = string.Empty;
+    public decimal HargaSatuan { get; set; }
+    public string JenisPeriode { get; set; } = "Per Tanggal";
+    public DateTime DariTgl { get; set; } = DateTime.Today;
+    public DateTime SampaiTgl { get; set; } = DateTime.Today.AddMonths(1);
+    public string DariJam { get; set; } = "00:00:00";
+    public string SampaiJam { get; set; } = "23:59:59";
+    public int Status { get; set; } = 1;
+}
+
+public sealed class GiroUpdateRequest
+{
+    public decimal? JmlBg { get; set; }
+    public DateTime? JatuhTempo { get; set; }
+    public string? NoRef { get; set; }
+    public string? Keterangan { get; set; }
+}
+
+public sealed class ConsignmentSettleRequest
+{
+    public string KodePemasok { get; set; } = string.Empty;
+    public decimal Nominal { get; set; }
+    public string KelompokKas { get; set; } = "Kantor";
+    public string? Keterangan { get; set; }
+}

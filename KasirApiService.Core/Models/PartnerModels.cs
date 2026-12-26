@@ -115,7 +115,7 @@ public sealed record UpsertCustomerRequest(
     decimal BatasKredit = 0m,
     string? JenisPelanggan = null,
     string? Plevel = "Level 1",
-    int Poin = 0,
+    int? Poin = null,
     DateTime? TglDaftar = null,
     DateTime? Expired = null,
     int StPoin = 0,

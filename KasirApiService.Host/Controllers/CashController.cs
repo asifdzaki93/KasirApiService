@@ -38,7 +38,7 @@ public sealed class CashController : ControllerBase
         var notrans = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
             var prefik = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_PETTY) FROM SETING", transaction: tx) ?? "PC";
-            var tid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_PETTY_CASH_ID, 0) + 1 FROM RDB$DATABASE", transaction: tx);
+            var tid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_PETTY_CASH_ID, 1) FROM RDB$DATABASE", transaction: tx);
             var no = $"{prefik}{DateTime.Now:yyMMdd}{tid:D6}";
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
 
@@ -86,75 +86,7 @@ public sealed class CashController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { Transferred = nominal, From = fromKelompok, To = toKelompok }));
     }
 
-    [HttpGet("shifts")]
-    public async Task<IActionResult> GetShifts()
-    {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("SELECT FIRST 50 * FROM SHIFT_KASIR ORDER BY TID DESC")));
-    }
-
-    [HttpPost("shifts/open")]
-    public async Task<IActionResult> OpenShift([FromBody] OpenShiftRequest req)
-    {
-        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        var tid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_SHIFT_KASIR_ID, 1) FROM RDB$DATABASE");
-        await conn.ExecuteAsync("""
-            INSERT INTO SHIFT_KASIR (TID, KODE_KARYAWAN, TGL, JAM_MASUK, SALDO_AWAL, KETERANGAN, STATUS)
-            VALUES (@Tid, @KdKar, CURRENT_DATE, CURRENT_TIME, @Saldo, @Ket, 0)
-            """, new { Tid = tid, KdKar = kdKar, Saldo = req.SaldoAwal, Ket = req.Keterangan ?? "" });
-        return Ok(ApiResponse<object>.Ok(new { Tid = tid, Status = 0 }));
-    }
-
-    [HttpPost("shifts/{tid}/close")]
-    public async Task<IActionResult> CloseShift(long tid, [FromBody] CloseShiftRequest req)
-    {
-        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-
-        var summary = await conn.QueryFirstAsync<dynamic>("""
-            SELECT
-                COALESCE(SUM(CASE WHEN CARA_BAYAR = 'Tunai' THEN TOTAL_TRANS ELSE 0 END), 0) AS TUNAI,
-                COALESCE(SUM(CASE WHEN CARA_BAYAR = 'Kredit' THEN TOTAL_TRANS ELSE 0 END), 0) AS KREDIT,
-                COALESCE(SUM(CASE WHEN JNS_KARTU = 'Kredit' THEN NILAI_KARTU ELSE 0 END), 0) AS KARTU_KREDIT,
-                COALESCE(SUM(CASE WHEN JNS_KARTU = 'Debet' THEN NILAI_KARTU ELSE 0 END), 0) AS DEBET,
-                COALESCE(SUM(NILAI_POIN), 0) AS POIN,
-                COALESCE(SUM(NILAI_VOUCHER), 0) AS VOUCHER
-            FROM TRANS_JUAL
-            WHERE TGL_TRANS = CURRENT_DATE AND TRIM(KODE_KARYAWAN) = @KdKar
-            """, new { KdKar = kdKar });
-
-        await conn.ExecuteAsync("""
-            UPDATE SHIFT_KASIR SET
-                JAM_KELUAR = CURRENT_TIME,
-                JML_TUNAI = @Tunai, JML_KREDIT = @Kredit, JML_KARTU_KREDIT = @KK,
-                JML_DEBET = @Debet, JML_POIN = @Poin, JML_VOUCHER = @Voucher,
-                TUNAI_AKTUAL = @TA, KREDIT_AKTUAL = @KA, KARTU_KREDIT_AKTUAL = @KKA,
-                DEBET_AKTUAL = @DA, POIN_AKTUAL = @PA, VOUCHER_AKTUAL = @VA,
-                KETERANGAN = @Ket, STATUS = 1
-            WHERE TID = @Tid
-            """, new
-        {
-            Tid = tid,
-            Tunai = Convert.ToDecimal(summary.TUNAI),
-            Kredit = Convert.ToDecimal(summary.KREDIT),
-            KK = Convert.ToDecimal(summary.KARTU_KREDIT),
-            Debet = Convert.ToDecimal(summary.DEBET),
-            Poin = Convert.ToDecimal(summary.POIN),
-            Voucher = Convert.ToDecimal(summary.VOUCHER),
-            TA = req.TunaiAktual, KA = req.KreditAktual, KKA = req.KartuKreditAktual,
-            DA = req.DebetAktual, PA = req.PoinAktual, VA = req.VoucherAktual,
-            Ket = req.Keterangan ?? ""
-        });
-
-        return Ok(ApiResponse<object>.Ok(new { Tid = tid, Status = "Tutup", SystemSummary = summary }));
-    }
-
     [HttpGet("deposits")]
-    [RequireMenu("MN0101")]
     public async Task<IActionResult> GetSetoranKasir()
     {
         await using var conn = _db.CreateConnection();
@@ -162,31 +94,246 @@ public sealed class CashController : ControllerBase
         return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("SELECT FIRST 50 * FROM SETORAN_KASIR ORDER BY TGL_MASUK DESC")));
     }
 
+    [HttpGet("deposits/active")]
+    public async Task<IActionResult> GetActiveSetoranShift()
+    {
+        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var active = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+            SELECT FIRST 1 *
+            FROM SETORAN_KASIR
+            WHERE COALESCE(STATUS, 0) = 1
+              AND UPPER(TRIM(COALESCE(KODE_KARYAWAN, ''))) = UPPER(@Kd)
+            ORDER BY TGL_MASUK DESC, JAM_MASUK DESC
+            """, new { Kd = kdKar });
+        return Ok(ApiResponse<object?>.Ok(active));
+    }
+
+    [HttpGet("deposits/{notrans}/receipt-payload")]
+    public async Task<IActionResult> GetSetoranReceiptPayload(string notrans)
+    {
+        string no = notrans.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var store = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+            SELECT FIRST 1
+                TRIM(COALESCE(NAMA_PERUSAHAAN, '')) AS NAMA_PERUSAHAAN,
+                TRIM(COALESCE(ALAMAT, '')) AS ALAMAT,
+                TRIM(COALESCE(TELP, '')) AS TELP
+            FROM SETING
+            """);
+        var shift = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 * FROM SETORAN_KASIR WHERE TRIM(NOTRANS) = @No",
+            new { No = no });
+        if (shift is null) return NotFound(ApiResponse<object>.Fail($"Setoran kasir '{no}' tidak ditemukan."));
+
+        var tunaiRows = await conn.QueryAsync("""
+            SELECT TNO, NOMINAL, JML, SUBTOTAL, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN
+            FROM SETORAN_KASIR_DETIL
+            WHERE TRIM(NOTRANS) = @No AND UPPER(TRIM(COALESCE(JENIS, 'TUNAI'))) <> 'KELUAR'
+            ORDER BY NOMINAL DESC
+            """, new { No = no });
+        var keluarRows = await conn.QueryAsync("""
+            SELECT TNO, NOMINAL, JML, SUBTOTAL, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN
+            FROM SETORAN_KASIR_DETIL
+            WHERE TRIM(NOTRANS) = @No AND UPPER(TRIM(COALESCE(JENIS, ''))) = 'KELUAR'
+            ORDER BY NOMINAL DESC
+            """, new { No = no });
+
+        var agg = await conn.QueryFirstAsync<dynamic>("""
+            SELECT
+                COALESCE(SUM(TOTAL_TRANS), 0) AS TOTAL_TRANS,
+                COALESCE(SUM(TOTAL_KREDIT), 0) AS TOTAL_KREDIT,
+                COALESCE(SUM(NILAI_VOUCHER), 0) AS TOTAL_VOUCHER,
+                COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
+                COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'DEBET' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
+                COALESCE(SUM(NILAI_POIN), 0) AS TOTAL_POIN
+            FROM TRANS_JUAL
+            WHERE TRIM(KODE_SETORAN) = @No AND COALESCE(TRIM(NOREF), '') = ''
+            """, new { No = no });
+        var totalRetur = await conn.ExecuteScalarAsync<decimal>("""
+            SELECT COALESCE(SUM(r.JML_BAYAR), 0)
+            FROM TRANS_JUAL r
+            JOIN TRANS_JUAL s ON TRIM(r.NOREF) = TRIM(s.NOTRANS)
+            WHERE s.KODE_SETORAN = @No AND r.NOREF IS NOT NULL AND TRIM(r.NOREF) <> ''
+            """, new { No = no });
+
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            Store = store,
+            Shift = shift,
+            TunaiDenominations = tunaiRows,
+            KeluarExpenses = keluarRows,
+            Summary = new
+            {
+                TotalTrans = Convert.ToDecimal(agg.TOTAL_TRANS),
+                TotalRetur = totalRetur,
+                TotalKredit = Convert.ToDecimal(agg.TOTAL_KREDIT),
+                TotalVoucher = Convert.ToDecimal(agg.TOTAL_VOUCHER),
+                TotalKartuKredit = Convert.ToDecimal(agg.TOTAL_KARTU_KREDIT),
+                TotalDebet = Convert.ToDecimal(agg.TOTAL_DEBET),
+                TotalPoin = Convert.ToDecimal(agg.TOTAL_POIN)
+            }
+        }));
+    }
+
+    [HttpPost("deposits/open")]
+    public async Task<IActionResult> OpenSetoranShift([FromBody] OpenShiftRequest req)
+    {
+        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+        string datePart = DateTime.Now.ToString("yyMMdd");
+
+        var notrans = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var lastNo = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(NOTRANS) FROM SETORAN_KASIR WHERE SUBSTRING(NOTRANS FROM 3 FOR 6) = @Dp ORDER BY NOTRANS DESC",
+                new { Dp = datePart }, tx);
+            int seq = 1;
+            if (!string.IsNullOrWhiteSpace(lastNo) && lastNo.Length >= 13 && int.TryParse(lastNo[^5..], out int parsed))
+                seq = parsed + 1;
+            string no = $"SK{datePart}{seq:D5}";
+
+            // Sesuai FrmZShiftKasir: STATUS = 1 menandakan shift sedang terbuka
+            await conn.ExecuteAsync("""
+                INSERT INTO SETORAN_KASIR (NOTRANS, KODE_KARYAWAN, TGL_MASUK, JAM_MASUK, SALDO_AWAL, STATUS)
+                VALUES (@No, @Kd, CURRENT_DATE, CURRENT_TIME, @Awal, 1)
+                """, new { No = no, Kd = kdKar, Awal = req.SaldoAwal }, tx);
+            return no;
+        });
+
+        return Ok(ApiResponse<object>.Ok(new { Notrans = notrans, Status = 1, SaldoAwal = req.SaldoAwal }));
+    }
+
+    [HttpGet("deposits/{notrans}/summary")]
+    public async Task<IActionResult> GetSetoranSummary(string notrans)
+    {
+        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+        string no = notrans.Trim();
+
+        var summary = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var shift = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                "SELECT FIRST 1 * FROM SETORAN_KASIR WHERE TRIM(NOTRANS) = @No",
+                new { No = no }, tx)
+                ?? throw new KeyNotFoundException($"Shift setoran '{no}' tidak ditemukan.");
+
+            string kar = Convert.ToString(shift.KODE_KARYAWAN)?.Trim() ?? kdKar;
+            DateTime tglMasuk = shift.TGL_MASUK is null or DBNull ? DateTime.Today : Convert.ToDateTime(shift.TGL_MASUK).Date;
+
+            // Tag transaksi kasir sejak tanggal masuk shift (termasuk transaksi lintas tengah malam)
+            await conn.ExecuteAsync("""
+                UPDATE TRANS_JUAL SET KODE_SETORAN = @No
+                WHERE TGL_TRANS >= @Tgl
+                  AND (KODE_SETORAN IS NULL OR KODE_SETORAN = '')
+                  AND UPPER(TRIM(COALESCE(KODE_KARYAWAN, ''))) = UPPER(@Kar)
+                """, new { No = no, Kar = kar, Tgl = tglMasuk }, tx);
+
+            var agg = await conn.QueryFirstAsync<dynamic>("""
+                SELECT
+                    COALESCE(SUM(TOTAL_TRANS), 0) AS TOTAL_TRANS,
+                    COALESCE(SUM(POTONGAN), 0) AS TOTAL_POTONGAN,
+                    COALESCE(SUM(BIAYA_LAIN), 0) AS TOTAL_BIAYA,
+                    COALESCE(SUM(TOTAL_KREDIT), 0) AS TOTAL_KREDIT,
+                    COALESCE(SUM(NILAI_VOUCHER), 0) AS TOTAL_VOUCHER,
+                    COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
+                    COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'DEBET' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
+                    COALESCE(SUM(NILAI_POIN), 0) AS TOTAL_POIN
+                FROM TRANS_JUAL
+                WHERE TGL_TRANS >= @Tgl AND TRIM(KODE_SETORAN) = @No AND COALESCE(TRIM(NOREF), '') = ''
+                """, new { No = no, Tgl = tglMasuk }, tx);
+
+            var totalRetur = await conn.ExecuteScalarAsync<decimal>("""
+                SELECT COALESCE(SUM(r.JML_BAYAR), 0)
+                FROM TRANS_JUAL r
+                JOIN TRANS_JUAL s ON TRIM(r.NOREF) = TRIM(s.NOTRANS)
+                WHERE r.TGL_TRANS >= @Tgl AND s.TGL_TRANS >= @Tgl AND TRIM(s.KODE_SETORAN) = @No
+                  AND r.NOREF IS NOT NULL AND TRIM(r.NOREF) <> ''
+                """, new { No = no, Tgl = tglMasuk }, tx);
+
+            decimal saldoAwal = Convert.ToDecimal(shift.SALDO_AWAL ?? 0m);
+            decimal totalBrg = Convert.ToDecimal(agg.TOTAL_TRANS);
+            decimal totalKredit = Convert.ToDecimal(agg.TOTAL_KREDIT);
+            decimal totalVoucher = Convert.ToDecimal(agg.TOTAL_VOUCHER);
+            decimal totalKK = Convert.ToDecimal(agg.TOTAL_KARTU_KREDIT);
+            decimal totalDebet = Convert.ToDecimal(agg.TOTAL_DEBET);
+            decimal totalPoin = Convert.ToDecimal(agg.TOTAL_POIN);
+            decimal expectedTunai = totalBrg - totalRetur - totalKredit - totalVoucher - totalKK - totalDebet - totalPoin;
+
+            return new
+            {
+                Notrans = no,
+                KodeKaryawan = kar,
+                SaldoAwal = saldoAwal,
+                TotalTrans = totalBrg,
+                TotalRetur = totalRetur,
+                TotalPotongan = Convert.ToDecimal(agg.TOTAL_POTONGAN),
+                TotalBiaya = Convert.ToDecimal(agg.TOTAL_BIAYA),
+                TotalKredit = totalKredit,
+                TotalVoucher = totalVoucher,
+                TotalKartuKredit = totalKK,
+                TotalDebet = totalDebet,
+                TotalPoin = totalPoin,
+                ExpectedTunai = expectedTunai,
+                ExpectedDrawer = saldoAwal + expectedTunai
+            };
+        });
+
+        return Ok(ApiResponse<object>.Ok(summary));
+    }
+
     [HttpPost("deposits")]
-    [RequireMenu("MN0101")]
     public async Task<IActionResult> CreateSetoranKasir([FromBody] SetoranKasirRequest req)
     {
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
-        string notrans = $"SK{DateTime.Now:yyMMddHHmmss}";
-        decimal selisih = req.JmlSetor - (req.SaldoAwal + req.JmlTransTunai);
+        bool isClosingExisting = !string.IsNullOrWhiteSpace(req.Notrans);
+        string notrans = isClosingExisting ? req.Notrans!.Trim() : $"SK{DateTime.Now:yyMMddHHmmss}";
+        decimal totalKeluar = req.Denominations
+            .Where(d => d.Jenis.Equals("Keluar", StringComparison.OrdinalIgnoreCase))
+            .Sum(d => d.Nominal * d.Jml);
+        decimal totalFisik = req.Denominations
+            .Where(d => !d.Jenis.Equals("Keluar", StringComparison.OrdinalIgnoreCase))
+            .Sum(d => d.Nominal * d.Jml);
+        decimal effectiveSetor = totalFisik > 0m || totalKeluar > 0m ? (totalFisik + totalKeluar) : req.JmlSetor;
+        decimal selisih = effectiveSetor - (req.SaldoAwal + req.JmlTransTunai);
 
         await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            await conn.ExecuteAsync("""
-                INSERT INTO SETORAN_KASIR (NOTRANS, KODE_KARYAWAN, TGL_MASUK, TGL_KELUAR, JAM_MASUK, JAM_KELUAR, SALDO_AWAL, JML_SETOR, JML_TRANS_TUNAI, SELISIH, CATATAN, STATUS)
-                VALUES (@No, @Kd, CURRENT_DATE, CURRENT_DATE, CURRENT_TIME, CURRENT_TIME, @Awal, @Setor, @Tunai, @Sel, @Cat, 'Selesai')
-                """, new { No = notrans, Kd = kdKar, Awal = req.SaldoAwal, Setor = req.JmlSetor, Tunai = req.JmlTransTunai, Sel = selisih, Cat = req.Catatan ?? "" }, tx);
+            if (isClosingExisting)
+            {
+                // Sesuai FrmZSetoranKasir: STATUS = 0 menandakan shift sudah ditutup/disetor (INTEGER!)
+                await conn.ExecuteAsync("""
+                    UPDATE SETORAN_KASIR
+                    SET TGL_KELUAR = CURRENT_DATE,
+                        JAM_KELUAR = CURRENT_TIME,
+                        JML_SETOR = @Setor,
+                        JML_TRANS_TUNAI = @Tunai,
+                        SELISIH = @Sel,
+                        CATATAN = @Cat,
+                        STATUS = 0
+                    WHERE TRIM(NOTRANS) = @No
+                    """, new { No = notrans, Setor = effectiveSetor, Tunai = req.JmlTransTunai, Sel = selisih, Cat = req.Catatan ?? "" }, tx);
+                await conn.ExecuteAsync("DELETE FROM SETORAN_KASIR_DETIL WHERE TRIM(NOTRANS) = @No", new { No = notrans }, tx);
+            }
+            else
+            {
+                await conn.ExecuteAsync("""
+                    INSERT INTO SETORAN_KASIR (NOTRANS, KODE_KARYAWAN, TGL_MASUK, TGL_KELUAR, JAM_MASUK, JAM_KELUAR, SALDO_AWAL, JML_SETOR, JML_TRANS_TUNAI, SELISIH, CATATAN, STATUS)
+                    VALUES (@No, @Kd, CURRENT_DATE, CURRENT_DATE, CURRENT_TIME, CURRENT_TIME, @Awal, @Setor, @Tunai, @Sel, @Cat, 0)
+                    """, new { No = notrans, Kd = kdKar, Awal = req.SaldoAwal, Setor = effectiveSetor, Tunai = req.JmlTransTunai, Sel = selisih, Cat = req.Catatan ?? "" }, tx);
+            }
 
             int tno = 1;
             foreach (var d in req.Denominations)
             {
                 await conn.ExecuteAsync("""
-                    INSERT INTO SETORAN_KASIR_DETIL (NOTRANS, TNO, JENIS, NOMINAL, JML, SUBTOTAL)
-                    VALUES (@No, @Tno, @Jns, @Nom, @Jml, @Sub)
-                    """, new { No = notrans, Tno = tno++, Jns = d.Jenis, Nom = d.Nominal, Jml = d.Jml, Sub = d.Nominal * d.Jml }, tx);
+                    INSERT INTO SETORAN_KASIR_DETIL (NOTRANS, TNO, JENIS, NOMINAL, JML, SUBTOTAL, KETERANGAN)
+                    VALUES (@No, @Tno, @Jns, @Nom, @Jml, @Sub, @Ket)
+                    """, new { No = notrans, Tno = tno++, Jns = d.Jenis, Nom = d.Nominal, Jml = d.Jml, Sub = d.Nominal * d.Jml, Ket = d.Keterangan ?? "" }, tx);
             }
         });
 
-        return Ok(ApiResponse<object>.Ok(new { Notrans = notrans, Selisih = selisih }));
+        return Ok(ApiResponse<object>.Ok(new { Notrans = notrans, Selisih = selisih, Status = 0 }));
     }
 }

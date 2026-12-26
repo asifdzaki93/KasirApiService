@@ -90,5 +90,17 @@ public class BulkAndBarcodeTests
         }
         Assert.Empty(failures);
     }
+
+    [Fact]
+    public void TryParseScaleBarcode_ExtractsPluAndWeight()
+    {
+        Assert.True(KasirApiService.Core.Services.PricingPromoService.TryParseScaleBarcode("2000123015009", out var p5, out var pTrim, out var kg));
+        Assert.Equal("00123", p5);
+        Assert.Equal("123", pTrim);
+        Assert.Equal(1.500m, kg);
+
+        Assert.False(KasirApiService.Core.Services.PricingPromoService.TryParseScaleBarcode("8991234567890", out _, out _, out _));
+        Assert.False(KasirApiService.Core.Services.PricingPromoService.TryParseScaleBarcode("2000123", out _, out _, out _));
+    }
 }
 

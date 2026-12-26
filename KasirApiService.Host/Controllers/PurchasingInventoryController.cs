@@ -626,6 +626,29 @@ public sealed class PurchasingInventoryController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { req.NoBg, Saved = true }));
     }
 
+    [HttpPut("purchasing/giro/{noBg}")]
+    [RequireMenu("MN0113")]
+    public async Task<IActionResult> UpdateGiro(string noBg, [FromBody] GiroUpdateRequest req)
+    {
+        var bg = noBg.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        int aff = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int rows = await conn.ExecuteAsync("""
+                UPDATE TRANS_BG
+                SET JML_BG = COALESCE(@Jml, JML_BG),
+                    JATUH_TEMPO = COALESCE(@Jt, JATUH_TEMPO),
+                    NOREF = COALESCE(@Ref, NOREF),
+                    KETERANGAN = COALESCE(@Ket, KETERANGAN)
+                WHERE UPPER(TRIM(NO_BG)) = UPPER(@Bg)
+                """, new { Bg = bg, Jml = req.JmlBg, Jt = req.JatuhTempo?.Date, Ref = req.NoRef, Ket = req.Keterangan }, tx);
+            if (rows > 0)
+                await UserLogService.WriteAsync(conn, tx, userId, bg, $"Update Bilyet Giro : {bg} ({req.Keterangan ?? ""})", "Update");
+            return rows;
+        });
+        return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Bilyet Giro '{bg}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { NoBg = bg, Updated = true }));
+    }
+
     [HttpDelete("purchasing/giro/{noBg}")]
     [RequireMenu("MN0113")]
     public async Task<IActionResult> DeleteGiro(string noBg)
@@ -640,7 +663,79 @@ public sealed class PurchasingInventoryController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { Deleted = true, NoBg = bg }));
     }
 
+    [HttpGet("purchasing/consignments")]
+    [RequireMenu("MN0036")]
+    public async Task<IActionResult> GetConsignmentItems([FromQuery] string? supplier = null)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var rows = await conn.QueryAsync("""
+            SELECT TRIM(b.KODE_BARANG) AS KODE_BARANG, TRIM(b.NAMA_BARANG) AS NAMA_BARANG,
+                   TRIM(COALESCE(b.KODE_PEMASOK, '')) AS KODE_PEMASOK,
+                   TRIM(COALESCE(p.NAMA_PEMASOK, '')) AS NAMA_PEMASOK,
+                   COALESCE(b.STOK_MASUK, 0) AS STOK_MASUK, COALESCE(b.STOK_KELUAR, 0) AS STOK_KELUAR,
+                   COALESCE(b.STOK_AKHIR, 0) AS STOK_AKHIR, COALESCE(b.HRG_BELI, 0) AS HRG_BELI,
+                   COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL
+            FROM BARANG b
+            LEFT JOIN PEMASOK p ON TRIM(p.KODE_PEMASOK) = TRIM(b.KODE_PEMASOK)
+            WHERE COALESCE(b.KONSINYASI, 0) = 1
+              AND (@Sup IS NULL OR UPPER(TRIM(COALESCE(b.KODE_PEMASOK, ''))) = UPPER(@Sup))
+            ORDER BY b.NAMA_BARANG
+            """, new { Sup = string.IsNullOrWhiteSpace(supplier) ? null : supplier.Trim() });
+        return Ok(ApiResponse<object>.Ok(rows));
+    }
+
+    [HttpPost("purchasing/consignments/settle")]
+    [RequireMenu("MN0038")]
+    public async Task<IActionResult> SettleConsignment([FromBody] ConsignmentSettleRequest req)
+    {
+        if (req.Nominal <= 0m) return BadRequest(ApiResponse<object>.Fail("Nominal settlement harus > 0."));
+        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+        var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+        var kp = req.KodePemasok.Trim();
+
+        var notrans = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var prefik = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_PETTY) FROM SETING", transaction: tx) ?? "PC";
+            var tid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_PETTY_CASH_ID, 1) FROM RDB$DATABASE", transaction: tx);
+            string no = $"{prefik}KN{tid:D6}";
+            var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
+            string ket = string.IsNullOrWhiteSpace(req.Keterangan) ? $"Settlement Konsinyasi Pemasok {kp}" : req.Keterangan.Trim();
+
+            await conn.ExecuteAsync("""
+                INSERT INTO PETTY_CASH (NOTRANS, KODE, KELOMPOK, TGL_INPUT, NOINVOICE, JENIS, KODE_KARYAWAN, NAMA_KARYAWAN, KETERANGAN, KAS_MASUK, KAS_KELUAR, JENIS_BIAYA, TGL, PERIODE)
+                VALUES (@No, @Kd, @Kel, CURRENT_DATE, @Inv, 'Keluar', @KdKar, @NmKar, @Ket, 0, @Nom, 'Konsinyasi', CURRENT_DATE, @Per)
+                """, new { No = no, Kd = prefik, Kel = req.KelompokKas, Inv = kp, KdKar = kdKar, NmKar = nmKar, Ket = ket, Nom = req.Nominal, Per = periode }, tx);
+            await UserLogService.WriteAsync(conn, tx, kdKar, no, ket, "Insert");
+            return no;
+        });
+        return Ok(ApiResponse<object>.Ok(new { Notrans = notrans, KodePemasok = kp, Nominal = req.Nominal }));
+    }
+
     // ==================== INVENTORI, MUTASI GUDANG/CABANG, PROMO, VOUCHER ====================
+    [HttpGet("inventory/adjustments")]
+    [RequireMenu("MN0064")]
+    public async Task<IActionResult> GetAdjustments([FromQuery] int limit = 100)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        limit = Math.Clamp(limit, 1, 500);
+        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync($"SELECT FIRST {limit} * FROM PENYESUAIAN_STOK ORDER BY TGL_TRANS DESC, NOTRANS DESC")));
+    }
+
+    [HttpGet("inventory/adjustments/{notrans}")]
+    [RequireMenu("MN0064")]
+    public async Task<IActionResult> GetAdjustmentDetail(string notrans)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var no = notrans.Trim();
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM PENYESUAIAN_STOK WHERE TRIM(NOTRANS) = @No", new { No = no });
+        if (header is null) return NotFound(ApiResponse<object>.Fail($"Penyesuaian '{no}' tidak ditemukan."));
+        var items = await conn.QueryAsync("SELECT * FROM PENYESUAIAN_STOK_DETIL WHERE TRIM(NOTRANS) = @No ORDER BY URUTAN", new { No = no });
+        return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items }));
+    }
+
     [HttpPost("inventory/adjustments")]
     [RequireMenu("MN0047")]
     public async Task<IActionResult> CreateAdjustment([FromBody] StockAdjustmentRequest req)
@@ -648,6 +743,29 @@ public sealed class PurchasingInventoryController : ControllerBase
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
         return Ok(ApiResponse<object>.Ok(await _svc.CreateStockAdjustmentAsync(req, kdKar, nmKar)));
+    }
+
+    [HttpGet("inventory/warehouse-mutations")]
+    [RequireMenu("MN0042")]
+    public async Task<IActionResult> GetWarehouseMutations([FromQuery] int limit = 100)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        limit = Math.Clamp(limit, 1, 500);
+        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync($"SELECT FIRST {limit} * FROM MUTASI_STOK ORDER BY TGL_MUTASI DESC, KODE_MUTASI DESC")));
+    }
+
+    [HttpGet("inventory/warehouse-mutations/{kodeMutasi}")]
+    [RequireMenu("MN0042")]
+    public async Task<IActionResult> GetWarehouseMutationDetail(string kodeMutasi)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var km = kodeMutasi.Trim();
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM MUTASI_STOK WHERE TRIM(KODE_MUTASI) = @Km", new { Km = km });
+        if (header is null) return NotFound(ApiResponse<object>.Fail($"Mutasi gudang '{km}' tidak ditemukan."));
+        var items = await conn.QueryAsync("SELECT * FROM MUTASI_STOK_DETIL WHERE TRIM(KODE_MUTASI) = @Km", new { Km = km });
+        return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items }));
     }
 
     [HttpPost("inventory/warehouse-mutations")]
@@ -802,6 +920,24 @@ public sealed class PurchasingInventoryController : ControllerBase
         return Ok(ApiResponse<object>.Ok(await _svc.CreateBranchMutationAsync(req, usrId, kdKar)));
     }
 
+    [HttpPut("inventory/branch-mutations/{kodeMutasi}/receive")]
+    [RequireMenu("MN0045")]
+    public async Task<IActionResult> ReceiveBranchMutation(string kodeMutasi)
+    {
+        var km = kodeMutasi.Trim();
+        var userId = User.Identity?.Name ?? "API";
+        int aff = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int rows = await conn.ExecuteAsync(
+                "UPDATE MUTASI_CABANG SET STATUS = 'Diterima' WHERE UPPER(TRIM(KODE_MUTASI)) = UPPER(@Km)",
+                new { Km = km }, tx);
+            if (rows > 0)
+                await UserLogService.WriteAsync(conn, tx, userId, km, $"Konfirmasi Terima Mutasi Cabang {km}", "Update");
+            return rows;
+        });
+        return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Mutasi cabang '{km}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { KodeMutasi = km, Status = "Diterima" }));
+    }
+
     [HttpGet("inventory/promos")]
     [RequireMenu("MN0048")]
     public async Task<IActionResult> GetPromos()
@@ -812,7 +948,17 @@ public sealed class PurchasingInventoryController : ControllerBase
         var promo = await conn.QueryAsync("SELECT * FROM BARANG_DISKON_PROMO");
         var total = await conn.QueryAsync("SELECT * FROM BARANG_DISKON_TOTAL");
         var bonus = await conn.QueryAsync("SELECT * FROM BARANG_BONUS");
-        return Ok(ApiResponse<object>.Ok(new { DiskonJumlah = qtyDiskon, DiskonPromo = promo, DiskonTotal = total, BarangBonus = bonus }));
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            DiskonJumlah = qtyDiskon,
+            DiskonPromo = promo,
+            DiskonTotal = total,
+            BarangBonus = bonus,
+            qtyDiscounts = qtyDiskon,
+            promoDiscounts = promo,
+            totalDiscounts = total,
+            bonusItems = bonus
+        }));
     }
 
     [HttpPost("inventory/promos/qty")]
@@ -833,6 +979,148 @@ public sealed class PurchasingInventoryController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { Saved = true }));
     }
 
+    [HttpPut("inventory/promos/qty/{kodeBarang}")]
+    [RequireMenu("MN0048")]
+    public async Task<IActionResult> UpdateQtyPromo(string kodeBarang, [FromBody] PromoQtyRequest req)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        int aff = await conn.ExecuteAsync("""
+            UPDATE BARANG_DISKON_JUMLAH
+            SET OPERATOR = @Op, JUMLAH = @Jml, JENIS_DISKON = @Jns, POTONGAN_RP = @Rp,
+                POTONGAN_PERSEN = @Prs, HARGA_SATUAN = @Hrg, JENIS_PERIODE = @Jp,
+                DARI_TGL = @Dt, SAMPAI_TGL = @St, DARI_JAM = @Dj, SAMPAI_JAM = @Sj, STATUS = @Status
+            WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@Kb)
+            """, new
+        {
+            Kb = kodeBarang.Trim(), Op = req.Operator, Jml = req.Jumlah, Jns = req.JenisDiskon,
+            Rp = req.PotonganRp, Prs = req.PotonganPersen, Hrg = req.HargaSatuan, Jp = req.JenisPeriode,
+            Dt = req.DariTgl.Date, St = req.SampaiTgl.Date, Dj = TimeSpan.Parse(req.DariJam), Sj = TimeSpan.Parse(req.SampaiJam), req.Status
+        });
+        return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Promo qty '{kodeBarang}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { Saved = true }));
+    }
+
+    [HttpDelete("inventory/promos/qty/{kodeBarang}")]
+    [RequireMenu("MN0048")]
+    public async Task<IActionResult> DeleteQtyPromo(string kodeBarang)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        int aff = await conn.ExecuteAsync("DELETE FROM BARANG_DISKON_JUMLAH WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@Kb)", new { Kb = kodeBarang.Trim() });
+        return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Promo qty '{kodeBarang}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { Deleted = true }));
+    }
+
+    [HttpPost("inventory/promos/promo")]
+    [HttpPut("inventory/promos/promo/{kodePromo?}")]
+    [RequireMenu("MN0048")]
+    public async Task<IActionResult> UpsertPeriodPromo(string? kodePromo, [FromBody] PromoPeriodRequest req)
+    {
+        string kd = string.IsNullOrWhiteSpace(kodePromo) ? req.KodePromo.Trim() : kodePromo.Trim();
+        if (string.IsNullOrWhiteSpace(kd)) return BadRequest(ApiResponse<object>.Fail("Kode promo wajib diisi."));
+
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await conn.ExecuteAsync("""
+                UPDATE OR INSERT INTO BARANG_DISKON_PROMO (KODE_PROMO, JENIS_PERIODE, DARI_TGL, SAMPAI_TGL, DARI_JAM, SAMPAI_JAM, STATUS)
+                VALUES (@Kd, @Jp, @Dt, @St, @Dj, @Sj, @Status)
+                MATCHING (KODE_PROMO)
+                """, new { Kd = kd, Jp = req.JenisPeriode, Dt = req.DariTgl.Date, St = req.SampaiTgl.Date, Dj = TimeSpan.Parse(req.DariJam), Sj = TimeSpan.Parse(req.SampaiJam), req.Status }, tx);
+
+            await conn.ExecuteAsync("DELETE FROM BARANG_DISKON_PROMO_ITEM WHERE UPPER(TRIM(KODE_PROMO)) = UPPER(@Kd)", new { Kd = kd }, tx);
+            foreach (var it in req.Items)
+            {
+                await conn.ExecuteAsync("""
+                    INSERT INTO BARANG_DISKON_PROMO_ITEM (KODE_PROMO, KODE_BARANG, JENIS_DISKON, POTONGAN_PERSEN, POTONGAN_RP, HARGA_SATUAN)
+                    VALUES (@Kd, @Kb, @Jns, @Prs, @Rp, @Hrg)
+                    """, new { Kd = kd, Kb = it.KodeBarang.Trim(), Jns = it.JenisDiskon, Prs = it.PotonganPersen, Rp = it.PotonganRp, Hrg = it.HargaSatuan }, tx);
+            }
+        });
+        return Ok(ApiResponse<object>.Ok(new { KodePromo = kd, Saved = true }));
+    }
+
+    [HttpDelete("inventory/promos/promo/{kodePromo}")]
+    [RequireMenu("MN0048")]
+    public async Task<IActionResult> DeletePeriodPromo(string kodePromo)
+    {
+        string kd = kodePromo.Trim();
+        int aff = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await conn.ExecuteAsync("DELETE FROM BARANG_DISKON_PROMO_ITEM WHERE UPPER(TRIM(KODE_PROMO)) = UPPER(@Kd)", new { Kd = kd }, tx);
+            return await conn.ExecuteAsync("DELETE FROM BARANG_DISKON_PROMO WHERE UPPER(TRIM(KODE_PROMO)) = UPPER(@Kd)", new { Kd = kd }, tx);
+        });
+        return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Promo '{kd}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { Deleted = true }));
+    }
+
+    [HttpPost("inventory/promos/total")]
+    [HttpPut("inventory/promos/total/{kodePromo?}")]
+    [RequireMenu("MN0048")]
+    public async Task<IActionResult> UpsertTotalPromo(string? kodePromo, [FromBody] PromoTotalRequest req)
+    {
+        string kd = string.IsNullOrWhiteSpace(kodePromo) ? req.KodePromo.Trim() : kodePromo.Trim();
+        if (string.IsNullOrWhiteSpace(kd)) return BadRequest(ApiResponse<object>.Fail("Kode promo wajib diisi."));
+
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await conn.ExecuteAsync("""
+                UPDATE OR INSERT INTO BARANG_DISKON_TOTAL (KODE_PROMO, OPERATOR, NOMINAL, JENIS_PERIODE, DARI_TGL, SAMPAI_TGL, DARI_JAM, SAMPAI_JAM, STATUS)
+                VALUES (@Kd, @Op, @Nom, @Jp, @Dt, @St, @Dj, @Sj, @Status)
+                MATCHING (KODE_PROMO)
+                """, new { Kd = kd, Op = req.Operator, Nom = req.Nominal, Jp = req.JenisPeriode, Dt = req.DariTgl.Date, St = req.SampaiTgl.Date, Dj = TimeSpan.Parse(req.DariJam), Sj = TimeSpan.Parse(req.SampaiJam), req.Status }, tx);
+
+            await conn.ExecuteAsync("DELETE FROM BARANG_DISKON_TOTAL_ITEM WHERE UPPER(TRIM(KODE_PROMO)) = UPPER(@Kd)", new { Kd = kd }, tx);
+            await conn.ExecuteAsync("""
+                INSERT INTO BARANG_DISKON_TOTAL_ITEM (KODE_PROMO, POTONGAN_PERSEN, KODE_BARANG_BONUS)
+                VALUES (@Kd, @Prs, @Bonus)
+                """, new { Kd = kd, Prs = req.PotonganPersen, Bonus = string.IsNullOrWhiteSpace(req.KodeBarangBonus) ? null : req.KodeBarangBonus.Trim() }, tx);
+        });
+        return Ok(ApiResponse<object>.Ok(new { KodePromo = kd, Saved = true }));
+    }
+
+    [HttpDelete("inventory/promos/total/{kodePromo}")]
+    [RequireMenu("MN0048")]
+    public async Task<IActionResult> DeleteTotalPromo(string kodePromo)
+    {
+        string kd = kodePromo.Trim();
+        int aff = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await conn.ExecuteAsync("DELETE FROM BARANG_DISKON_TOTAL_ITEM WHERE UPPER(TRIM(KODE_PROMO)) = UPPER(@Kd)", new { Kd = kd }, tx);
+            return await conn.ExecuteAsync("DELETE FROM BARANG_DISKON_TOTAL WHERE UPPER(TRIM(KODE_PROMO)) = UPPER(@Kd)", new { Kd = kd }, tx);
+        });
+        return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Promo total '{kd}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { Deleted = true }));
+    }
+
+    [HttpPost("inventory/promos/bonus")]
+    [HttpPut("inventory/promos/bonus/{kodeBarang?}")]
+    [RequireMenu("MN0048")]
+    public async Task<IActionResult> UpsertBonusPromo(string? kodeBarang, [FromBody] PromoBonusRequest req)
+    {
+        string kb = string.IsNullOrWhiteSpace(kodeBarang) ? req.KodeBarang.Trim() : kodeBarang.Trim();
+        if (string.IsNullOrWhiteSpace(kb)) return BadRequest(ApiResponse<object>.Fail("Kode barang wajib diisi."));
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await conn.ExecuteAsync("""
+            UPDATE OR INSERT INTO BARANG_BONUS (KODE_BARANG, OPERATOR, JUMLAH, KODE_BARANG_BONUS, HARGA_SATUAN, JENIS_PERIODE, DARI_TGL, SAMPAI_TGL, DARI_JAM, SAMPAI_JAM, STATUS)
+            VALUES (@Kb, @Op, @Jml, @Bonus, @Hrg, @Jp, @Dt, @St, @Dj, @Sj, @Status)
+            MATCHING (KODE_BARANG)
+            """, new
+        {
+            Kb = kb, Op = req.Operator, Jml = req.Jumlah, Bonus = req.KodeBarangBonus.Trim(), Hrg = req.HargaSatuan,
+            Jp = req.JenisPeriode, Dt = req.DariTgl.Date, St = req.SampaiTgl.Date, Dj = TimeSpan.Parse(req.DariJam), Sj = TimeSpan.Parse(req.SampaiJam), req.Status
+        });
+        return Ok(ApiResponse<object>.Ok(new { KodeBarang = kb, Saved = true }));
+    }
+
+    [HttpDelete("inventory/promos/bonus/{kodeBarang}")]
+    [RequireMenu("MN0048")]
+    public async Task<IActionResult> DeleteBonusPromo(string kodeBarang)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        int aff = await conn.ExecuteAsync("DELETE FROM BARANG_BONUS WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@Kb)", new { Kb = kodeBarang.Trim() });
+        return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Promo bonus '{kodeBarang}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { Deleted = true }));
+    }
+
     [HttpGet("inventory/vouchers")]
     [RequireMenu("MN0049")]
     public async Task<IActionResult> GetVouchers()
@@ -843,16 +1131,28 @@ public sealed class PurchasingInventoryController : ControllerBase
     }
 
     [HttpPost("inventory/vouchers")]
+    [HttpPut("inventory/vouchers/{kodeVoucher?}")]
     [RequireMenu("MN0049")]
-    public async Task<IActionResult> UpsertVoucher([FromBody] VoucherRequest req)
+    public async Task<IActionResult> UpsertVoucher(string? kodeVoucher, [FromBody] VoucherRequest req)
     {
+        string kv = string.IsNullOrWhiteSpace(kodeVoucher) ? req.KodeVoucher.Trim() : kodeVoucher.Trim();
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         await conn.ExecuteAsync("""
             UPDATE OR INSERT INTO VOUCHER (KODE_VOUCHER, NILAI, TGL_MULAI, TGL_AKHIR, JML, DITERBITKAN, PENUKARAN, STATUS)
             VALUES (@K, @N, @M, @A, @J, @J, 0, @S)
             MATCHING (KODE_VOUCHER)
-            """, new { K = req.KodeVoucher.Trim(), N = req.Nilai, M = req.TglMulai.Date, A = req.TglAkhir.Date, J = req.Jml, S = req.Status });
-        return Ok(ApiResponse<object>.Ok(new { req.KodeVoucher, Saved = true }));
+            """, new { K = kv, N = req.Nilai, M = req.TglMulai.Date, A = req.TglAkhir.Date, J = req.Jml, S = req.Status });
+        return Ok(ApiResponse<object>.Ok(new { KodeVoucher = kv, Saved = true }));
+    }
+
+    [HttpDelete("inventory/vouchers/{kodeVoucher}")]
+    [RequireMenu("MN0049")]
+    public async Task<IActionResult> DeleteVoucher(string kodeVoucher)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        int aff = await conn.ExecuteAsync("DELETE FROM VOUCHER WHERE UPPER(TRIM(KODE_VOUCHER)) = UPPER(@K)", new { K = kodeVoucher.Trim() });
+        return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Voucher '{kodeVoucher}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { Deleted = true }));
     }
 }

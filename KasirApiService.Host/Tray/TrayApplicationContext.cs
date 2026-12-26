@@ -71,7 +71,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         _trayIcon = new NotifyIcon
         {
-            Icon = SystemIcons.Application,
+            Icon = LoadAppIcon(),
             Text = $"Kasir API Service (Port {_port})",
             ContextMenuStrip = menu,
             Visible = true
@@ -196,6 +196,27 @@ public sealed class TrayApplicationContext : ApplicationContext
         base.Dispose(disposing);
     }
 
+    public static Icon LoadAppIcon()
+    {
+        try
+        {
+            var asm = typeof(TrayApplicationContext).Assembly;
+            var resName = asm.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("Icon.ico", StringComparison.OrdinalIgnoreCase));
+            if (resName is not null)
+            {
+                using var stream = asm.GetManifestResourceStream(resName);
+                if (stream is not null) return new Icon(stream);
+            }
+            if (!string.IsNullOrEmpty(Environment.ProcessPath))
+            {
+                var assoc = Icon.ExtractAssociatedIcon(Environment.ProcessPath);
+                if (assoc is not null) return assoc;
+            }
+        }
+        catch { }
+        return SystemIcons.Application;
+    }
+
     public static string GetLanIpAddress()
     {
         try
@@ -215,6 +236,7 @@ public sealed class StatusQrForm : Form
     public StatusQrForm(int port, IFirebirdDbFactory db, CloudflareTunnelService? tunnel)
     {
         Text = "Kasir API Service — Status & QR Pairing";
+        Icon = TrayApplicationContext.LoadAppIcon();
         Size = new Size(440, 520);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -312,6 +334,7 @@ public sealed class TunnelSettingsForm : Form
     public TunnelSettingsForm(CloudflareTunnelService tunnel)
     {
         Text = "Pengaturan Cloudflare Auto-Tunnel";
+        Icon = TrayApplicationContext.LoadAppIcon();
         Size = new Size(460, 310);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;

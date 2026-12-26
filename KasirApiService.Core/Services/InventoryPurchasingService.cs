@@ -18,7 +18,7 @@ public sealed class InventoryPurchasingService
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
             var seting = await conn.QueryFirstAsync<dynamic>(
-                "SELECT FIRST 1 TRIM(PREFIK_BELI) AS PREFIK_BELI, TRIM(GUDANG_PEMBELIAN) AS GUDANG_PEMBELIAN, COALESCE(UPDATE_HRGBELI, 1) AS UPD_BELI FROM SETING",
+                "SELECT FIRST 1 TRIM(PREFIK_BELI) AS PREFIK_BELI, TRIM(GUDANG_PEMBELIAN) AS GUDANG_PEMBELIAN, COALESCE(UPDATE_HRGBELI, 1) AS UPD_BELI, COALESCE(UPDATE_HRGJUAL, 0) AS UPD_JUAL FROM SETING",
                 transaction: tx);
             string prefik = Convert.ToString(seting.PREFIK_BELI) ?? "PO";
             string gudang = string.IsNullOrWhiteSpace(req.KodeGudang)
@@ -33,12 +33,15 @@ public sealed class InventoryPurchasingService
                 "SELECT FIRST 1 TRIM(NAMA_PEMASOK) FROM PEMASOK WHERE TRIM(KODE_PEMASOK) = @Kp",
                 new { Kp = req.KodePemasok.Trim() }, tx) ?? req.KodePemasok;
 
-            var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_TRANS_BELI_ID, 0) + 1 FROM RDB$DATABASE", transaction: tx);
+            var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_TRANS_BELI_ID, 1) FROM RDB$DATABASE", transaction: tx);
             string notrans = $"{prefik}{DateTime.Now:yyMMdd}{nextTid:D6}";
 
             decimal totalBeli = req.Items.Sum(i => (i.HargaBeli * i.Qty) - i.Diskon) - req.Potongan + req.BiayaLain;
             int statusTerbayar = req.CaraBayar.Equals("Kredit", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
             int statusBeli = req.IsOrderOnly ? 0 : 1;
+            decimal jmlBayarEfektif = statusTerbayar == 0 ? Math.Max(0m, req.JmlBayar) : (req.JmlBayar > 0 ? req.JmlBayar : totalBeli);
+            decimal totalKredit = statusTerbayar == 0 ? Math.Max(0m, totalBeli - jmlBayarEfektif) : 0m;
+            if (statusTerbayar == 0 && totalKredit <= 0m) statusTerbayar = 1;
 
             await conn.ExecuteAsync("""
                 INSERT INTO TRANS_BELI (
@@ -68,8 +71,8 @@ public sealed class InventoryPurchasingService
                 StatusBeli = statusBeli,
                 req.JmlCicilan,
                 TglJthTempo = req.TglJatuhTempo?.Date,
-                TotalKredit = statusTerbayar == 0 ? totalBeli : 0m,
-                JmlBayar = req.JmlBayar > 0 ? req.JmlBayar : totalBeli,
+                TotalKredit = totalKredit,
+                JmlBayar = jmlBayarEfektif,
                 StatusTerbayar = statusTerbayar,
                 Periode = periode
             }, tx);
@@ -92,10 +95,19 @@ public sealed class InventoryPurchasingService
                         UPDATE BARANG
                         SET STOK_MASUK = COALESCE(STOK_MASUK, 0) + @Qty,
                             HRG_BELI = CASE WHEN @UpdBeli = 1 THEN @HrgBeli ELSE HRG_BELI END,
+                            HRG_JUAL = CASE WHEN @UpdJual = 1 AND @HrgJual > 0 THEN @HrgJual ELSE HRG_JUAL END,
                             TGL_BELI_AKHIR = CURRENT_DATE,
                             STATUS_TRANS = 1
                         WHERE TRIM(KODE_BARANG) = @Kd
-                        """, new { Qty = item.Qty, UpdBeli = Convert.ToInt32(seting.UPD_BELI), HrgBeli = item.HargaBeli, Kd = item.KodeBarang.Trim() }, tx);
+                        """, new
+                    {
+                        Qty = item.Qty,
+                        UpdBeli = Convert.ToInt32(seting.UPD_BELI),
+                        UpdJual = Convert.ToInt32(seting.UPD_JUAL),
+                        HrgBeli = item.HargaBeli,
+                        HrgJual = item.HargaJual ?? 0m,
+                        Kd = item.KodeBarang.Trim()
+                    }, tx);
                 }
 
                 await conn.ExecuteAsync("""
@@ -127,9 +139,9 @@ public sealed class InventoryPurchasingService
                 }
             }
 
-            if (statusTerbayar == 0 && req.JmlCicilan > 0 && !req.IsOrderOnly)
+            if (statusTerbayar == 0 && totalKredit > 0m && req.JmlCicilan > 0 && !req.IsOrderOnly)
             {
-                decimal per = Math.Round(totalBeli / req.JmlCicilan, 2);
+                decimal per = Math.Round(totalKredit / req.JmlCicilan, 2);
                 var baseDate = req.TglJatuhTempo ?? DateTime.Today.AddMonths(1);
                 for (int i = 1; i <= req.JmlCicilan; i++)
                 {
@@ -442,7 +454,7 @@ public sealed class InventoryPurchasingService
             string gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? (Convert.ToString(seting.GUDANG) ?? "GD01") : req.KodeGudang.Trim();
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
 
-            var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_TRANS_BELI_ID, 0) + 1 FROM RDB$DATABASE", transaction: tx);
+            var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_TRANS_BELI_ID, 1) FROM RDB$DATABASE", transaction: tx);
             DateTime tglRetur = (req.TglRetur ?? DateTime.Today).Date;
             string notrans = $"{prefik}{tglRetur:yyMMdd}{nextTid:D6}";
 
@@ -585,7 +597,7 @@ public sealed class InventoryPurchasingService
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx)
                 ?? DateTime.Now.ToString("yyyyMM");
 
-            var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_PENYESUAIAN_STOK_ID, 0) + 1 FROM RDB$DATABASE", transaction: tx);
+            var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_PENYESUAIAN_STOK_ID, 1) FROM RDB$DATABASE", transaction: tx);
             string notrans = $"{prefik}{DateTime.Now:yyMMdd}{nextTid:D6}";
 
             await conn.ExecuteAsync("""

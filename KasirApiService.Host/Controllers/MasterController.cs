@@ -1892,18 +1892,35 @@ public sealed class MasterController : ControllerBase
             {
                 await conn.ExecuteAsync("""
                     UPDATE PELANGGAN SET
-                        KODE_PELANGGAN2 = @K2, NAMA_PELANGGAN = @Nm, ALAMAT = @Alm, KOTA = @Kt,
-                        NO_TLP = @Tlp, NO_HP = @Hp, EMAIL = @Email, TGL_LAHIR = @Lhr,
-                        BATAS_KREDIT = @Lim, JENIS_PELANGGAN = @Jns, PLEVEL = @Lvl, POIN = @Poin,
-                        TGL_DAFTAR = @Daftar, EXPIRED = @Exp, STPOIN = @StPoin, STDISKON = @StDiskon, AKTIF = @Aktif
+                        KODE_PELANGGAN2 = COALESCE(@K2, KODE_PELANGGAN2), NAMA_PELANGGAN = @Nm,
+                        ALAMAT = COALESCE(@Alm, ALAMAT), KOTA = COALESCE(@Kt, KOTA),
+                        NO_TLP = COALESCE(@Tlp, NO_TLP), NO_HP = COALESCE(@Hp, NO_HP),
+                        EMAIL = COALESCE(@Email, EMAIL), TGL_LAHIR = COALESCE(@Lhr, TGL_LAHIR),
+                        BATAS_KREDIT = @Lim, JENIS_PELANGGAN = COALESCE(@Jns, JENIS_PELANGGAN),
+                        PLEVEL = @Lvl, POIN = COALESCE(@Poin, POIN),
+                        TGL_DAFTAR = COALESCE(@Daftar, TGL_DAFTAR), EXPIRED = COALESCE(@Exp, EXPIRED),
+                        STPOIN = @StPoin, STDISKON = @StDiskon, AKTIF = @Aktif
                     WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)
                     """, new
                 {
-                    K = kode, K2 = req.KodePelanggan2?.Trim() ?? "", Nm = nama, Alm = req.Alamat?.Trim() ?? "", Kt = req.Kota?.Trim() ?? "",
-                    Tlp = req.NoTlp?.Trim() ?? "", Hp = req.NoHp?.Trim() ?? "", Email = req.Email?.Trim() ?? "", Lhr = req.TglLahir?.Date,
-                    Lim = req.BatasKredit, Jns = req.JenisPelanggan?.Trim() ?? "", Lvl = string.IsNullOrWhiteSpace(req.Plevel) ? "Level 1" : req.Plevel.Trim(),
-                    Poin = req.Poin, Daftar = req.TglDaftar?.Date ?? DateTime.Today, Exp = req.Expired?.Date ?? DateTime.Today.AddYears(1),
-                    StPoin = req.StPoin != 0 ? 1 : 0, StDiskon = req.StDiskon != 0 ? 1 : 0, Aktif = req.Aktif != 0 ? 1 : 0
+                    K = kode,
+                    K2 = req.KodePelanggan2?.Trim(),
+                    Nm = nama,
+                    Alm = req.Alamat is null ? null : req.Alamat.Trim(),
+                    Kt = req.Kota is null ? null : req.Kota.Trim(),
+                    Tlp = req.NoTlp is null ? null : req.NoTlp.Trim(),
+                    Hp = req.NoHp is null ? null : req.NoHp.Trim(),
+                    Email = req.Email is null ? null : req.Email.Trim(),
+                    Lhr = req.TglLahir?.Date,
+                    Lim = req.BatasKredit,
+                    Jns = req.JenisPelanggan?.Trim(),
+                    Lvl = string.IsNullOrWhiteSpace(req.Plevel) ? "Level 1" : req.Plevel.Trim(),
+                    Poin = req.Poin,
+                    Daftar = req.TglDaftar?.Date,
+                    Exp = req.Expired?.Date,
+                    StPoin = req.StPoin != 0 ? 1 : 0,
+                    StDiskon = req.StDiskon != 0 ? 1 : 0,
+                    Aktif = req.Aktif != 0 ? 1 : 0
                 }, tx);
                 await UserLogService.WriteAsync(conn, tx, userId, kode, $"Edit Pelanggan : {kode} - {nama}", "Update");
                 return false;
@@ -1918,7 +1935,7 @@ public sealed class MasterController : ControllerBase
                     K = kode, K2 = req.KodePelanggan2?.Trim() ?? "", Nm = nama, Alm = req.Alamat?.Trim() ?? "", Kt = req.Kota?.Trim() ?? "",
                     Tlp = req.NoTlp?.Trim() ?? "", Hp = req.NoHp?.Trim() ?? "", Email = req.Email?.Trim() ?? "", Lhr = req.TglLahir?.Date,
                     Lim = req.BatasKredit, Jns = req.JenisPelanggan?.Trim() ?? "", Lvl = string.IsNullOrWhiteSpace(req.Plevel) ? "Level 1" : req.Plevel.Trim(),
-                    Poin = req.Poin, Daftar = req.TglDaftar?.Date ?? DateTime.Today, Exp = req.Expired?.Date ?? DateTime.Today.AddYears(1),
+                    Poin = req.Poin ?? 0, Daftar = req.TglDaftar?.Date ?? DateTime.Today, Exp = req.Expired?.Date ?? DateTime.Today.AddYears(1),
                     StPoin = req.StPoin != 0 ? 1 : 0, StDiskon = req.StDiskon != 0 ? 1 : 0, Aktif = req.Aktif != 0 ? 1 : 0
                 }, tx);
                 await UserLogService.WriteAsync(conn, tx, userId, kode, $"Add Data Pelanggan : {kode}", "Insert");
@@ -2550,14 +2567,19 @@ public sealed class MasterController : ControllerBase
         foreach (var r in hadiah)
             entries.Add(new("Hadiah", Convert.ToString(r.NOTRANS) ?? "", r.TGL is null or DBNull ? null : Convert.ToDateTime(r.TGL), Convert.ToString(r.KET) ?? "Hadiah member", Convert.ToDecimal(r.TOT ?? 0)));
 
-        return Ok(ApiResponse<CustomerLoyaltyHistoryDto>.Ok(new CustomerLoyaltyHistoryDto(
-            KodePelanggan: Convert.ToString(pel.KODE)?.Trim() ?? k,
-            SaldoPoin: saldo,
-            NilaiSatuPoin: nilaiSatuPoin,
-            EstimasiNilaiPoin: saldo * nilaiSatuPoin,
-            Expired: exp,
-            IsExpired: exp.HasValue && exp.Value < DateTime.Today,
-            Entries: entries.OrderByDescending(e => e.Tanggal ?? DateTime.MinValue).ToList())));
+        var orderedEntries = entries.OrderByDescending(e => e.Tanggal ?? DateTime.MinValue).ToList();
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            KodePelanggan = Convert.ToString(pel.KODE)?.Trim() ?? k,
+            SaldoPoin = saldo,
+            NilaiSatuPoin = nilaiSatuPoin,
+            EstimasiNilaiPoin = saldo * nilaiSatuPoin,
+            Expired = exp,
+            IsExpired = exp.HasValue && exp.Value < DateTime.Today,
+            Entries = orderedEntries,
+            Items = orderedEntries,
+            History = orderedEntries
+        }));
     }
 
     [HttpPost("customers/points/reset")]

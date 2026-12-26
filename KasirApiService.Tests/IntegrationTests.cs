@@ -104,12 +104,12 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         var token = await LoginAsync("admin", "admin123");
         _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
-        const string testCode = "TEST-API-001";
+        string testCode = $"TAPI-{Guid.NewGuid():N}"[..14];
         (await _fx.Client.PostAsJsonAsync("/api/master/items", new
         {
             kodeBarang = testCode,
             namaBarang = "Produk Uji API",
-            barcode = "899999900001",
+            barcode = $"899{Random.Shared.Next(100000000, 999999999)}",
             satuan = "PCS",
             hrgBeli = 5000m,
             hrgJual = 8000m,
@@ -244,10 +244,17 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
             items = new[] { new { kodeBarang = code, qty = 1m } }
         })).EnsureSuccessStatusCode();
 
-        // 4. Open & Close Shift
-        var openResp = await (await _fx.Client.PostAsJsonAsync("/api/cash/shifts/open", new { saldoAwal = 100000m })).Content.ReadFromJsonAsync<JsonElement>();
-        long shiftTid = openResp.GetProperty("data").GetProperty("tid").GetInt64();
-        (await _fx.Client.PostAsJsonAsync($"/api/cash/shifts/{shiftTid}/close", new { tunaiAktual = 60000m })).EnsureSuccessStatusCode();
+        // 4. Open & Close Shift (SETORAN_KASIR)
+        var openResp = await (await _fx.Client.PostAsJsonAsync("/api/cash/deposits/open", new { saldoAwal = 100000m })).Content.ReadFromJsonAsync<JsonElement>();
+        string shiftNo = openResp.GetProperty("data").GetProperty("notrans").GetString()!;
+        (await _fx.Client.PostAsJsonAsync("/api/cash/deposits", new
+        {
+            notrans = shiftNo,
+            saldoAwal = 100000m,
+            jmlSetor = 160000m,
+            jmlTransTunai = 60000m,
+            denominations = Array.Empty<object>()
+        })).EnsureSuccessStatusCode();
 
         var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
         await using var conn = new FbConnection(fb.BuildConnectionString());
