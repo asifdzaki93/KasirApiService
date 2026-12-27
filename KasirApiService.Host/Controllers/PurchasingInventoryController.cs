@@ -669,19 +669,23 @@ public sealed class PurchasingInventoryController : ControllerBase
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var rows = await conn.QueryAsync("""
+        bool hasSup = !string.IsNullOrWhiteSpace(supplier);
+        string supFilter = hasSup ? " AND UPPER(TRIM(COALESCE(b.PEMASOK, ''))) = UPPER(@Sup)" : string.Empty;
+        var sql = $"""
             SELECT TRIM(b.KODE_BARANG) AS KODE_BARANG, TRIM(b.NAMA_BARANG) AS NAMA_BARANG,
-                   TRIM(COALESCE(b.KODE_PEMASOK, '')) AS KODE_PEMASOK,
+                   TRIM(COALESCE(b.PEMASOK, '')) AS KODE_PEMASOK,
                    TRIM(COALESCE(p.NAMA_PEMASOK, '')) AS NAMA_PEMASOK,
                    COALESCE(b.STOK_MASUK, 0) AS STOK_MASUK, COALESCE(b.STOK_KELUAR, 0) AS STOK_KELUAR,
                    COALESCE(b.STOK_AKHIR, 0) AS STOK_AKHIR, COALESCE(b.HRG_BELI, 0) AS HRG_BELI,
                    COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL
             FROM BARANG b
-            LEFT JOIN PEMASOK p ON TRIM(p.KODE_PEMASOK) = TRIM(b.KODE_PEMASOK)
-            WHERE COALESCE(b.KONSINYASI, 0) = 1
-              AND (@Sup IS NULL OR UPPER(TRIM(COALESCE(b.KODE_PEMASOK, ''))) = UPPER(@Sup))
+            LEFT JOIN PEMASOK p ON TRIM(p.KODE_PEMASOK) = TRIM(b.PEMASOK)
+            WHERE COALESCE(b.KONSINYASI, 0) = 1{supFilter}
             ORDER BY b.NAMA_BARANG
-            """, new { Sup = string.IsNullOrWhiteSpace(supplier) ? null : supplier.Trim() });
+            """;
+        var rows = hasSup
+            ? await conn.QueryAsync(sql, new { Sup = supplier!.Trim() })
+            : await conn.QueryAsync(sql);
         return Ok(ApiResponse<object>.Ok(rows));
     }
 
