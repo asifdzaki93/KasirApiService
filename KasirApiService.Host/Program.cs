@@ -31,6 +31,14 @@ public partial class Program
             builder.Host.UseWindowsService();
 
         var apiSettings = builder.Configuration.GetSection("ApiSettings").Get<ApiSettings>() ?? new ApiSettings();
+
+        // Jika Windows Service sudah berjalan, buka sebagai Tray Monitor agar tidak bentrok port 5050
+        if (!isService && !isHeadless && Environment.UserInteractive && IsWindowsServiceRunning("KasirApiService"))
+        {
+            ApplicationConfiguration.Initialize();
+            Application.Run(new TrayApplicationContext(apiSettings.Port));
+            return;
+        }
         // Dual-stack bind (IPv4 LAN Android + 127.0.0.1 + IPv6 [::1]) agar http://localhost tidak kena jeda 2 detik
         string bindHost = apiSettings.BindAddress is "0.0.0.0" or "*" ? "*" : apiSettings.BindAddress;
 
@@ -64,6 +72,9 @@ public partial class Program
         builder.Services.AddHostedService(sp => sp.GetRequiredService<CloudflareTunnelService>());
         builder.Services.AddSingleton<ApiSelfUpdaterService>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ApiSelfUpdaterService>());
+        builder.Services.AddSingleton<ExtendedSettingsStore>();
+        builder.Services.AddSingleton<AiConfigService>();
+        builder.Services.AddHttpClient();
         builder.Services.AddScoped<AuthService>();
         builder.Services.AddScoped<PricingPromoService>();
         builder.Services.AddScoped<PosService>();
@@ -175,6 +186,20 @@ public partial class Program
         else
         {
             app.Run();
+        }
+    }
+
+    private static bool IsWindowsServiceRunning(string serviceName)
+    {
+        try
+        {
+            using var sc = new System.ServiceProcess.ServiceController(serviceName);
+            return sc.Status is System.ServiceProcess.ServiceControllerStatus.Running
+                or System.ServiceProcess.ServiceControllerStatus.StartPending;
+        }
+        catch
+        {
+            return false;
         }
     }
 }

@@ -658,7 +658,9 @@ public sealed class ReportsAdminController : ControllerBase
 
     [HttpPut("admin/settings")]
     [RequireMenu("MN0147")]
-    public async Task<IActionResult> UpdateSettings([FromBody] Dictionary<string, string?> body)
+    public async Task<IActionResult> UpdateSettings(
+        [FromBody] Dictionary<string, string?> body,
+        [FromServices] KasirApiService.Host.Services.ExtendedSettingsStore extStore)
     {
         var strMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -673,15 +675,31 @@ public sealed class ReportsAdminController : ControllerBase
             ["website"] = "WEBSITE",
             ["email"] = "EMAIL",
             ["fakturHeader1"] = "FAKTUR_HEADER1",
+            ["headerStruk1"] = "FAKTUR_HEADER1",
             ["fakturHeader2"] = "FAKTUR_HEADER2",
+            ["headerStruk2"] = "FAKTUR_HEADER2",
             ["fakturFooter1"] = "FAKTUR_FOOTER1",
+            ["footerStruk1"] = "FAKTUR_FOOTER1",
             ["fakturFooter2"] = "FAKTUR_FOOTER2",
+            ["footerStruk2"] = "FAKTUR_FOOTER2",
             ["fakturFooter3"] = "FAKTUR_FOOTER3",
+            ["footerStruk3"] = "FAKTUR_FOOTER3",
             ["gudangPembelian"] = "GUDANG_PEMBELIAN",
             ["gudangPenjualan"] = "GUDANG_PENJUALAN",
             ["promoVcrKet1"] = "PROMOVCR_KET1",
             ["promoVcrKet2"] = "PROMOVCR_KET2",
-            ["promoVcrKet3"] = "PROMOVCR_KET3"
+            ["promoVcrKet3"] = "PROMOVCR_KET3",
+            ["prefikBeli"] = "PREFIK_BELI",
+            ["prefikJual"] = "PREFIK_JUAL",
+            ["prefikReturBeli"] = "PREFIK_RETUR_BELI",
+            ["prefikReturJual"] = "PREFIK_RETUR_JUAL",
+            ["prefikPenyesuaian"] = "PREFIK_PENYESUAIAN",
+            ["prefikPetty"] = "PREFIK_PETTY",
+            ["prefikService"] = "PREFIK_SERVICE",
+            ["idPencarian"] = "ID_PENCARIAN",
+            ["promoNote"] = "PROMO_NOTE",
+            ["poNote"] = "PO_NOTE",
+            ["operatorPoin"] = "OPERATOR"
         };
         var intMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -694,25 +712,78 @@ public sealed class ReportsAdminController : ControllerBase
             ["aktifKas"] = "AKTIFKAS",
             ["konfirmasiCetak"] = "KONFIRMASI_CETAK",
             ["fieldNamaStruk"] = "FIELDNAMASTRUK",
-            ["barcodeSmKode"] = "BARCODE_SM_KODE"
+            ["barcodeSmKode"] = "BARCODE_SM_KODE",
+            ["aktifUserLog"] = "AKTIF_USER_LOG",
+            ["backupLogSblmHapus"] = "BACKUP_LOG_SBLMHAPUS",
+            ["usrLogin"] = "USR_LOGIN",
+            ["poinDariTotalJual"] = "POIN_DARI_TOTALJUAL",
+            ["poinBonus"] = "POIN_BONUS",
+            ["hadiahMember"] = "HADIAH_MEMBER",
+            ["aktifPromo"] = "AKTIF_PROMO",
+            ["aktifLevel"] = "AKTIF_LEVEL",
+            ["promoVcrMasa"] = "PROMOVCR_MASA",
+            ["promoVcrAktif"] = "PROMOVCR_AKTIF",
+            ["hrgLevelDgnPersen"] = "HRGLEVELDGNPERSEN",
+            ["logMaks"] = "LOG_MAKS"
         };
+        var decMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["pembulatan"] = "PEMBULATAN",
+            ["nominalPoin"] = "NOMINAL",
+            ["nilaiPoin"] = "NILAI_POIN",
+            ["nilaiSatuPoin"] = "NILAI_POIN",
+            ["promoVcrMinTrans"] = "PROMOVCR_MINTRANS",
+            ["promoVcrNominal"] = "PROMOVCR_NOMINAL",
+            ["minBeliVoucher"] = "MIN_BELI_VOUCHER"
+        };
+
+        static bool TryParseFlagOrEnumInt(string key, string? raw, out int iv)
+        {
+            iv = 0;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            var t = raw.Trim();
+            if (int.TryParse(t, out iv)) return true;
+            if (bool.TryParse(t, out var bv)) { iv = bv ? 1 : 0; return true; }
+            if (string.Equals(key, "fieldNamaStruk", StringComparison.OrdinalIgnoreCase))
+            {
+                if (t.Equals("ALIAS", StringComparison.OrdinalIgnoreCase)) { iv = 1; return true; }
+                if (t.Equals("NAMA_BARANG", StringComparison.OrdinalIgnoreCase) || t.Equals("NAMA", StringComparison.OrdinalIgnoreCase)) { iv = 0; return true; }
+            }
+            return false;
+        }
+
+        var normalized = new Dictionary<string, string?>(body, StringComparer.OrdinalIgnoreCase);
+        if (normalized.TryGetValue("gudangDefault", out var gd) && !string.IsNullOrWhiteSpace(gd))
+        {
+            if (!normalized.ContainsKey("gudangPembelian")) normalized["gudangPembelian"] = gd;
+            if (!normalized.ContainsKey("gudangPenjualan")) normalized["gudangPenjualan"] = gd;
+        }
 
         await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
+            var appliedCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (key, col) in strMap)
             {
-                if (body.TryGetValue(key, out var val))
+                if (normalized.TryGetValue(key, out var val) && appliedCols.Add(col))
                     await conn.ExecuteAsync($"UPDATE SETING SET {col} = @V", new { V = val ?? string.Empty }, tx);
             }
             foreach (var (key, col) in intMap)
             {
-                if (body.TryGetValue(key, out var raw) && int.TryParse(raw, out var iv))
+                if (normalized.TryGetValue(key, out var raw) && TryParseFlagOrEnumInt(key, raw, out var iv) && appliedCols.Add(col))
                     await conn.ExecuteAsync($"UPDATE SETING SET {col} = @V", new { V = iv }, tx);
             }
-            if (body.TryGetValue("pembulatan", out var rawPmb) && decimal.TryParse(rawPmb, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var dPmb))
-                await conn.ExecuteAsync("UPDATE SETING SET PEMBULATAN = @V", new { V = dPmb }, tx);
+            foreach (var (key, col) in decMap)
+            {
+                if (normalized.TryGetValue(key, out var rawDec)
+                    && decimal.TryParse(rawDec, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var dVal)
+                    && appliedCols.Add(col))
+                {
+                    await conn.ExecuteAsync($"UPDATE SETING SET {col} = @V", new { V = dVal }, tx);
+                }
+            }
         });
 
+        extStore.MergeUpdate(normalized);
         return Ok(ApiResponse<object>.Ok(new { Updated = true }));
     }
 

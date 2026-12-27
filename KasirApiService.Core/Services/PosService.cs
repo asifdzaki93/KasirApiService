@@ -484,7 +484,7 @@ public sealed class PosService
             if (!string.IsNullOrWhiteSpace(req.PendingNotrans))
             {
                 await conn.ExecuteAsync(
-                    "DELETE FROM TRANS_PENDING WHERE TRIM(NOTRANS) = @P",
+                    "DELETE FROM TRANS_PENDING WHERE UPPER(TRIM(NOTRANS)) = UPPER(@P)",
                     new { P = req.PendingNotrans.Trim() }, tx);
             }
 
@@ -588,11 +588,24 @@ public sealed class PosService
     public async Task<string> SavePendingAsync(PendingSaleRequest req)
     {
         if (req.Items.Count == 0) throw new ArgumentException("Item pending kosong.");
-        string notrans = string.IsNullOrWhiteSpace(req.Notrans) ? $"PND{DateTime.Now:yyMMddHHmmss}" : req.Notrans.Trim();
+        string notrans = req.Notrans?.Trim() ?? string.Empty;
 
         await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            await conn.ExecuteAsync("DELETE FROM TRANS_PENDING WHERE TRIM(NOTRANS) = @N", new { N = notrans }, tx);
+            if (string.IsNullOrWhiteSpace(notrans))
+            {
+                // Identik format KASIR.exe di TRANS_PENDING: TP + MMYYYY + 5 digit urut (contoh: TP12202600001)
+                string prefix = $"TP{DateTime.Now:MMyyyy}";
+                var lastNo = await conn.ExecuteScalarAsync<string?>(
+                    "SELECT FIRST 1 TRIM(NOTRANS) FROM TRANS_PENDING WHERE UPPER(TRIM(NOTRANS)) STARTING WITH UPPER(@P) ORDER BY NOTRANS DESC",
+                    new { P = prefix }, tx);
+                int seq = 1;
+                if (!string.IsNullOrWhiteSpace(lastNo) && lastNo.Length > prefix.Length && int.TryParse(lastNo[prefix.Length..], out int parsed))
+                    seq = parsed + 1;
+                notrans = $"{prefix}{seq:D5}";
+            }
+
+            await conn.ExecuteAsync("DELETE FROM TRANS_PENDING WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)", new { N = notrans }, tx);
             var nextTid = await conn.ExecuteScalarAsync<int>("SELECT COALESCE(MAX(TID), 0) FROM TRANS_PENDING", transaction: tx);
             int urutan = 1;
             foreach (var item in req.Items)
@@ -649,10 +662,11 @@ public sealed class PosService
 
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            var refNo = req.NoRefPenjualan.Trim();
+            var refNoInput = req.NoRefPenjualan.Trim();
             var orig = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                "SELECT FIRST 1 * FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @N", new { N = refNo }, tx)
-                ?? throw new KeyNotFoundException($"Nota penjualan '{refNo}' tidak ditemukan.");
+                "SELECT FIRST 1 * FROM TRANS_JUAL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)", new { N = refNoInput }, tx)
+                ?? throw new KeyNotFoundException($"Nota penjualan '{refNoInput}' tidak ditemukan.");
+            var refNo = Convert.ToString(orig.NOTRANS)?.Trim() ?? refNoInput;
 
             var seting = await conn.QueryFirstAsync<dynamic>(
                 "SELECT FIRST 1 TRIM(PREFIK_RETUR_JUAL) AS PREFIK, TRIM(GUDANG_PENJUALAN) AS GUDANG FROM SETING", transaction: tx);
@@ -676,19 +690,19 @@ public sealed class PosService
                 if (it.Urutan.HasValue)
                 {
                     d = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                        "SELECT FIRST 1 * FROM TRANS_JUAL_DETIL WHERE TRIM(NOTRANS) = @N AND TRIM(KODE_BARANG) = @K AND URUTAN = @U",
+                        "SELECT FIRST 1 * FROM TRANS_JUAL_DETIL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) AND UPPER(TRIM(KODE_BARANG)) = UPPER(@K) AND URUTAN = @U",
                         new { N = refNo, K = it.KodeBarang.Trim(), U = it.Urutan.Value }, tx);
                 }
                 else if (!string.IsNullOrWhiteSpace(it.SatuanJual))
                 {
                     d = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                        "SELECT FIRST 1 * FROM TRANS_JUAL_DETIL WHERE TRIM(NOTRANS) = @N AND TRIM(KODE_BARANG) = @K AND UPPER(TRIM(SATUAN_JUAL)) = UPPER(@S) ORDER BY URUTAN",
+                        "SELECT FIRST 1 * FROM TRANS_JUAL_DETIL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) AND UPPER(TRIM(KODE_BARANG)) = UPPER(@K) AND UPPER(TRIM(SATUAN_JUAL)) = UPPER(@S) ORDER BY URUTAN",
                         new { N = refNo, K = it.KodeBarang.Trim(), S = it.SatuanJual.Trim() }, tx);
                 }
                 else
                 {
                     d = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                        "SELECT FIRST 1 * FROM TRANS_JUAL_DETIL WHERE TRIM(NOTRANS) = @N AND TRIM(KODE_BARANG) = @K ORDER BY URUTAN",
+                        "SELECT FIRST 1 * FROM TRANS_JUAL_DETIL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) AND UPPER(TRIM(KODE_BARANG)) = UPPER(@K) ORDER BY URUTAN",
                         new { N = refNo, K = it.KodeBarang.Trim() }, tx);
                 }
                 if (d is null)
@@ -744,7 +758,7 @@ public sealed class PosService
 
                 await conn.ExecuteAsync("""
                     UPDATE TRANS_JUAL_DETIL SET JML_RETUR = COALESCE(JML_RETUR, 0) + @Qty
-                    WHERE TRIM(NOTRANS) = @Ref AND TRIM(KODE_BARANG) = @Kb AND URUTAN = @OrigUr
+                    WHERE UPPER(TRIM(NOTRANS)) = UPPER(@Ref) AND UPPER(TRIM(KODE_BARANG)) = UPPER(@Kb) AND URUTAN = @OrigUr
                     """, new { Qty = d.QtyDasar, Ref = refNo, Kb = d.Kode, OrigUr = d.OrigUrutan }, tx);
 
                 await UpdateGudangStockAsync(conn, tx, periode, gudang, d.Kode, d.QtyDasar, 0);
@@ -776,7 +790,7 @@ public sealed class PosService
             if (origCreditUnpaid && settlement.Contains("Piutang", StringComparison.OrdinalIgnoreCase))
             {
                 var unpaidTerms = (await conn.QueryAsync<dynamic>(
-                    "SELECT SETORANKE, COALESCE(JMLBAYAR, 0) AS JMLBAYAR, COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR, COALESCE(POTONGAN, 0) AS POTONGAN FROM TRANS_JUAL_CICILAN WHERE TRIM(NOTRANS) = @Ref AND COALESCE(TERBAYAR, 0) = 0 ORDER BY SETORANKE DESC",
+                    "SELECT SETORANKE, COALESCE(JMLBAYAR, 0) AS JMLBAYAR, COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR, COALESCE(POTONGAN, 0) AS POTONGAN FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@Ref) AND COALESCE(TERBAYAR, 0) = 0 ORDER BY SETORANKE DESC",
                     new { Ref = refNo }, tx)).ToList();
 
                 decimal remaining = totalRetur;
@@ -794,17 +808,17 @@ public sealed class PosService
                     decimal newPot = pot + apply;
                     bool lunas = (terbayar + newPot) >= tagihan;
                     await conn.ExecuteAsync(
-                        "UPDATE TRANS_JUAL_CICILAN SET POTONGAN = @Pot, TERBAYAR = @Lunas, KETERANGAN = @Ket WHERE TRIM(NOTRANS) = @Ref AND SETORANKE = @Ke",
+                        "UPDATE TRANS_JUAL_CICILAN SET POTONGAN = @Pot, TERBAYAR = @Lunas, KETERANGAN = @Ket WHERE UPPER(TRIM(NOTRANS)) = UPPER(@Ref) AND SETORANKE = @Ke",
                         new { Pot = newPot, Lunas = lunas ? 1 : 0, Ket = $"[Retur {notrans}] {(req.Keterangan ?? "").Trim()}", Ref = refNo, Ke = ke }, tx);
                     remaining -= apply;
                     balanceAdjusted += apply;
                 }
 
                 var stillUnpaid = await conn.ExecuteScalarAsync<int>(
-                    "SELECT COUNT(*) FROM TRANS_JUAL_CICILAN WHERE TRIM(NOTRANS) = @Ref AND COALESCE(TERBAYAR, 0) = 0",
+                    "SELECT COUNT(*) FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@Ref) AND COALESCE(TERBAYAR, 0) = 0",
                     new { Ref = refNo }, tx);
                 if (stillUnpaid == 0 && unpaidTerms.Count > 0)
-                    await conn.ExecuteAsync("UPDATE TRANS_JUAL SET STATUS_TERBAYAR = 1 WHERE TRIM(NOTRANS) = @Ref", new { Ref = refNo }, tx);
+                    await conn.ExecuteAsync("UPDATE TRANS_JUAL SET STATUS_TERBAYAR = 1 WHERE UPPER(TRIM(NOTRANS)) = UPPER(@Ref)", new { Ref = refNo }, tx);
             }
 
             MasterCatalogService.InvalidateGlobal();
@@ -834,9 +848,10 @@ public sealed class PosService
         {
             var no = notrans.Trim();
             var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                "SELECT FIRST 1 SETORANKE, COALESCE(JMLBAYAR, 0) AS JMLBAYAR, COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR, COALESCE(POTONGAN, 0) AS POTONGAN, COALESCE(DENDA, 0) AS DENDA, COALESCE(TERBAYAR, 0) AS TERBAYAR, KETERANGAN FROM TRANS_JUAL_CICILAN WHERE TRIM(NOTRANS) = @No AND SETORANKE = @Ke",
+                "SELECT FIRST 1 TRIM(NOTRANS) AS NOTRANS, SETORANKE, COALESCE(JMLBAYAR, 0) AS JMLBAYAR, COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR, COALESCE(POTONGAN, 0) AS POTONGAN, COALESCE(DENDA, 0) AS DENDA, COALESCE(TERBAYAR, 0) AS TERBAYAR, KETERANGAN FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND SETORANKE = @Ke",
                 new { No = no, Ke = req.SetoranKe }, tx)
                 ?? throw new KeyNotFoundException($"Jadwal cicilan ke-{req.SetoranKe} untuk nota '{no}' tidak ditemukan.");
+            no = Convert.ToString(row.NOTRANS)?.Trim() ?? no;
 
             decimal tagihan = Convert.ToDecimal(row.JMLBAYAR ?? 0m);
             decimal prevBayar = Convert.ToDecimal(row.JMLTERBAYAR ?? 0m);
@@ -867,7 +882,7 @@ public sealed class PosService
                     KETERANGAN = @Ket,
                     KODE_KARYAWAN = @KdKar,
                     NAMA_KARYAWAN = @NmKar
-                WHERE TRIM(NOTRANS) = @No AND SETORANKE = @Ke
+                WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND SETORANKE = @Ke
                 """, new
             {
                 NewBayar = newBayar,
@@ -883,13 +898,13 @@ public sealed class PosService
             }, tx);
 
             var unpaid = await conn.ExecuteScalarAsync<int>(
-                "SELECT COUNT(*) FROM TRANS_JUAL_CICILAN WHERE TRIM(NOTRANS) = @No AND COALESCE(TERBAYAR, 0) = 0",
+                "SELECT COUNT(*) FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND COALESCE(TERBAYAR, 0) = 0",
                 new { No = no }, tx);
             if (unpaid == 0)
-                await conn.ExecuteAsync("UPDATE TRANS_JUAL SET STATUS_TERBAYAR = 1 WHERE TRIM(NOTRANS) = @No", new { No = no }, tx);
+                await conn.ExecuteAsync("UPDATE TRANS_JUAL SET STATUS_TERBAYAR = 1 WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)", new { No = no }, tx);
 
             var sisaPiutang = await conn.ExecuteScalarAsync<decimal?>(
-                "SELECT COALESCE(SUM(CASE WHEN COALESCE(TERBAYAR, 0) = 1 THEN 0 ELSE CASE WHEN (COALESCE(JMLBAYAR, 0) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) > 0 THEN (COALESCE(JMLBAYAR, 0) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) ELSE 0 END END), 0) FROM TRANS_JUAL_CICILAN WHERE TRIM(NOTRANS) = @No",
+                "SELECT COALESCE(SUM(CASE WHEN COALESCE(TERBAYAR, 0) = 1 THEN 0 ELSE CASE WHEN (COALESCE(JMLBAYAR, 0) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) > 0 THEN (COALESCE(JMLBAYAR, 0) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) ELSE 0 END END), 0) FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)",
                 new { No = no }, tx) ?? 0m;
 
             decimal sisaTermin = terminLunas ? 0m : Math.Max(0m, tagihan - newBayar - newPot);

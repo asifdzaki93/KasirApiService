@@ -2,10 +2,13 @@ using System.Security.Claims;
 using Dapper;
 using KasirApiService.Core.Data;
 using KasirApiService.Core.Models;
+using KasirApiService.Core.Reports;
 using KasirApiService.Core.Services;
 using KasirApiService.Host.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using QuestPDF.Fluent;
+using QuestPDF.Infrastructure;
 
 namespace KasirApiService.Host.Controllers;
 
@@ -147,8 +150,8 @@ public sealed class CashController : ControllerBase
                 COALESCE(SUM(TOTAL_TRANS), 0) AS TOTAL_TRANS,
                 COALESCE(SUM(TOTAL_KREDIT), 0) AS TOTAL_KREDIT,
                 COALESCE(SUM(NILAI_VOUCHER), 0) AS TOTAL_VOUCHER,
-                COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
-                COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'DEBET' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
+                COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
+                COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', 'QRIS') OR UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
                 COALESCE(SUM(NILAI_POIN), 0) AS TOTAL_POIN
             FROM TRANS_JUAL
             WHERE TRIM(KODE_SETORAN) = @No AND COALESCE(TRIM(NOREF), '') = ''
@@ -177,6 +180,93 @@ public sealed class CashController : ControllerBase
                 TotalPoin = Convert.ToDecimal(agg.TOTAL_POIN)
             }
         }));
+    }
+
+    [HttpGet("deposits/{notrans}/pdf")]
+    public async Task<IActionResult> GetSetoranPdf(string notrans)
+    {
+        string no = notrans.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var storeRow = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+            SELECT FIRST 1
+                TRIM(COALESCE(NAMA_PERUSAHAAN, '')) AS NAMA_PERUSAHAAN,
+                TRIM(COALESCE(ALAMAT, '')) AS ALAMAT,
+                TRIM(COALESCE(TELP, '')) AS TELP
+            FROM SETING
+            """);
+        var shift = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 * FROM SETORAN_KASIR WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)",
+            new { No = no });
+        if (shift is null) return NotFound(ApiResponse<object>.Fail($"Setoran kasir '{no}' tidak ditemukan."));
+
+        string realNo = Convert.ToString(shift.NOTRANS)?.Trim() ?? no;
+        var tunai = (await conn.QueryAsync<dynamic>("""
+            SELECT NOMINAL, JML, SUBTOTAL, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN
+            FROM SETORAN_KASIR_DETIL
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND UPPER(TRIM(COALESCE(JENIS, 'TUNAI'))) <> 'KELUAR'
+            ORDER BY NOMINAL DESC
+            """, new { No = realNo }))
+            .Select(r => new DepositDenomRow(Convert.ToDecimal(r.NOMINAL ?? 0), Convert.ToInt32(r.JML ?? 0), Convert.ToDecimal(r.SUBTOTAL ?? 0), Convert.ToString(r.KETERANGAN)?.Trim() ?? ""))
+            .ToList();
+        var keluar = (await conn.QueryAsync<dynamic>("""
+            SELECT NOMINAL, JML, SUBTOTAL, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN
+            FROM SETORAN_KASIR_DETIL
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND UPPER(TRIM(COALESCE(JENIS, ''))) = 'KELUAR'
+            ORDER BY NOMINAL DESC
+            """, new { No = realNo }))
+            .Select(r => new DepositDenomRow(Convert.ToDecimal(r.NOMINAL ?? 0), Convert.ToInt32(r.JML ?? 0), Convert.ToDecimal(r.SUBTOTAL ?? 0), Convert.ToString(r.KETERANGAN)?.Trim() ?? ""))
+            .ToList();
+
+        var agg = await conn.QueryFirstAsync<dynamic>("""
+            SELECT
+                COALESCE(SUM(TOTAL_TRANS), 0) AS TOTAL_TRANS,
+                COALESCE(SUM(TOTAL_KREDIT), 0) AS TOTAL_KREDIT,
+                COALESCE(SUM(NILAI_VOUCHER), 0) AS TOTAL_VOUCHER,
+                COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
+                COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', 'QRIS') OR UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
+                COALESCE(SUM(NILAI_POIN), 0) AS TOTAL_POIN
+            FROM TRANS_JUAL
+            WHERE UPPER(TRIM(KODE_SETORAN)) = UPPER(@No) AND COALESCE(TRIM(NOREF), '') = ''
+            """, new { No = realNo });
+        var totalRetur = await conn.ExecuteScalarAsync<decimal>("""
+            SELECT COALESCE(SUM(r.JML_BAYAR), 0)
+            FROM TRANS_JUAL r
+            JOIN TRANS_JUAL s ON UPPER(TRIM(r.NOREF)) = UPPER(TRIM(s.NOTRANS))
+            WHERE UPPER(TRIM(s.KODE_SETORAN)) = UPPER(@No) AND r.NOREF IS NOT NULL AND TRIM(r.NOREF) <> ''
+            """, new { No = realNo });
+
+        decimal saldoAwal = shift.SALDO_AWAL is null or DBNull ? 0m : Convert.ToDecimal(shift.SALDO_AWAL);
+        decimal totalTrans = Convert.ToDecimal(agg.TOTAL_TRANS);
+        decimal totalKredit = Convert.ToDecimal(agg.TOTAL_KREDIT);
+        decimal totalVoucher = Convert.ToDecimal(agg.TOTAL_VOUCHER);
+        decimal totalKK = Convert.ToDecimal(agg.TOTAL_KARTU_KREDIT);
+        decimal totalDebet = Convert.ToDecimal(agg.TOTAL_DEBET);
+        decimal totalPoin = Convert.ToDecimal(agg.TOTAL_POIN);
+        decimal totalTunaiFisik = tunai.Sum(x => x.Subtotal);
+        decimal totalPengeluaran = keluar.Sum(x => x.Subtotal);
+        decimal expected = saldoAwal + (totalTrans - totalKredit - totalVoucher - totalKK - totalDebet - totalPoin) - totalRetur;
+        decimal selisih = (totalTunaiFisik + totalPengeluaran) - expected;
+
+        var model = new CashierDepositPdfModel(
+            new DocStoreInfo(
+                Convert.ToString(storeRow?.NAMA_PERUSAHAAN)?.Trim() ?? "TOKO",
+                Convert.ToString(storeRow?.ALAMAT)?.Trim() ?? "",
+                Convert.ToString(storeRow?.TELP)?.Trim() ?? ""),
+            realNo,
+            Convert.ToString(shift.KODE_KARYAWAN)?.Trim() ?? "-",
+            shift.TGL_KELUAR is not null and not DBNull
+                ? Convert.ToDateTime(shift.TGL_KELUAR).ToString("dd/MM/yyyy")
+                : (shift.TGL_MASUK is not null and not DBNull ? Convert.ToDateTime(shift.TGL_MASUK).ToString("dd/MM/yyyy") : DateTime.Today.ToString("dd/MM/yyyy")),
+            saldoAwal, totalTrans, totalRetur, totalTunaiFisik, totalPengeluaran, expected, selisih,
+            totalKredit, totalVoucher, totalKK, totalDebet, totalPoin,
+            Convert.ToString(shift.CATATAN)?.Trim() ?? "",
+            tunai, keluar);
+
+        QuestPDF.Settings.License = LicenseType.Community;
+        var bytes = new CashierDepositPdfDocument(model).GeneratePdf();
+        return File(bytes, "application/pdf", $"setoran_{realNo}.pdf");
     }
 
     [HttpPost("deposits/open")]
@@ -237,8 +327,8 @@ public sealed class CashController : ControllerBase
                     COALESCE(SUM(BIAYA_LAIN), 0) AS TOTAL_BIAYA,
                     COALESCE(SUM(TOTAL_KREDIT), 0) AS TOTAL_KREDIT,
                     COALESCE(SUM(NILAI_VOUCHER), 0) AS TOTAL_VOUCHER,
-                    COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
-                    COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'DEBET' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
+                    COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
+                    COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', 'QRIS') OR UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
                     COALESCE(SUM(NILAI_POIN), 0) AS TOTAL_POIN
                 FROM TRANS_JUAL
                 WHERE TGL_TRANS >= @Tgl AND TRIM(KODE_SETORAN) = @No AND COALESCE(TRIM(NOREF), '') = ''

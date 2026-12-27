@@ -16,7 +16,9 @@ public sealed class CloudflareTunnelState
     public const string DefaultProvisionKey = "1Cs5Di7jYhHx5PUBi48J7oXbTBm6CUym";
 
     public bool Enabled { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
     public string ProvisionUrl { get; set; } = DefaultProvisionUrl;
+    [System.Text.Json.Serialization.JsonIgnore]
     public string ProvisionKey { get; set; } = DefaultProvisionKey;
     public string StoreName { get; set; } = string.Empty;
     public string Hostname { get; set; } = string.Empty;
@@ -36,6 +38,7 @@ public sealed class CloudflareTunnelService : BackgroundService
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private Process? _process;
     private CancellationTokenSource? _runnerCts;
+    private bool _runnerActive;
     private CloudflareTunnelState _state = new();
 
     public bool IsEnabled => _state.Enabled;
@@ -79,22 +82,9 @@ public sealed class CloudflareTunnelService : BackgroundService
                 _state.Enabled = _config.GetValue("CloudflareTunnel:Enabled", false);
             }
 
-            // Terapkan default testing bila ProvisionUrl masih placeholder lama / kosong atau ProvisionKey kosong
-            if (string.IsNullOrWhiteSpace(_state.ProvisionUrl) ||
-                _state.ProvisionUrl.Equals("https://provision.sarungtambalan.my.id/register", StringComparison.OrdinalIgnoreCase))
-            {
-                var cfgUrl = _config["CloudflareTunnel:ProvisionUrl"];
-                _state.ProvisionUrl = !string.IsNullOrWhiteSpace(cfgUrl)
-                    ? cfgUrl.Trim()
-                    : CloudflareTunnelState.DefaultProvisionUrl;
-            }
-            if (string.IsNullOrWhiteSpace(_state.ProvisionKey))
-            {
-                var cfgKey = _config["CloudflareTunnel:ProvisionKey"];
-                _state.ProvisionKey = !string.IsNullOrWhiteSpace(cfgKey)
-                    ? cfgKey.Trim()
-                    : CloudflareTunnelState.DefaultProvisionKey;
-            }
+            // Kunci ProvisionUrl & ProvisionKey ke konstanta kode agar tidak bisa diubah dari luar
+            _state.ProvisionUrl = CloudflareTunnelState.DefaultProvisionUrl;
+            _state.ProvisionKey = CloudflareTunnelState.DefaultProvisionKey;
         }
         catch (Exception ex)
         {
@@ -119,12 +109,17 @@ public sealed class CloudflareTunnelService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (_state.Enabled)
+        try
         {
             await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
-            await EnsureTunnelStartedAsync();
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                if (_state.Enabled && !_runnerActive)
+                    await EnsureTunnelStartedAsync();
+
+                await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken);
+            }
         }
-        try { await Task.Delay(Timeout.Infinite, stoppingToken); }
         catch (OperationCanceledException) { }
         finally { StopProcess(); }
     }
@@ -142,33 +137,43 @@ public sealed class CloudflareTunnelService : BackgroundService
         }
     }
 
-    public async Task SaveSettingsAsync(bool enabled, string provisionUrl, string provisionKey)
-    {
-        _state.Enabled = enabled;
-        _state.ProvisionUrl = string.IsNullOrWhiteSpace(provisionUrl) ? "https://provision.sarungtambalan.my.id/register" : provisionUrl.Trim();
-        _state.ProvisionKey = provisionKey?.Trim() ?? string.Empty;
-        SaveState();
-
-        if (enabled)
-            await RestartTunnelAsync();
-        else
-        {
-            StopProcess();
-            SetStatus(false, "Nonaktif");
-        }
-    }
+    public Task SaveSettingsAsync(bool enabled) => SetEnabledAsync(enabled);
 
     public async Task ResetRegistrationAsync()
     {
         StopProcess();
+        var machineId = GetStableMachineId();
+        var unregisterUrl = _state.ProvisionUrl.EndsWith("/register", StringComparison.OrdinalIgnoreCase)
+            ? _state.ProvisionUrl[..^"/register".Length] + "/unregister"
+            : _state.ProvisionUrl.TrimEnd('/') + "/unregister";
+
+        try
+        {
+            SetStatus(false, "Melepas URL dari server...");
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+            http.DefaultRequestHeaders.Add("X-Provision-Key", _state.ProvisionKey);
+            var resp = await http.PostAsJsonAsync(unregisterUrl, new { machineId });
+            if (!resp.IsSuccessStatusCode)
+            {
+                var body = await resp.Content.ReadAsStringAsync();
+                SetStatus(false, $"Gagal lepas URL ({(int)resp.StatusCode})");
+                _log.LogWarning("Unregister failed: {Body}", body);
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            SetStatus(false, $"Error lepas URL: {ex.Message}");
+            _log.LogWarning(ex, "Unregister error");
+            return;
+        }
+
+        _state.Enabled = false;
         _state.EncryptedTunnelToken = string.Empty;
         _state.PublicUrl = string.Empty;
         _state.Hostname = string.Empty;
         SaveState();
-        if (_state.Enabled)
-            await EnsureTunnelStartedAsync();
-        else
-            SetStatus(false, "Registrasi direset (Nonaktif)");
+        SetStatus(false, "URL dilepas & dihapus (Nonaktif)");
     }
 
     public async Task RestartTunnelAsync()
@@ -215,9 +220,14 @@ public sealed class CloudflareTunnelService : BackgroundService
 
             _runnerCts?.Cancel();
             _runnerCts = new CancellationTokenSource();
+            _runnerActive = true;
             var ct = _runnerCts.Token;
 
-            _ = Task.Run(() => RunCloudflaredLoopAsync(cfdPath, token, ct), ct);
+            _ = Task.Run(async () =>
+            {
+                try { await RunCloudflaredLoopAsync(cfdPath, token, ct); }
+                finally { _runnerActive = false; }
+            }, ct);
         }
         finally
         {
@@ -251,13 +261,24 @@ public sealed class CloudflareTunnelService : BackgroundService
             var resp = await http.PostAsJsonAsync(_state.ProvisionUrl, new
             {
                 storeName,
+                machineName = Environment.MachineName,
                 machineId,
                 port = _apiSettings.Port
             });
             var text = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode)
             {
-                SetStatus(false, $"Gagal daftar tunnel (HTTP {(int)resp.StatusCode})");
+                string detail = string.Empty;
+                try
+                {
+                    using var errDoc = JsonDocument.Parse(text);
+                    if (errDoc.RootElement.TryGetProperty("error", out var errProp))
+                        detail = errProp.GetString() ?? string.Empty;
+                }
+                catch { }
+                SetStatus(false, string.IsNullOrWhiteSpace(detail)
+                    ? $"Gagal daftar tunnel (HTTP {(int)resp.StatusCode})"
+                    : $"Gagal daftar tunnel ({(int)resp.StatusCode}): {detail}");
                 _log.LogWarning("Provision failed: {Body}", text);
                 return false;
             }
@@ -375,6 +396,7 @@ public sealed class CloudflareTunnelService : BackgroundService
         }
         catch { }
         _process = null;
+        _runnerActive = false;
     }
 
     private void SetStatus(bool connected, string status)

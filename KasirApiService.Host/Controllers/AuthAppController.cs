@@ -80,10 +80,15 @@ public sealed class AuthAppController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new
         {
             Authorized = true,
+            Verified = true,
             SupervisorId = user.UsrId,
+            UsrId = user.UsrId,
             SupervisorCode = user.KodeKaryawan,
             SupervisorName = user.NamaKaryawan,
-            Level = lvl
+            Nama = user.NamaKaryawan,
+            Level = lvl,
+            UsrLevel = lvl,
+            Message = "Otorisasi supervisor berhasil."
         }));
     }
 
@@ -122,12 +127,23 @@ public sealed class AuthAppController : ControllerBase
 
     [HttpGet("app/settings")]
     [Authorize]
-    public async Task<IActionResult> GetSettings()
+    public async Task<IActionResult> GetSettings([FromServices] ExtendedSettingsStore extStore)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         var seting = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM SETING");
-        return Ok(ApiResponse<object>.Ok(seting));
+        var merged = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        if (seting is IDictionary<string, object> dict)
+        {
+            foreach (var (k, v) in dict)
+                merged[k] = v;
+        }
+        foreach (var (k, v) in extStore.GetAll())
+        {
+            if (!merged.ContainsKey(k))
+                merged[k] = v;
+        }
+        return Ok(ApiResponse<object>.Ok(merged));
     }
 
     [HttpGet("app/loyalty-settings")]

@@ -3,6 +3,7 @@ using System.Security.Claims;
 using Dapper;
 using KasirApiService.Core.Data;
 using KasirApiService.Core.Models;
+using KasirApiService.Core.Reports;
 using KasirApiService.Core.Services;
 using KasirApiService.Host.Security;
 using Microsoft.AspNetCore.Authorization;
@@ -205,15 +206,15 @@ public sealed class PosController : ControllerBase
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         var no = notrans.Trim();
-        var headerRow = await conn.QueryFirstOrDefaultAsync("SELECT FIRST 1 * FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @N", new { N = no });
+        var headerRow = await conn.QueryFirstOrDefaultAsync("SELECT FIRST 1 * FROM TRANS_JUAL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)", new { N = no });
         if (headerRow is null) return NotFound(ApiResponse<object>.Fail("Transaksi tidak ditemukan."));
 
         var headerDict = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in (IDictionary<string, object?>)headerRow)
             headerDict[kv.Key] = kv.Value is string s ? s.Trim() : kv.Value;
 
-        var details = await conn.QueryAsync("SELECT * FROM TRANS_JUAL_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN", new { N = no });
-        var rawInstallments = (await conn.QueryAsync("SELECT * FROM TRANS_JUAL_CICILAN WHERE TRIM(NOTRANS) = @N ORDER BY SETORANKE", new { N = no })).ToList();
+        var details = await conn.QueryAsync("SELECT * FROM TRANS_JUAL_DETIL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) ORDER BY URUTAN", new { N = no });
+        var rawInstallments = (await conn.QueryAsync("SELECT * FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) ORDER BY SETORANKE", new { N = no })).ToList();
 
         decimal Dec(IDictionary<string, object?> d, string k) =>
             d.TryGetValue(k, out var v) && v is not null && v is not DBNull ? Convert.ToDecimal(v) : 0m;
@@ -392,9 +393,9 @@ public sealed class PosController : ControllerBase
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         var seting = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 NAMA_PERUSAHAAN, ALAMAT, KOTA, TELP, FAKTUR_HEADER1, FAKTUR_HEADER2, FAKTUR_FOOTER1, FAKTUR_FOOTER2, FAKTUR_FOOTER3 FROM SETING");
-        var header = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @N", new { N = notrans.Trim() });
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM TRANS_JUAL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)", new { N = notrans.Trim() });
         if (header is null) return NotFound(ApiResponse<object>.Fail("Transaksi tidak ditemukan."));
-        var details = (await conn.QueryAsync("SELECT * FROM TRANS_JUAL_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN", new { N = notrans.Trim() })).ToList();
+        var details = (await conn.QueryAsync("SELECT * FROM TRANS_JUAL_DETIL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) ORDER BY URUTAN", new { N = notrans.Trim() })).ToList();
 
         var id = CultureInfo.GetCultureInfo("id-ID");
         string store = Convert.ToString(seting?.NAMA_PERUSAHAAN)?.Trim() ?? "TOKO";
@@ -510,13 +511,13 @@ public sealed class PosController : ControllerBase
                 TRIM(COALESCE(PROMOVCR_KET3, '')) AS PROMOVCR_KET3
             FROM SETING
             """);
-        var header = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @N", new { N = no });
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM TRANS_JUAL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)", new { N = no });
         if (header is null) return NotFound(ApiResponse<object>.Fail("Transaksi tidak ditemukan."));
         var details = await conn.QueryAsync("""
             SELECT d.*, TRIM(COALESCE(b.ALIAS, d.NAMA_BARANG)) AS ALIAS
             FROM TRANS_JUAL_DETIL d
             LEFT JOIN BARANG b ON TRIM(b.KODE_BARANG) = TRIM(d.KODE_BARANG)
-            WHERE TRIM(d.NOTRANS) = @N
+            WHERE UPPER(TRIM(d.NOTRANS)) = UPPER(@N)
             ORDER BY d.URUTAN
             """, new { N = no });
 
@@ -580,7 +581,7 @@ public sealed class PosController : ControllerBase
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         var rows = (await conn.QueryAsync<dynamic>(
-            "SELECT * FROM TRANS_PENDING WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN",
+            "SELECT * FROM TRANS_PENDING WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) ORDER BY URUTAN",
             new { N = notrans.Trim() })).ToList();
         if (rows.Count == 0) return NotFound(ApiResponse<object>.Fail("Transaksi pending tidak ditemukan."));
         var first = rows[0];
@@ -699,7 +700,7 @@ public sealed class PosController : ControllerBase
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        await conn.ExecuteAsync("DELETE FROM TRANS_PENDING WHERE TRIM(NOTRANS) = @N", new { N = notrans.Trim() });
+        await conn.ExecuteAsync("DELETE FROM TRANS_PENDING WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)", new { N = notrans.Trim() });
         return Ok(ApiResponse<object>.Ok(new { Deleted = true }));
     }
 
@@ -726,10 +727,10 @@ public sealed class PosController : ControllerBase
         await conn.OpenAsync();
         var no = notrans.Trim();
         var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
-            "SELECT FIRST 1 * FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @N AND (UPPER(TRIM(COALESCE(KODE, ''))) = 'TR' OR COALESCE(TRIM(NOREF), '') <> '')",
+            "SELECT FIRST 1 * FROM TRANS_JUAL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) AND (UPPER(TRIM(COALESCE(KODE, ''))) = 'TR' OR COALESCE(TRIM(NOREF), '') <> '')",
             new { N = no });
         if (header is null) return NotFound(ApiResponse<object>.Fail("Bukti retur penjualan tidak ditemukan."));
-        var items = await conn.QueryAsync("SELECT * FROM TRANS_JUAL_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN", new { N = no });
+        var items = await conn.QueryAsync("SELECT * FROM TRANS_JUAL_DETIL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) ORDER BY URUTAN", new { N = no });
         return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items }));
     }
 
@@ -991,7 +992,7 @@ public sealed class PosController : ControllerBase
         await conn.OpenAsync();
         var no = notrans.Trim();
         var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
-            "SELECT FIRST 1 TRIM(NOTRANS) AS NOTRANS, TGL_TRANS, TRIM(COALESCE(NAMA_PELANGGAN, 'Tunai')) AS NAMA_PELANGGAN, TRIM(COALESCE(CARA_BAYAR, 'Tunai')) AS CARA_BAYAR, COALESCE(STATUS_TERBAYAR, 1) AS STATUS_TERBAYAR FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @N",
+            "SELECT FIRST 1 TRIM(NOTRANS) AS NOTRANS, TGL_TRANS, TRIM(COALESCE(NAMA_PELANGGAN, 'Tunai')) AS NAMA_PELANGGAN, TRIM(COALESCE(CARA_BAYAR, 'Tunai')) AS CARA_BAYAR, COALESCE(STATUS_TERBAYAR, 1) AS STATUS_TERBAYAR FROM TRANS_JUAL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",
             new { N = no });
         if (header is null) return NotFound(ApiResponse<object>.Fail($"Nota '{no}' tidak ditemukan."));
 
@@ -1005,10 +1006,93 @@ public sealed class PosController : ControllerBase
                 CASE WHEN COALESCE(QTY, 0) - COALESCE(JML_RETUR, 0) > 0 THEN COALESCE(QTY, 0) - COALESCE(JML_RETUR, 0) ELSE 0 END AS MAX_RETUR,
                 COALESCE(HRG_JUAL, 0) AS HRG_JUAL
             FROM TRANS_JUAL_DETIL
-            WHERE TRIM(NOTRANS) = @N
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)
             ORDER BY URUTAN
             """, new { N = no });
         return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items }));
+    }
+
+    [HttpGet("top-items")]
+    public async Task<IActionResult> GetTopItemsForPos([FromQuery] int limit = 40, [FromQuery] int days = 30)
+    {
+        limit = Math.Clamp(limit, 1, 100);
+        days = Math.Clamp(days, 1, 365);
+        DateTime fromDate = DateTime.Today.AddDays(-days);
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var soldRows = (await conn.QueryAsync<dynamic>("""
+            SELECT FIRST @Lim
+                TRIM(b.KODE_BARANG) AS KODE_BARANG,
+                TRIM(COALESCE(b.NAMA_BARANG, d.NAMA_BARANG)) AS NAMA_BARANG,
+                TRIM(COALESCE(b.SATUAN, 'PCS')) AS SATUAN,
+                COALESCE(b.HRG_BELI, 0) AS HRG_BELI,
+                COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL,
+                COALESCE(b.STOK_AKHIR, 0) AS STOK_AKHIR,
+                SUM(CASE WHEN COALESCE(d.TJUAL, 1) = 1 THEN COALESCE(d.QTY, 0) ELSE -COALESCE(d.QTY, 0) END) AS QTY_TERJUAL
+            FROM TRANS_JUAL_DETIL d
+            JOIN BARANG b ON UPPER(TRIM(b.KODE_BARANG)) = UPPER(TRIM(d.KODE_BARANG))
+            WHERE d.TGL_JUAL >= @FromDate
+              AND COALESCE(b.AKTIF, 1) = 1
+            GROUP BY 1, 2, 3, 4, 5, 6
+            HAVING SUM(CASE WHEN COALESCE(d.TJUAL, 1) = 1 THEN COALESCE(d.QTY, 0) ELSE -COALESCE(d.QTY, 0) END) > 0
+            ORDER BY 7 DESC, 2 ASC
+            """, new { Lim = limit, FromDate = fromDate })).ToList();
+
+        var result = new List<Dictionary<string, object?>>(limit);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in soldRows)
+        {
+            string kb = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(kb) || !seen.Add(kb)) continue;
+            result.Add(new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["KODE_BARANG"] = kb,
+                ["NAMA_BARANG"] = Convert.ToString(r.NAMA_BARANG)?.Trim() ?? kb,
+                ["SATUAN"] = Convert.ToString(r.SATUAN)?.Trim() ?? "PCS",
+                ["HRG_BELI"] = Convert.ToDecimal(r.HRG_BELI ?? 0m),
+                ["HRG_JUAL"] = Convert.ToDecimal(r.HRG_JUAL ?? 0m),
+                ["STOK_AKHIR"] = Convert.ToDecimal(r.STOK_AKHIR ?? 0m),
+                ["QTY_TERJUAL"] = Convert.ToDecimal(r.QTY_TERJUAL ?? 0m),
+                ["GAMBAR"] = $"/api/master/items/{Uri.EscapeDataString(kb)}/image"
+            });
+        }
+
+        if (result.Count < limit)
+        {
+            var extraRows = await conn.QueryAsync<dynamic>("""
+                SELECT FIRST @Lim
+                    TRIM(KODE_BARANG) AS KODE_BARANG,
+                    TRIM(NAMA_BARANG) AS NAMA_BARANG,
+                    TRIM(COALESCE(SATUAN, 'PCS')) AS SATUAN,
+                    COALESCE(HRG_BELI, 0) AS HRG_BELI,
+                    COALESCE(HRG_JUAL, 0) AS HRG_JUAL,
+                    COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR
+                FROM BARANG
+                WHERE COALESCE(AKTIF, 1) = 1
+                ORDER BY NAMA_BARANG ASC
+                """, new { Lim = limit * 2 });
+            foreach (var r in extraRows)
+            {
+                if (result.Count >= limit) break;
+                string kb = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(kb) || !seen.Add(kb)) continue;
+                result.Add(new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["KODE_BARANG"] = kb,
+                    ["NAMA_BARANG"] = Convert.ToString(r.NAMA_BARANG)?.Trim() ?? kb,
+                    ["SATUAN"] = Convert.ToString(r.SATUAN)?.Trim() ?? "PCS",
+                    ["HRG_BELI"] = Convert.ToDecimal(r.HRG_BELI ?? 0m),
+                    ["HRG_JUAL"] = Convert.ToDecimal(r.HRG_JUAL ?? 0m),
+                    ["STOK_AKHIR"] = Convert.ToDecimal(r.STOK_AKHIR ?? 0m),
+                    ["QTY_TERJUAL"] = 0m,
+                    ["GAMBAR"] = $"/api/master/items/{Uri.EscapeDataString(kb)}/image"
+                });
+            }
+        }
+
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpPost("customers/{kode}/set-expired")]
@@ -1174,7 +1258,7 @@ public sealed class PosController : ControllerBase
                 JMLBAYAR = CASE WHEN @Biaya IS NOT NULL THEN GREATEST(0, (@Biaya * COALESCE(QTY, 1)) - COALESCE(DISKON_NILAI, 0)) ELSE JMLBAYAR END,
                 TGL_SELESAI = COALESCE(@TglSel, TGL_SELESAI),
                 TGL_AMBIL = COALESCE(@TglAmbil, TGL_AMBIL)
-            WHERE TRIM(NOTRANS) = @No
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)
             """, new { No = no, St = req.Status, Ket = req.Keterangan, Biaya = req.Biaya, TglSel = req.TglSelesai?.Date, TglAmbil = req.TglAmbil?.Date });
         return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Order service '{no}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { Notrans = no, Status = req.Status }));
     }
@@ -1186,7 +1270,7 @@ public sealed class PosController : ControllerBase
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         var rows = await conn.QueryAsync(
-            "SELECT * FROM TRANS_SERVICE_CICILAN WHERE TRIM(NOTRANS) = @No ORDER BY CICILANKE",
+            "SELECT * FROM TRANS_SERVICE_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) ORDER BY CICILANKE",
             new { No = notrans.Trim() });
         return Ok(ApiResponse<object>.Ok(rows));
     }
@@ -1201,7 +1285,7 @@ public sealed class PosController : ControllerBase
         await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
             var term = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                "SELECT FIRST 1 COALESCE(JMLBAYAR, 0) AS JMLBAYAR, COALESCE(POTONGAN, 0) AS POTONGAN, COALESCE(DENDA, 0) AS DENDA FROM TRANS_SERVICE_CICILAN WHERE TRIM(NOTRANS) = @No AND CICILANKE = @Ke",
+                "SELECT FIRST 1 COALESCE(JMLBAYAR, 0) AS JMLBAYAR, COALESCE(POTONGAN, 0) AS POTONGAN, COALESCE(DENDA, 0) AS DENDA FROM TRANS_SERVICE_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND CICILANKE = @Ke",
                 new { No = no, Ke = req.CicilanKe }, tx);
             decimal tagihan = term is null ? 0m : Convert.ToDecimal(term.JMLBAYAR ?? 0m);
             decimal effPot = req.Potongan;
@@ -1211,14 +1295,14 @@ public sealed class PosController : ControllerBase
                 UPDATE TRANS_SERVICE_CICILAN
                 SET TERBAYAR = @Lunas, POTONGAN = @Pot, DENDA = @Denda, KETERANGAN = @Ket,
                     TGLBAYAR = CURRENT_DATE, KODE_KARYAWAN = @KdKar, NAMA_KARYAWAN = @NmKar
-                WHERE TRIM(NOTRANS) = @No AND CICILANKE = @Ke
+                WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND CICILANKE = @Ke
                 """, new { Lunas = isLunas ? 1 : 0, No = no, Ke = req.CicilanKe, Pot = effPot, Denda = req.Denda, Ket = req.Keterangan ?? "", KdKar = kdKar, NmKar = nmKar }, tx);
 
             var unpaid = await conn.ExecuteScalarAsync<int>(
-                "SELECT COUNT(*) FROM TRANS_SERVICE_CICILAN WHERE TRIM(NOTRANS) = @No AND COALESCE(TERBAYAR, 0) = 0",
+                "SELECT COUNT(*) FROM TRANS_SERVICE_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND COALESCE(TERBAYAR, 0) = 0",
                 new { No = no }, tx);
             if (unpaid == 0)
-                await conn.ExecuteAsync("UPDATE TRANS_SERVICE SET STATUS_TERBAYAR = 1 WHERE TRIM(NOTRANS) = @No", new { No = no }, tx);
+                await conn.ExecuteAsync("UPDATE TRANS_SERVICE SET STATUS_TERBAYAR = 1 WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)", new { No = no }, tx);
         });
         return Ok(ApiResponse<object>.Ok(new { Notrans = no, CicilanKe = req.CicilanKe, Paid = true }));
     }
@@ -1308,5 +1392,193 @@ public sealed class PosController : ControllerBase
             return cur;
         });
         return Ok(ApiResponse<object>.Ok(new { KodePelanggan = kd, OldPoin = oldPoin, NewPoin = Math.Max(0, req.NewPoin) }));
+    }
+
+    // ==================== DOKUMEN PDF (QuestPDF: A4 / A5 / 1/2 Letter / 1/4 Letter) ====================
+
+    [HttpGet("sales/{notrans}/pdf")]
+    public async Task<IActionResult> GetSaleInvoicePdf(string notrans, [FromQuery] string? paper = "a4")
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var (store, header, details, custAddr, _) = await LoadSaleDocDataAsync(conn, notrans.Trim());
+        if (header is null) return NotFound(ApiResponse<object>.Fail("Transaksi tidak ditemukan."));
+
+        string no = Convert.ToString(header.NOTRANS)?.Trim() ?? notrans.Trim();
+        decimal total = Dec(header.TOTAL_TRANS);
+        decimal diskonPersen = Dec(header.DISKON); // NUMERIC(15,2) persentase diskon faktur sesuai PosService
+        decimal potongan = Dec(header.POTONGAN);
+        decimal biayaLain = Dec(header.BIAYA_LAIN);
+        decimal biayaAdmin = Dec(header.BIAYA_ADMIN) + Dec(header.ADMIN_KARTU_NILAI);
+        decimal vch = Dec(header.NILAI_VOUCHER);
+        decimal poin = Dec(header.NILAI_POIN);
+        decimal kartu = Dec(header.NILAI_KARTU);
+        decimal kredit = Dec(header.TOTAL_KREDIT);
+        decimal dibayar = Dec(header.DIBAYAR);
+        if (dibayar == 0m) dibayar = Dec(header.JML_BAYAR);
+        decimal subtotal = details.Sum(x => x.Subtotal);
+        decimal diskonNominal = diskonPersen > 0m ? Math.Round(subtotal * (diskonPersen / 100m), 2) : 0m;
+        if (subtotal == 0m) subtotal = total + potongan - biayaLain - biayaAdmin;
+        decimal kembalian = Math.Max(0m, (dibayar + vch + poin + kartu) - total);
+
+        string jamText = header.JAM_TRANS switch
+        {
+            TimeSpan ts => ts.ToString(@"hh\:mm"),
+            DateTime dt => dt.ToString("HH:mm"),
+            null or DBNull => "",
+            var o => Convert.ToString(o)?.Trim() ?? ""
+        };
+
+        var model = new SalesInvoicePdfModel(
+            store,
+            no,
+            header.TGL_TRANS is null or DBNull ? "-" : Convert.ToDateTime(header.TGL_TRANS).ToString("dd/MM/yyyy"),
+            jamText,
+            Convert.ToString(header.NAMA_KARYAWAN)?.Trim() ?? "-",
+            Convert.ToString(header.NAMA_PELANGGAN)?.Trim() ?? "Tunai",
+            custAddr,
+            Convert.ToString(header.CARA_BAYAR)?.Trim() ?? "Tunai",
+            details,
+            subtotal, diskonNominal, potongan, biayaLain, biayaAdmin, total,
+            dibayar, vch, poin, kartu,
+            Convert.ToString(header.JNS_KARTU)?.Trim() ?? "",
+            kredit, kembalian,
+            paper);
+
+        QuestPDF.Settings.License = LicenseType.Community;
+        var bytes = new SalesInvoicePdfDocument(model).GeneratePdf();
+        return File(bytes, "application/pdf", $"faktur_{no}.pdf");
+    }
+
+    [HttpGet("sales/{notrans}/delivery-note/pdf")]
+    public async Task<IActionResult> GetDeliveryNotePdf(string notrans, [FromQuery] string? paper = "a4")
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var (store, header, details, custAddr, custPhone) = await LoadSaleDocDataAsync(conn, notrans.Trim());
+        if (header is null) return NotFound(ApiResponse<object>.Fail("Transaksi tidak ditemukan."));
+
+        string no = Convert.ToString(header.NOTRANS)?.Trim() ?? notrans.Trim();
+        var model = new DeliveryNotePdfModel(
+            store,
+            no,
+            header.TGL_TRANS is null or DBNull ? "-" : Convert.ToDateTime(header.TGL_TRANS).ToString("dd/MM/yyyy"),
+            Convert.ToString(header.NAMA_PELANGGAN)?.Trim() ?? "Tunai",
+            custAddr,
+            custPhone,
+            Convert.ToString(header.NAMA_KARYAWAN)?.Trim() ?? "-",
+            details,
+            "", // TRANS_JUAL tidak memiliki kolom CATATAN di DATA.FDB
+            paper);
+
+        QuestPDF.Settings.License = LicenseType.Community;
+        var bytes = new DeliveryNotePdfDocument(model).GeneratePdf();
+        return File(bytes, "application/pdf", $"surat_jalan_{no}.pdf");
+    }
+
+    [HttpGet("returns/{notrans}/pdf")]
+    public async Task<IActionResult> GetSaleReturnPdf(string notrans, [FromQuery] string? paper = "a4")
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var (store, header, details, _, _) = await LoadSaleDocDataAsync(conn, notrans.Trim());
+        if (header is null) return NotFound(ApiResponse<object>.Fail("Transaksi retur tidak ditemukan."));
+
+        string no = Convert.ToString(header.NOTRANS)?.Trim() ?? notrans.Trim();
+        string noRef = Convert.ToString(header.NOREF)?.Trim() ?? "-";
+        decimal totalRetur = Dec(header.TOTAL_TRANS);
+        if (totalRetur == 0m) totalRetur = details.Sum(x => x.Subtotal);
+
+        var model = new SalesReturnPdfModel(
+            store,
+            no,
+            noRef,
+            header.TGL_TRANS is null or DBNull ? "-" : Convert.ToDateTime(header.TGL_TRANS).ToString("dd/MM/yyyy"),
+            Convert.ToString(header.NAMA_KARYAWAN)?.Trim() ?? "-",
+            Convert.ToString(header.NAMA_PELANGGAN)?.Trim() ?? "Tunai",
+            Convert.ToString(header.CARA_BAYAR)?.Trim() ?? "Tunai",
+            details,
+            totalRetur,
+            "", // TRANS_JUAL tidak memiliki kolom CATATAN di DATA.FDB
+            paper);
+
+        QuestPDF.Settings.License = LicenseType.Community;
+        var bytes = new SalesReturnPdfDocument(model).GeneratePdf();
+        return File(bytes, "application/pdf", $"retur_{no}.pdf");
+    }
+
+    private static decimal Dec(object? v) => v is null or DBNull ? 0m : Convert.ToDecimal(v);
+
+    private static async Task<(DocStoreInfo Store, dynamic? Header, List<DocLineItem> Items, string CustAddr, string CustPhone)>
+        LoadSaleDocDataAsync(System.Data.Common.DbConnection conn, string notrans)
+    {
+        var seting = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+            SELECT FIRST 1
+                TRIM(COALESCE(NAMA_PERUSAHAAN, '')) AS NAMA_PERUSAHAAN,
+                TRIM(COALESCE(ALAMAT, '')) AS ALAMAT,
+                TRIM(COALESCE(KOTA, '')) AS KOTA,
+                TRIM(COALESCE(TELP, '')) AS TELP,
+                TRIM(COALESCE(FAKTUR_HEADER1, '')) AS FAKTUR_HEADER1,
+                TRIM(COALESCE(FAKTUR_FOOTER1, '')) AS FAKTUR_FOOTER1,
+                TRIM(COALESCE(FAKTUR_FOOTER2, '')) AS FAKTUR_FOOTER2
+            FROM SETING
+            """);
+        var store = new DocStoreInfo(
+            Convert.ToString(seting?.NAMA_PERUSAHAAN)?.Trim() ?? "SIMPOS",
+            $"{Convert.ToString(seting?.ALAMAT)?.Trim()} {Convert.ToString(seting?.KOTA)?.Trim()}".Trim(),
+            Convert.ToString(seting?.TELP)?.Trim() ?? "",
+            Convert.ToString(seting?.FAKTUR_HEADER1)?.Trim() ?? "",
+            Convert.ToString(seting?.FAKTUR_FOOTER1)?.Trim() ?? "Terima Kasih",
+            Convert.ToString(seting?.FAKTUR_FOOTER2)?.Trim() ?? "");
+
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 * FROM TRANS_JUAL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",
+            new { N = notrans });
+        if (header is null)
+            return (store, null, [], "", "");
+
+        string realNo = Convert.ToString(header.NOTRANS)?.Trim() ?? notrans;
+        var rows = await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
+                   TRIM(COALESCE(NAMA_BARANG, '')) AS NAMA_BARANG,
+                   COALESCE(NULLIF(QTY_JUAL, 0), QTY, 0) AS QTY,
+                   COALESCE(NULLIF(TRIM(COALESCE(SATUAN_JUAL, '')), ''), NULLIF(TRIM(COALESCE(SATUAN, '')), ''), 'PCS') AS SATUAN,
+                   COALESCE(NULLIF(HRG_JUAL2, 0), HRG_JUAL, 0) AS HRG_JUAL,
+                   COALESCE(DISKON, 0) AS DISKON,
+                   COALESCE(SUBTOTAL, 0) AS SUBTOTAL
+            FROM TRANS_JUAL_DETIL
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)
+            ORDER BY URUTAN
+            """, new { N = realNo });
+
+        var items = rows.Select(d => new DocLineItem(
+            Convert.ToString(d.KODE_BARANG)?.Trim() ?? "",
+            Convert.ToString(d.NAMA_BARANG)?.Trim() ?? "",
+            Dec(d.QTY),
+            Convert.ToString(d.SATUAN)?.Trim() ?? "PCS",
+            Dec(d.HRG_JUAL),
+            Dec(d.DISKON),
+            Dec(d.SUBTOTAL))).ToList();
+
+        string custAddr = "";
+        string custPhone = "";
+        string kdPel = Convert.ToString(header.KODE_PELANGGAN)?.Trim() ?? "";
+        if (!string.IsNullOrWhiteSpace(kdPel) && !kdPel.Equals("Tunai", StringComparison.OrdinalIgnoreCase))
+        {
+            var cust = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+                SELECT FIRST 1
+                    TRIM(COALESCE(ALAMAT, '')) AS ALAMAT,
+                    TRIM(COALESCE(NULLIF(TRIM(COALESCE(NO_HP, '')), ''), COALESCE(NO_TLP, ''))) AS TELP
+                FROM PELANGGAN
+                WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@Kp)
+                """, new { Kp = kdPel });
+            if (cust is not null)
+            {
+                custAddr = Convert.ToString(cust.ALAMAT)?.Trim() ?? "";
+                custPhone = Convert.ToString(cust.TELP)?.Trim() ?? "";
+            }
+        }
+
+        return (store, header, items, custAddr, custPhone);
     }
 }
