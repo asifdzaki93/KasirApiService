@@ -26,7 +26,17 @@ public sealed class ExtendedSettingsStore
         "tampilHrgGrosir",
         "ppnPersen",
         "modePembulatan",
-        "masaAktifMemberBulan"
+        "masaAktifMemberBulan",
+        "posisiCabang",
+        "proteksiDeleteKasir",
+        "simpanHrgJualBarang",
+        "updateJmlBarangSama",
+        "tampilBhpTransaksi",
+        "aktifHargaBertingkat",
+        "aktifDualDisplay",
+        "aktifAndroidOnline",
+        "maxCari",
+        "companyLogoFile"
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
@@ -85,7 +95,16 @@ public sealed class ExtendedSettingsStore
             ["cetakLogoStruk"] = "0",
             ["autoCetakStruk"] = "0",
             ["blockBelowCost"] = "0",
-            ["tampilHrgGrosir"] = "0"
+            ["tampilHrgGrosir"] = "0",
+            ["posisiCabang"] = "001-Pusat",
+            ["proteksiDeleteKasir"] = "0",
+            ["simpanHrgJualBarang"] = "0",
+            ["updateJmlBarangSama"] = "1",
+            ["tampilBhpTransaksi"] = "0",
+            ["aktifHargaBertingkat"] = "0",
+            ["aktifDualDisplay"] = "0",
+            ["aktifAndroidOnline"] = "0",
+            ["maxCari"] = "100"
         };
 
         try

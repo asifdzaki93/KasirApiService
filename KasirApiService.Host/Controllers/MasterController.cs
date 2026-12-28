@@ -411,7 +411,8 @@ public sealed class MasterController : ControllerBase
         if (rows.Count == 0)
             return NotFound(ApiResponse<object>.Fail("Data barang terpilih tidak ditemukan."));
 
-        var doc = new SelectedItemsCatalogPdfDocument(req.Title ?? "Daftar Barang Terpilih", User.Identity?.Name ?? "Admin", rows);
+        var company = await HttpContext.RequestServices.GetRequiredService<CompanyProfileService>().LoadCompanyProfileAsync();
+        var doc = new SelectedItemsCatalogPdfDocument(req.Title ?? "Daftar Barang Terpilih", User.Identity?.Name ?? "Admin", rows, company);
         var pdfBytes = doc.GeneratePdf();
         return File(pdfBytes, "application/pdf", $"katalog_terpilih_{DateTime.Now:yyyyMMdd_HHmm}.pdf");
     }
@@ -1652,7 +1653,8 @@ public sealed class MasterController : ControllerBase
         var codes = NormalizeCodes(req.Codes).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var all = await LoadSuppliersInternalAsync();
         var rows = codes.Count == 0 ? all : all.Where(s => codes.Contains(s.KodePemasok)).ToList();
-        var pdf = new SuppliersExportPdfDocument(req.Title ?? "Daftar Pemasok Terpilih", User.Identity?.Name ?? "Admin", rows).GeneratePdf();
+        var company = await HttpContext.RequestServices.GetRequiredService<CompanyProfileService>().LoadCompanyProfileAsync();
+        var pdf = new SuppliersExportPdfDocument(req.Title ?? "Daftar Pemasok Terpilih", User.Identity?.Name ?? "Admin", rows, company).GeneratePdf();
         return File(pdf, "application/pdf", $"pemasok_{DateTime.Now:yyyyMMdd_HHmm}.pdf");
     }
 
@@ -2117,7 +2119,8 @@ public sealed class MasterController : ControllerBase
         var codes = NormalizeCodes(req.Codes).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var all = await LoadCustomersInternalAsync();
         var rows = codes.Count == 0 ? all : all.Where(c => codes.Contains(c.KodePelanggan)).ToList();
-        var pdf = new CustomersExportPdfDocument(req.Title ?? "Daftar Pelanggan Terpilih", User.Identity?.Name ?? "Admin", rows).GeneratePdf();
+        var company = await HttpContext.RequestServices.GetRequiredService<CompanyProfileService>().LoadCompanyProfileAsync();
+        var pdf = new CustomersExportPdfDocument(req.Title ?? "Daftar Pelanggan Terpilih", User.Identity?.Name ?? "Admin", rows, company).GeneratePdf();
         return File(pdf, "application/pdf", $"pelanggan_{DateTime.Now:yyyyMMdd_HHmm}.pdf");
     }
 

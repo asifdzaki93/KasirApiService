@@ -166,6 +166,14 @@ public sealed class ReportsAdminController : ControllerBase
         "zero-stock" => "MN0122",
         "dead-stock" => "MN0125",
         "stock-valuation" => "MN0129",
+        "sales-by-group" => "MN0085",
+        "salesman-commission" => "MN0100",
+        "loyalty-redemptions" => "MN0103",
+        "item-history" => "MN0127",
+        "service-orders" => "MN0137",
+        "expiring" => "MN0126",
+        "forecast" => "MN0126",
+        "consignment-sales" => "MN0036",
         _ => null
     };
 
@@ -206,6 +214,14 @@ public sealed class ReportsAdminController : ControllerBase
         "zero-stock" => _reports.GetCachedOrComputeAsync($"zero-stock|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetZeroStockReportAsync(divisi, kelompok)),
         "dead-stock" => _reports.GetCachedOrComputeAsync($"dead-stock|{Math.Abs(days)}|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetDeadStockReportAsync(days, divisi, kelompok)),
         "stock-valuation" => _reports.GetCachedOrComputeAsync($"stock-valuation|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetStockValuationReportAsync(divisi, kelompok)),
+        "sales-by-group" => _reports.GetSalesByGroupDatasetAsync(from, to),
+        "salesman-commission" => _reports.GetSalesmanCommissionDatasetAsync(from, to),
+        "loyalty-redemptions" => _reports.GetLoyaltyRedemptionsDatasetAsync(from, to, q),
+        "item-history" => _reports.GetItemHistoryDatasetAsync(from, to, q),
+        "service-orders" => _reports.GetServiceOrdersDatasetAsync(from, to, q),
+        "expiring" => _reports.GetExpiringDatasetAsync(days, divisi, kelompok, q),
+        "forecast" => _reports.GetForecastDatasetAsync(30, 7, divisi, kelompok, q),
+        "consignment-sales" => _reports.GetConsignmentSalesDatasetAsync(from, to, divisi, q),
         _ => throw new ArgumentException($"Unknown report key: {key}")
     };
 
@@ -910,6 +926,91 @@ public sealed class ReportsAdminController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { Recalculated = true }));
     }
 
+    public sealed record InventoryUtilityRequest(List<string>? Actions);
+
+    [HttpPost("admin/utility/inventory")]
+    [RequireMenu("MN0148")]
+    public async Task<IActionResult> RunInventoryUtility([FromBody] InventoryUtilityRequest req)
+    {
+        var actions = req.Actions?.Where(a => !string.IsNullOrWhiteSpace(a)).Select(a => a.Trim().ToLowerInvariant()).Distinct().ToList() ?? [];
+        if (actions.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 aksi Utility Inventori."));
+
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "admin";
+        var summary = new List<string>();
+
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            foreach (var action in actions)
+            {
+                switch (action)
+                {
+                    case "clear-initial-stock":
+                    {
+                        int n = await conn.ExecuteAsync("UPDATE BARANG SET STOK_AWAL = 0", transaction: tx);
+                        summary.Add($"Hapus Alur Stok Awal ({n} barang)");
+                        break;
+                    }
+                    case "deactivate-zero-stock":
+                    {
+                        int n = await conn.ExecuteAsync("UPDATE BARANG SET AKTIF = 0 WHERE COALESCE(STOK_AKHIR, 0) <= 0", transaction: tx);
+                        summary.Add($"Non-aktifkan stok <= 0 ({n} barang)");
+                        break;
+                    }
+                    case "activate-all-items":
+                    {
+                        int n = await conn.ExecuteAsync("UPDATE BARANG SET AKTIF = 1", transaction: tx);
+                        summary.Add($"Aktifkan semua barang ({n} barang)");
+                        break;
+                    }
+                    case "recalc-member-levels":
+                    {
+                        int n = await conn.ExecuteAsync("""
+                            UPDATE BARANG
+                            SET LEVELHRG1 = CASE WHEN COALESCE(LEVELHRG1, 0) <= 0 THEN COALESCE(HRG_JUAL, 0) ELSE LEVELHRG1 END,
+                                LEVELHRG2 = CASE WHEN COALESCE(LEVELHRG2, 0) <= 0 THEN COALESCE(HRG_JUAL, 0) ELSE LEVELHRG2 END,
+                                LEVELHRG3 = CASE WHEN COALESCE(LEVELHRG3, 0) <= 0 THEN COALESCE(HRG_JUAL, 0) ELSE LEVELHRG3 END
+                            """, transaction: tx);
+                        summary.Add($"Update Level Harga Member ({n} barang)");
+                        break;
+                    }
+                    case "purge-inactive-items":
+                    {
+                        int n = await conn.ExecuteAsync("""
+                            DELETE FROM BARANG b
+                            WHERE COALESCE(b.AKTIF, 1) = 0
+                              AND NOT EXISTS (SELECT 1 FROM TRANS_JUAL_DETIL jd WHERE TRIM(jd.KODE_BARANG) = TRIM(b.KODE_BARANG))
+                              AND NOT EXISTS (SELECT 1 FROM TRANS_BELI_DETIL bd WHERE TRIM(bd.KODE_BARANG) = TRIM(b.KODE_BARANG))
+                              AND NOT EXISTS (SELECT 1 FROM KARTU_STOK ks WHERE TRIM(ks.KODE_BARANG) = TRIM(b.KODE_BARANG))
+                            """, transaction: tx);
+                        summary.Add($"Hapus Barang non-aktif aman ({n} barang)");
+                        break;
+                    }
+                    case "sync-final-stock":
+                    {
+                        int n = await conn.ExecuteAsync("""
+                            UPDATE BARANG b
+                            SET STOK_AKHIR = COALESCE((
+                                SELECT SUM(COALESCE(gs.STOK_AKHIR, 0))
+                                FROM GUDANG_STOK gs
+                                WHERE TRIM(gs.KODE_BARANG) = TRIM(b.KODE_BARANG)
+                            ), COALESCE(b.STOK_AWAL, 0) + COALESCE(b.STOK_MASUK, 0) - COALESCE(b.STOK_KELUAR, 0))
+                            """, transaction: tx);
+                        summary.Add($"Sesuaikan Stok Akhir ({n} barang)");
+                        break;
+                    }
+                }
+            }
+
+            if (summary.Count > 0)
+            {
+                await UserLogService.WriteAsync(conn, tx, userId, "UTILITY-INV", $"Utility Inventori: {string.Join(", ", summary)}", "Update");
+            }
+        });
+
+        return Ok(ApiResponse<object>.Ok(new { Processed = summary.Count, Summary = summary }));
+    }
+
     [HttpGet("admin/backups")]
     [RequireMenu("MN0009")]
     public IActionResult ListBackups()
@@ -957,6 +1058,70 @@ public sealed class ReportsAdminController : ControllerBase
             return StatusCode(500, ApiResponse<object>.Fail($"gbak gagal ({proc.ExitCode}): {err}"));
 
         return Ok(ApiResponse<object>.Ok(new { FileName = fileName, Bytes = new FileInfo(outPath).Length }));
+    }
+
+    // ==================== LOGO PERUSAHAAN (CRUD TANPA ALTER DATA.FDB) ====================
+    public sealed record LogoUploadBase64Request(string? Base64, string? FileName);
+
+    [HttpGet("admin/logo")]
+    public IActionResult GetCompanyLogo([FromServices] CompanyProfileService profileSvc)
+    {
+        var (bytes, contentType, fileName) = profileSvc.LoadLogoBytes();
+        if (bytes is null || bytes.Length == 0)
+            return NotFound(ApiResponse<object>.Fail("Logo perusahaan belum diatur."));
+        return File(bytes, contentType, fileName ?? "company_logo.png");
+    }
+
+    [HttpPost("admin/logo")]
+    [RequireMenu("MN0147")]
+    public async Task<IActionResult> UploadCompanyLogo(
+        [FromServices] CompanyProfileService profileSvc,
+        [FromServices] KasirApiService.Host.Services.ExtendedSettingsStore extStore)
+    {
+        byte[]? bytes = null;
+        string? fileName = null;
+
+        if (Request.HasFormContentType && Request.Form.Files.Count > 0)
+        {
+            var file = Request.Form.Files[0];
+            fileName = file.FileName;
+            await using var ms = new MemoryStream();
+            await file.CopyToAsync(ms);
+            bytes = ms.ToArray();
+        }
+        else
+        {
+            var dto = await Request.ReadFromJsonAsync<LogoUploadBase64Request>();
+            if (dto is not null && !string.IsNullOrWhiteSpace(dto.Base64))
+            {
+                var raw = dto.Base64.Trim();
+                var comma = raw.IndexOf(',');
+                if (comma >= 0) raw = raw[(comma + 1)..];
+                bytes = Convert.FromBase64String(raw);
+                fileName = dto.FileName;
+            }
+        }
+
+        if (bytes is null || bytes.Length == 0)
+            return BadRequest(ApiResponse<object>.Fail("File logo wajib dikirim (multipart atau base64)."));
+
+        var (ok, savedName, err) = profileSvc.SaveLogo(bytes, fileName);
+        if (!ok || string.IsNullOrWhiteSpace(savedName))
+            return BadRequest(ApiResponse<object>.Fail(err ?? "Gagal menyimpan logo."));
+
+        extStore.MergeUpdate(new Dictionary<string, string?> { ["companyLogoFile"] = savedName });
+        return Ok(ApiResponse<object>.Ok(new { FileName = savedName, Bytes = bytes.Length }));
+    }
+
+    [HttpDelete("admin/logo")]
+    [RequireMenu("MN0147")]
+    public IActionResult DeleteCompanyLogo(
+        [FromServices] CompanyProfileService profileSvc,
+        [FromServices] KasirApiService.Host.Services.ExtendedSettingsStore extStore)
+    {
+        profileSvc.DeleteLogoFiles();
+        extStore.MergeUpdate(new Dictionary<string, string?> { ["companyLogoFile"] = "__NONE__" });
+        return Ok(ApiResponse<object>.Ok(new { Deleted = true }));
     }
 
     private IActionResult RespondReport(

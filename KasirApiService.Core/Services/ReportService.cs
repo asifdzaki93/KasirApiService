@@ -2652,4 +2652,705 @@ public sealed class ReportService
 
         return new ReportDataset(rows, meta);
     }
+
+    private static string ReadDynStr(object row, params string[] keys)
+    {
+        if (row is IDictionary<string, object> dict)
+        {
+            foreach (var k in keys)
+            {
+                if (dict.TryGetValue(k, out var val) && val is not null && val is not DBNull)
+                {
+                    var s = Convert.ToString(val)?.Trim();
+                    if (!string.IsNullOrEmpty(s)) return s;
+                }
+            }
+        }
+        return string.Empty;
+    }
+
+    private static decimal ReadDynDec(object row, params string[] keys)
+    {
+        if (row is IDictionary<string, object> dict)
+        {
+            foreach (var k in keys)
+            {
+                if (dict.TryGetValue(k, out var val) && val is not null && val is not DBNull)
+                {
+                    try { return Convert.ToDecimal(val); } catch { }
+                }
+            }
+        }
+        return 0m;
+    }
+
+    private static DateTime? ReadDynDate(object row, params string[] keys)
+    {
+        if (row is IDictionary<string, object> dict)
+        {
+            foreach (var k in keys)
+            {
+                if (dict.TryGetValue(k, out var val) && val is not null && val is not DBNull)
+                {
+                    if (val is DateTime dt) return dt;
+                    if (DateTime.TryParse(Convert.ToString(val), out var parsed)) return parsed;
+                }
+            }
+        }
+        return null;
+    }
+
+    public async Task<ReportDataset> GetSalesByGroupDatasetAsync(DateTime? from, DateTime? to)
+    {
+        var (dFrom, dTo, _) = NormalizeRange(from, to, 29);
+        var summary = await GetSalesByGroupSummaryAsync(dFrom, dTo, 500);
+        decimal totalOmz = summary.Items.Sum(x => x.Omzet);
+        decimal totalHpp = summary.Items.Sum(x => x.Hpp);
+        decimal totalLaba = totalOmz - totalHpp;
+        decimal totalQty = summary.Items.Sum(x => x.Qty);
+        decimal margin = totalOmz > 0 ? Math.Round(totalLaba / totalOmz * 100m, 1) : 0m;
+
+        var rows = summary.Items.Select(x => new Dictionary<string, object?>
+        {
+            ["KODE_KELOMPOK"] = x.KodeKelompok,
+            ["NAMA_KELOMPOK"] = x.NamaKelompok,
+            ["QTY_TERJUAL"] = x.Qty,
+            ["OMZET_BERSIH"] = x.Omzet,
+            ["HPP_BERSIH"] = x.Hpp,
+            ["LABA_KOTOR"] = x.Laba,
+            ["KONTRIBUSI"] = totalOmz > 0 ? Math.Round(x.Omzet / totalOmz * 100m, 1) : 0m
+        }).ToList();
+
+        var top = summary.Items.FirstOrDefault();
+        var topShare = top is not null && totalOmz > 0 ? Math.Round(top.Omzet / totalOmz * 100m, 1) : 0m;
+        var footnote = top is not null
+            ? $"Kesimpulan: Kelompok terlaris adalah {top.NamaKelompok} dengan kontribusi {Pct(topShare)} ({Rp(top.Omzet)}) dari total omzet periode ini."
+            : "Tidak ada transaksi penjualan pada periode ini.";
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Penjualan per Kelompok",
+            Subtitle = $"Periode {dFrom:dd MMM yyyy} – {dTo:dd MMM yyyy} · {Num(summary.Items.Count)} Kelompok",
+            Kpi1Title = "Total Omzet Bersih",
+            Kpi1Value = Rp(totalOmz),
+            Kpi1Sub = $"{Num(totalQty)} unit terjual",
+            Kpi2Title = "Total HPP",
+            Kpi2Value = Rp(totalHpp),
+            Kpi2Sub = "Harga pokok penjualan",
+            Kpi3Title = "Laba Kotor",
+            Kpi3Value = Rp(totalLaba),
+            Kpi3Sub = $"Margin {Pct(margin)}",
+            Kpi4Title = "Kelompok Aktif",
+            Kpi4Value = Num(summary.Items.Count),
+            Kpi4Sub = top is not null ? $"Top: {top.NamaKelompok}" : "-",
+            Footnote = footnote
+        };
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<ReportDataset> GetSalesmanCommissionDatasetAsync(DateTime? from, DateTime? to)
+    {
+        var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var empMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_KARYAWAN) AS KODE, TRIM(NAMA_KARYAWAN) AS NAMA FROM KARYAWAN"))
+        {
+            string k = Convert.ToString(e.KODE)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(k)) empMap[k] = Convert.ToString(e.NAMA)?.Trim() ?? k;
+        }
+
+        var raw = (await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(COALESCE(KODE_KARYAWAN, '')) AS KODE_KARYAWAN,
+                   COUNT(*) AS JML_KOMISI,
+                   COALESCE(SUM(JML), 0) AS TOTAL_KOMISI
+            FROM POIN
+            WHERE TGL_TRANS >= @From AND TGL_TRANS < @ToNext
+            GROUP BY TRIM(COALESCE(KODE_KARYAWAN, ''))
+            ORDER BY TOTAL_KOMISI DESC
+            """, new { From = dFrom, ToNext = dToNext })).ToList();
+
+        decimal totalKomisi = raw.Sum(r => Convert.ToDecimal(r.TOTAL_KOMISI));
+        int totalTx = raw.Sum(r => Convert.ToInt32(r.JML_KOMISI));
+        decimal avgKomisi = raw.Count > 0 ? totalKomisi / raw.Count : 0m;
+
+        var rows = raw.Select(r =>
+        {
+            string kode = Convert.ToString(r.KODE_KARYAWAN)?.Trim() ?? string.Empty;
+            string nama = !string.IsNullOrEmpty(kode) && empMap.TryGetValue(kode, out var nm) ? nm : (string.IsNullOrEmpty(kode) ? "Tanpa Salesman" : kode);
+            decimal kom = Convert.ToDecimal(r.TOTAL_KOMISI);
+            return new Dictionary<string, object?>
+            {
+                ["KODE_KARYAWAN"] = string.IsNullOrEmpty(kode) ? "-" : kode,
+                ["NAMA_KARYAWAN"] = nama,
+                ["JML_KOMISI"] = Convert.ToInt32(r.JML_KOMISI),
+                ["TOTAL_KOMISI"] = kom,
+                ["PORSI"] = totalKomisi > 0 ? Math.Round(kom / totalKomisi * 100m, 1) : 0m
+            };
+        }).ToList();
+
+        var topRow = rows.FirstOrDefault();
+        var footnote = topRow is not null
+            ? $"Kesimpulan: Pencapaian komisi tertinggi oleh {topRow["NAMA_KARYAWAN"]} sebesar {Rp(Convert.ToDecimal(topRow["TOTAL_KOMISI"]))} ({topRow["PORSI"]}% dari total)."
+            : "Belum ada catatan komisi salesman pada periode ini.";
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Komisi Salesman",
+            Subtitle = $"Periode {dFrom:dd MMM yyyy} – {dTo:dd MMM yyyy} · Sumber: Tabel POIN",
+            Kpi1Title = "Total Komisi",
+            Kpi1Value = Rp(totalKomisi),
+            Kpi1Sub = "Akumulasi periode terpilih",
+            Kpi2Title = "Jumlah Salesman",
+            Kpi2Value = Num(rows.Count),
+            Kpi2Sub = "Karyawan penerima komisi",
+            Kpi3Title = "Total Transaksi",
+            Kpi3Value = Num(totalTx),
+            Kpi3Sub = "Entri komisi tercatat",
+            Kpi4Title = "Rata-rata / Salesman",
+            Kpi4Value = Rp(avgKomisi),
+            Kpi4Sub = "Per karyawan aktif",
+            Footnote = footnote
+        };
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<ReportDataset> GetLoyaltyRedemptionsDatasetAsync(DateTime? from, DateTime? to, string? q = null)
+    {
+        var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
+        var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var custMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_PELANGGAN) AS KODE, TRIM(NAMA_PELANGGAN) AS NAMA FROM PELANGGAN"))
+        {
+            string k = Convert.ToString(c.KODE)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(k)) custMap[k] = Convert.ToString(c.NAMA)?.Trim() ?? k;
+        }
+
+        var points = (await conn.QueryAsync("SELECT * FROM PELANGGAN_TUKAR_POIN WHERE TGL >= @From AND TGL < @ToNext ORDER BY TGL DESC", new { From = dFrom, ToNext = dToNext })).ToList();
+        var vouchers = (await conn.QueryAsync("SELECT * FROM VOUCHER_PAKAI WHERE TGL_PENUKARAN >= @From AND TGL_PENUKARAN < @ToNext ORDER BY TGL_PENUKARAN DESC", new { From = dFrom, ToNext = dToNext })).ToList();
+        var gifts = (await conn.QueryAsync("SELECT * FROM PELANGGAN_HADIAH WHERE TGL >= @From AND TGL < @ToNext ORDER BY TGL DESC", new { From = dFrom, ToNext = dToNext })).ToList();
+
+        var combined = new List<(DateTime Tgl, string Jenis, string NoTrans, string Pelanggan, string Ket, decimal Poin, decimal Nilai)>();
+
+        string ResolveCust(string kode) => !string.IsNullOrEmpty(kode) && custMap.TryGetValue(kode, out var nm) ? $"{nm} ({kode})" : (string.IsNullOrEmpty(kode) ? "Umum" : kode);
+
+        foreach (var p in points)
+        {
+            var tgl = ReadDynDate(p, "TGL") ?? dFrom;
+            var kd = ReadDynStr(p, "KODE_PELANGGAN");
+            combined.Add((tgl, "Tukar Poin", ReadDynStr(p, "NOTRANS"), ResolveCust(kd), ReadDynStr(p, "KETERANGAN"), ReadDynDec(p, "TOTAL_POIN"), ReadDynDec(p, "TOTAL_NILAI")));
+        }
+        foreach (var v in vouchers)
+        {
+            var tgl = ReadDynDate(v, "TGL_PENUKARAN", "TGL") ?? dFrom;
+            var kd = ReadDynStr(v, "KODE_PELANGGAN");
+            combined.Add((tgl, "Voucher", ReadDynStr(v, "NOTRANS"), ResolveCust(kd), ReadDynStr(v, "KODE_VOUCHER", "KETERANGAN"), 0m, ReadDynDec(v, "NILAI", "NOMINAL")));
+        }
+        foreach (var g in gifts)
+        {
+            var tgl = ReadDynDate(g, "TGL") ?? dFrom;
+            var kd = ReadDynStr(g, "KODE_PELANGGAN");
+            combined.Add((tgl, "Hadiah", ReadDynStr(g, "NOTRANS"), ResolveCust(kd), ReadDynStr(g, "KETERANGAN", "NAMA_HADIAH"), ReadDynDec(g, "POIN", "TOTAL_POIN"), ReadDynDec(g, "TOTAL", "TOTAL_NILAI")));
+        }
+
+        var filtered = combined
+            .Where(x => qFilter is null
+                || x.NoTrans.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                || x.Pelanggan.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                || x.Ket.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                || x.Jenis.Contains(qFilter, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(x => x.Tgl)
+            .ToList();
+
+        decimal totalNilai = filtered.Sum(x => x.Nilai);
+        decimal totalPoin = filtered.Sum(x => x.Poin);
+        int cntPoin = filtered.Count(x => x.Jenis == "Tukar Poin");
+        int cntVoucher = filtered.Count(x => x.Jenis == "Voucher");
+        int cntHadiah = filtered.Count(x => x.Jenis == "Hadiah");
+
+        var rows = filtered.Select(x => new Dictionary<string, object?>
+        {
+            ["TGL"] = x.Tgl.ToString("yyyy-MM-dd"),
+            ["JENIS"] = x.Jenis,
+            ["NOTRANS"] = string.IsNullOrEmpty(x.NoTrans) ? "-" : x.NoTrans,
+            ["PELANGGAN"] = x.Pelanggan,
+            ["KETERANGAN"] = string.IsNullOrEmpty(x.Ket) ? "-" : x.Ket,
+            ["POIN"] = x.Poin,
+            ["NILAI"] = x.Nilai
+        }).ToList();
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Penukaran Poin, Voucher & Hadiah",
+            Subtitle = $"Periode {dFrom:dd MMM yyyy} – {dTo:dd MMM yyyy}" + (qFilter is not null ? $" · Filter: \"{qFilter}\"" : ""),
+            Kpi1Title = "Total Penukaran",
+            Kpi1Value = Num(rows.Count),
+            Kpi1Sub = $"{cntPoin} poin · {cntVoucher} voucher · {cntHadiah} hadiah",
+            Kpi2Title = "Total Poin Ditukar",
+            Kpi2Value = Num(totalPoin),
+            Kpi2Sub = "Akumulasi poin member",
+            Kpi3Title = "Voucher Digunakan",
+            Kpi3Value = Num(cntVoucher),
+            Kpi3Sub = "Transaksi voucher",
+            Kpi4Title = "Total Nilai Benefit",
+            Kpi4Value = Rp(totalNilai),
+            Kpi4Sub = "Nilai rupiah penukaran",
+            Footnote = $"Kesimpulan: Terdapat {Num(rows.Count)} transaksi loyalitas ({cntPoin} tukar poin, {cntVoucher} voucher, {cntHadiah} hadiah) dengan total nilai {Rp(totalNilai)}."
+        };
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<ReportDataset> GetItemHistoryDatasetAsync(DateTime? from, DateTime? to, string? q = null, int limit = 200)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        limit = Math.Clamp(limit, 1, 500);
+        var qFilter = string.IsNullOrWhiteSpace(q) || q.Equals("ALL", StringComparison.OrdinalIgnoreCase) ? null : q.Trim();
+
+        var itemMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_BARANG) AS KODE, TRIM(NAMA_BARANG) AS NAMA FROM BARANG"))
+        {
+            string k = Convert.ToString(b.KODE)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(k)) itemMap[k] = Convert.ToString(b.NAMA)?.Trim() ?? k;
+        }
+
+        var raw = (await conn.QueryAsync($"SELECT FIRST {limit} * FROM KARTU_STOK ORDER BY TID DESC")).ToList();
+        var filtered = new List<Dictionary<string, object?>>();
+        decimal totMasuk = 0m, totKeluar = 0m;
+        var skuSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var r in raw)
+        {
+            string kode = ReadDynStr(r, "KODE_BARANG");
+            string nama = !string.IsNullOrEmpty(kode) && itemMap.TryGetValue(kode, out var nm) ? nm : ReadDynStr(r, "NAMA_BARANG");
+            if (string.IsNullOrEmpty(nama)) nama = kode;
+            string notrans = ReadDynStr(r, "NOTRANS");
+            string ket = ReadDynStr(r, "KETERANGAN", "JENIS", "SUMBER");
+            var tgl = ReadDynDate(r, "TGL_TRANS", "TGL");
+
+            if (from.HasValue && tgl.HasValue && tgl.Value.Date < from.Value.Date) continue;
+            if (to.HasValue && tgl.HasValue && tgl.Value.Date > to.Value.Date) continue;
+            if (qFilter is not null)
+            {
+                bool hit = kode.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                    || nama.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                    || notrans.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                    || ket.Contains(qFilter, StringComparison.OrdinalIgnoreCase);
+                if (!hit) continue;
+            }
+
+            decimal masuk = ReadDynDec(r, "MASUK");
+            decimal keluar = ReadDynDec(r, "KELUAR");
+            decimal saldo = ReadDynDec(r, "STOK_AKHIR", "SALDO");
+            totMasuk += masuk;
+            totKeluar += keluar;
+            if (!string.IsNullOrEmpty(kode)) skuSet.Add(kode);
+
+            filtered.Add(new Dictionary<string, object?>
+            {
+                ["TGL_TRANS"] = tgl?.ToString("yyyy-MM-dd") ?? "-",
+                ["NOTRANS"] = string.IsNullOrEmpty(notrans) ? "-" : notrans,
+                ["KODE_BARANG"] = kode,
+                ["NAMA_BARANG"] = nama,
+                ["KETERANGAN"] = string.IsNullOrEmpty(ket) ? "-" : ket,
+                ["MASUK"] = masuk,
+                ["KELUAR"] = keluar,
+                ["STOK_AKHIR"] = saldo
+            });
+        }
+
+        decimal net = totMasuk - totKeluar;
+        var meta = new ReportSummaryMeta
+        {
+            Total = filtered.Count,
+            Displayed = filtered.Count,
+            ReportTitle = "Histori Transaksi Barang (Kartu Stok)",
+            Subtitle = (qFilter is not null ? $"Filter: \"{qFilter}\" · " : "Semua Barang · ") + $"{Num(filtered.Count)} mutasi terbaru",
+            Kpi1Title = "Total Mutasi",
+            Kpi1Value = Num(filtered.Count),
+            Kpi1Sub = $"{Num(skuSet.Count)} SKU terlibat",
+            Kpi2Title = "Total Masuk",
+            Kpi2Value = Num(totMasuk),
+            Kpi2Sub = "Unit masuk gudang",
+            Kpi3Title = "Total Keluar",
+            Kpi3Value = Num(totKeluar),
+            Kpi3Sub = "Unit keluar / terjual",
+            Kpi4Title = "Selisih Bersih",
+            Kpi4Value = (net >= 0 ? "+" : "") + Num(net),
+            Kpi4Sub = "Masuk dikurangi keluar",
+            Footnote = $"Kesimpulan: Dari {Num(filtered.Count)} mutasi kartu stok, tercatat {Num(totMasuk)} unit masuk dan {Num(totKeluar)} unit keluar (net {(net >= 0 ? "+" : "")}{Num(net)} unit)."
+        };
+        return new ReportDataset(filtered, meta);
+    }
+
+    public async Task<ReportDataset> GetServiceOrdersDatasetAsync(DateTime? from, DateTime? to, string? q = null)
+    {
+        var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
+        var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var raw = (await conn.QueryAsync("""
+            SELECT * FROM TRANS_SERVICE
+            WHERE TGL_TERIMA >= @From AND TGL_TERIMA < @ToNext
+            ORDER BY TGL_TERIMA DESC, TID DESC
+            """, new { From = dFrom, ToNext = dToNext })).ToList();
+
+        var rows = new List<Dictionary<string, object?>>();
+        decimal totalBiaya = 0m, totalBayar = 0m;
+        int selesaiCnt = 0;
+
+        foreach (var r in raw)
+        {
+            string notrans = ReadDynStr(r, "NOTRANS");
+            string pel = ReadDynStr(r, "NAMA_PELANGGAN", "KODE_PELANGGAN");
+            if (string.IsNullOrEmpty(pel)) pel = "Pelanggan Umum";
+            string perangkat = ReadDynStr(r, "NAMA_BARANG", "PERANGKAT", "KELUHAN", "KETERANGAN");
+            if (string.IsNullOrEmpty(perangkat)) perangkat = "-";
+            string status = ReadDynStr(r, "STATUS");
+            if (string.IsNullOrEmpty(status)) status = "Proses";
+
+            if (qFilter is not null)
+            {
+                bool hit = notrans.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                    || pel.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                    || perangkat.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                    || status.Contains(qFilter, StringComparison.OrdinalIgnoreCase);
+                if (!hit) continue;
+            }
+
+            decimal biaya = ReadDynDec(r, "TOTAL", "TOTAL_BIAYA", "JMLBAYAR");
+            decimal bayar = ReadDynDec(r, "JMLBAYAR", "BAYAR", "DP");
+            if (biaya <= 0 && bayar > 0) biaya = bayar;
+            totalBiaya += biaya;
+            totalBayar += bayar;
+            if (status.Contains("SELESAI", StringComparison.OrdinalIgnoreCase) || status.Contains("AMBIL", StringComparison.OrdinalIgnoreCase))
+                selesaiCnt++;
+
+            var tgl = ReadDynDate(r, "TGL_TERIMA");
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["TGL_TERIMA"] = tgl?.ToString("yyyy-MM-dd") ?? "-",
+                ["NOTRANS"] = notrans,
+                ["PELANGGAN"] = pel,
+                ["PERANGKAT"] = perangkat,
+                ["STATUS"] = status,
+                ["TOTAL_BIAYA"] = biaya
+            });
+        }
+
+        decimal sisa = Math.Max(0m, totalBiaya - totalBayar);
+        decimal pctSelesai = rows.Count > 0 ? Math.Round((decimal)selesaiCnt / rows.Count * 100m, 1) : 0m;
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Laporan Jasa / Service",
+            Subtitle = $"Periode {dFrom:dd MMM yyyy} – {dTo:dd MMM yyyy}" + (qFilter is not null ? $" · Filter: \"{qFilter}\"" : ""),
+            Kpi1Title = "Total Order Service",
+            Kpi1Value = Num(rows.Count),
+            Kpi1Sub = $"{Num(selesaiCnt)} selesai ({Pct(pctSelesai)})",
+            Kpi2Title = "Total Nilai Jasa",
+            Kpi2Value = Rp(totalBiaya),
+            Kpi2Sub = "Akumulasi tagihan service",
+            Kpi3Title = "Sudah Dibayar",
+            Kpi3Value = Rp(totalBayar),
+            Kpi3Sub = "DP & pelunasan diterima",
+            Kpi4Title = "Sisa Tagihan",
+            Kpi4Value = Rp(sisa),
+            Kpi4Sub = "Belum lunas / proses",
+            Footnote = $"Kesimpulan: {Num(selesaiCnt)} dari {Num(rows.Count)} order service telah selesai ({Pct(pctSelesai)}) dengan sisa tagihan belum lunas sebesar {Rp(sisa)}."
+        };
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<ReportDataset> GetExpiringDatasetAsync(int days = 30, string? divisi = null, string? kelompok = null, string? q = null)
+    {
+        days = Math.Clamp(days, 1, 365);
+        var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var master = await LoadMasterLookupsAsync(conn);
+        var cutoff = DateTime.Today.AddDays(days);
+        var raw = (await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
+                   TRIM(NAMA_BARANG) AS NAMA_BARANG,
+                   COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
+                   COALESCE(HRG_BELI, 0) AS HRG_BELI,
+                   "EXP" AS EXP_DATE
+            FROM BARANG
+            WHERE COALESCE(AKTIF, 1) = 1 AND "EXP" IS NOT NULL AND "EXP" <= @Cutoff
+            ORDER BY "EXP" ASC
+            """, new { Cutoff = cutoff })).ToList();
+
+        var rows = new List<Dictionary<string, object?>>();
+        int alreadyExpired = 0, soonExpired = 0;
+        decimal totalStok = 0m, totalRisiko = 0m;
+
+        foreach (var r in raw)
+        {
+            if (r.EXP_DATE is null || r.EXP_DATE is DBNull) continue;
+            string kode = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
+            string nama = Convert.ToString(r.KODE_BARANG) is not null ? (Convert.ToString(r.NAMA_BARANG)?.Trim() ?? kode) : kode;
+
+            if (master.BarangMap.TryGetValue(kode, out var bm))
+            {
+                if (!MasterLookupCache.MatchesDivisi(bm.DivisiKode, divisi)) continue;
+                if (!MasterLookupCache.MatchesKelompok(bm.KelompokKode, kelompok)) continue;
+            }
+            if (qFilter is not null && !kode.Contains(qFilter, StringComparison.OrdinalIgnoreCase) && !nama.Contains(qFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            DateTime expDate = Convert.ToDateTime(r.EXP_DATE);
+            int sisaHari = (expDate.Date - DateTime.Today).Days;
+            decimal stok = Convert.ToDecimal(r.STOK_AKHIR);
+            decimal hrgBeli = Convert.ToDecimal(r.HRG_BELI);
+            decimal nilaiRisiko = Math.Max(0m, stok) * hrgBeli;
+
+            if (sisaHari < 0) alreadyExpired++; else soonExpired++;
+            totalStok += stok;
+            totalRisiko += nilaiRisiko;
+
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["KODE_BARANG"] = kode,
+                ["NAMA_BARANG"] = nama,
+                ["TGL_EXP"] = expDate.ToString("yyyy-MM-dd"),
+                ["SISA_HARI"] = sisaHari < 0 ? $"Lewat {Math.Abs(sisaHari)} hr" : $"{sisaHari} hr",
+                ["STOK_AKHIR"] = stok,
+                ["NILAI_RISIKO"] = nilaiRisiko
+            });
+        }
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = $"Barang Akan Expired (<= {days} Hari)",
+            Subtitle = $"{BuildScopeLabel(master, divisi, kelompok)} · Batas kedaluwarsa {cutoff:dd MMM yyyy}",
+            Kpi1Title = "Total SKU Terdampak",
+            Kpi1Value = Num(rows.Count),
+            Kpi1Sub = $"{Num(totalStok)} unit fisik",
+            Kpi2Title = "Sudah Expired",
+            Kpi2Value = Num(alreadyExpired),
+            Kpi2Sub = "Segera tarik dari rak",
+            Kpi3Title = "Mendekati Expired",
+            Kpi3Value = Num(soonExpired),
+            Kpi3Sub = $"Dalam {days} hari ke depan",
+            Kpi4Title = "Nilai Modal Berisiko",
+            Kpi4Value = Rp(totalRisiko),
+            Kpi4Sub = "Stok × Harga Beli",
+            Footnote = $"Kesimpulan: Terdapat {Num(alreadyExpired)} SKU sudah kedaluwarsa dan {Num(soonExpired)} SKU akan kedaluwarsa dalam {days} hari, dengan total potensi risiko modal {Rp(totalRisiko)}."
+        };
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<ReportDataset> GetForecastDatasetAsync(int lookbackDays = 30, int leadTimeDays = 7, string? divisi = null, string? kelompok = null, string? q = null)
+    {
+        lookbackDays = Math.Clamp(lookbackDays, 1, 365);
+        var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var since = DateTime.Today.AddDays(-lookbackDays);
+        var master = await LoadMasterLookupsAsync(conn);
+
+        var soldRows = await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
+                   COALESCE(SUM(QTY), 0) AS TOTAL_QTY
+            FROM TRANS_JUAL_DETIL
+            WHERE TGL_JUAL >= @Since AND COALESCE(TJUAL, 1) = 1
+            GROUP BY 1
+            """, new { Since = since });
+
+        var soldMap = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sr in soldRows)
+        {
+            string k = Convert.ToString(sr.KODE_BARANG)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(k)) soldMap[k] = Convert.ToDecimal(sr.TOTAL_QTY);
+        }
+
+        var items = new List<(string Kode, string Nama, decimal Stok, decimal Min, decimal AvgDaily, decimal? EstDays, decimal SaranOrder, decimal EstBiaya)>();
+        foreach (var b in master.ActiveItems(divisi, kelompok))
+        {
+            if (qFilter is not null && !b.Kode.Contains(qFilter, StringComparison.OrdinalIgnoreCase) && !b.Nama.Contains(qFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            soldMap.TryGetValue(b.Kode, out decimal soldQty);
+            decimal avgDaily = Math.Round(soldQty / lookbackDays, 2);
+            decimal? estDaysLeft = avgDaily > 0 ? Math.Round(b.StokAkhir / avgDaily, 1) : null;
+            decimal targetStock = b.StokMaks > 0 ? b.StokMaks : Math.Max(b.StokMin * 2, avgDaily * (leadTimeDays + 14));
+            decimal saranOrder = (b.StokAkhir <= b.StokMin || (estDaysLeft.HasValue && estDaysLeft.Value <= leadTimeDays))
+                ? Math.Max(0, Math.Ceiling(targetStock - b.StokAkhir))
+                : 0m;
+
+            if (saranOrder > 0 || soldQty > 0 || b.StokAkhir <= b.StokMin)
+                items.Add((b.Kode, b.Nama, b.StokAkhir, b.StokMin, avgDaily, estDaysLeft, saranOrder, saranOrder * b.HrgBeli));
+        }
+
+        var ordered = items
+            .OrderByDescending(x => x.SaranOrder > 0)
+            .ThenBy(x => x.EstDays ?? 9999m)
+            .ThenByDescending(x => x.SaranOrder)
+            .ToList();
+
+        int needReorder = ordered.Count(x => x.SaranOrder > 0);
+        decimal totSaran = ordered.Sum(x => x.SaranOrder);
+        decimal totBiaya = ordered.Sum(x => x.EstBiaya);
+        decimal totStok = ordered.Sum(x => x.Stok);
+
+        var rows = ordered.Select(x => new Dictionary<string, object?>
+        {
+            ["KODE_BARANG"] = x.Kode,
+            ["NAMA_BARANG"] = x.Nama,
+            ["STOK_AKHIR"] = x.Stok,
+            ["STOK_MIN"] = x.Min,
+            ["AVG_DAILY_SALES"] = x.AvgDaily,
+            ["EST_HARI_HABIS"] = x.EstDays.HasValue ? $"{x.EstDays.Value.ToString("N1", IdCulture)} hr" : "-",
+            ["SUGGESTED_ORDER_QTY"] = x.SaranOrder,
+            ["EST_BIAYA"] = x.EstBiaya
+        }).ToList();
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Forecast & Reorder Stok",
+            Subtitle = $"{BuildScopeLabel(master, divisi, kelompok)} · Analisis {lookbackDays} hari terakhir (Lead Time {leadTimeDays} hari)",
+            Kpi1Title = "Item Dianalisis",
+            Kpi1Value = Num(ordered.Count),
+            Kpi1Sub = "SKU aktif bergerak/kritis",
+            Kpi2Title = "Perlu Reorder Segera",
+            Kpi2Value = Num(needReorder),
+            Kpi2Sub = "Stok <= Min atau habis <= 7 hr",
+            Kpi3Title = "Total Saran Order",
+            Kpi3Value = Num(totSaran),
+            Kpi3Sub = "Total unit disarankan",
+            Kpi4Title = "Est. Biaya Order",
+            Kpi4Value = Rp(totBiaya),
+            Kpi4Sub = "Berdasarkan HRG_BELI terakhir",
+            Footnote = $"Kesimpulan: Sebanyak {Num(needReorder)} SKU perlu segera di-reorder dengan total {Num(totSaran)} unit (estimasi anggaran belanja {Rp(totBiaya)})."
+        };
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<ReportDataset> GetConsignmentSalesDatasetAsync(DateTime? from = null, DateTime? to = null, string? supplier = null, string? q = null)
+    {
+        var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
+        var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        var supFilter = string.IsNullOrWhiteSpace(supplier) ? null : supplier.Trim();
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        string sqlSup = supFilter is not null ? " AND UPPER(TRIM(COALESCE(b.PEMASOK, ''))) = UPPER(@Sup)" : string.Empty;
+        var items = (await conn.QueryAsync<dynamic>($"""
+            SELECT TRIM(b.KODE_BARANG) AS KODE_BARANG,
+                   TRIM(b.NAMA_BARANG) AS NAMA_BARANG,
+                   TRIM(COALESCE(b.PEMASOK, '')) AS KODE_PEMASOK,
+                   TRIM(COALESCE(p.NAMA_PEMASOK, '')) AS NAMA_PEMASOK,
+                   COALESCE(b.STOK_AKHIR, 0) AS STOK_AKHIR,
+                   COALESCE(b.HRG_BELI, 0) AS HRG_BELI,
+                   COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL
+            FROM BARANG b
+            LEFT JOIN PEMASOK p ON TRIM(p.KODE_PEMASOK) = TRIM(b.PEMASOK)
+            WHERE COALESCE(b.KONSINYASI, 0) = 1{sqlSup}
+            ORDER BY p.NAMA_PEMASOK, b.NAMA_BARANG
+            """, new { Sup = supFilter })).ToList();
+
+        var soldMap = new Dictionary<string, (decimal Qty, decimal Nilai)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sr in await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
+                   COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1 THEN COALESCE(QTY, 0) ELSE -COALESCE(QTY, 0) END), 0) AS QTY_NET,
+                   COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1 THEN (COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0) - COALESCE(DISKON, 0)) ELSE -(COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0) - COALESCE(DISKON, 0)) END), 0) AS NILAI_NET
+            FROM TRANS_JUAL_DETIL
+            WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
+            GROUP BY 1
+            """, new { From = dFrom, ToNext = dToNext }))
+        {
+            string kb = Convert.ToString(sr.KODE_BARANG)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(kb))
+                soldMap[kb] = (Convert.ToDecimal(sr.QTY_NET), Convert.ToDecimal(sr.NILAI_NET));
+        }
+
+        string paidSupFilter = supFilter is not null ? " AND UPPER(TRIM(COALESCE(NOINVOICE, ''))) = UPPER(@Sup)" : string.Empty;
+        var totalPaid = await conn.ExecuteScalarAsync<decimal>($"""
+            SELECT COALESCE(SUM(COALESCE(KAS_KELUAR, 0)), 0)
+            FROM PETTY_CASH
+            WHERE UPPER(TRIM(COALESCE(JENIS_BIAYA, ''))) = 'KONSINYASI'
+              AND TGL >= @From AND TGL < @ToNext{paidSupFilter}
+            """, new { From = dFrom, ToNext = dToNext, Sup = supFilter });
+
+        var rows = new List<Dictionary<string, object?>>();
+        decimal totQty = 0m, totOmzet = 0m, totHak = 0m;
+        foreach (var it in items)
+        {
+            string kd = Convert.ToString(it.KODE_BARANG)?.Trim() ?? string.Empty;
+            string nm = Convert.ToString(it.NAMA_BARANG)?.Trim() ?? kd;
+            string kp = Convert.ToString(it.KODE_PEMASOK)?.Trim() ?? string.Empty;
+            string np = Convert.ToString(it.NAMA_PEMASOK)?.Trim() ?? kp;
+            if (qFilter is not null &&
+                !kd.Contains(qFilter, StringComparison.OrdinalIgnoreCase) &&
+                !nm.Contains(qFilter, StringComparison.OrdinalIgnoreCase) &&
+                !np.Contains(qFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            decimal stok = Convert.ToDecimal(it.STOK_AKHIR);
+            decimal hrgBeli = Convert.ToDecimal(it.HRG_BELI);
+            soldMap.TryGetValue(kd, out var sold);
+            decimal hak = Math.Max(0m, sold.Qty) * hrgBeli;
+
+            totQty += sold.Qty;
+            totOmzet += sold.Nilai;
+            totHak += hak;
+
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["KODE_BARANG"] = kd,
+                ["NAMA_BARANG"] = nm,
+                ["KODE_PEMASOK"] = kp,
+                ["NAMA_PEMASOK"] = string.IsNullOrWhiteSpace(np) ? "-" : np,
+                ["STOK_AKHIR"] = stok,
+                ["QTY_TERJUAL"] = sold.Qty,
+                ["NILAI_TERJUAL"] = sold.Nilai,
+                ["HRG_BELI"] = hrgBeli,
+                ["HAK_PEMASOK"] = hak
+            });
+        }
+
+        decimal sisa = Math.Max(0m, totHak - totalPaid);
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Laporan Penjualan & Settlement Konsinyasi",
+            Subtitle = $"{(supFilter is null ? "Semua Pemasok" : $"Pemasok: {supFilter}")} · Periode {FormatRange(dFrom, dTo)}",
+            Kpi1Title = "Total Qty Terjual",
+            Kpi1Value = Num(totQty),
+            Kpi1Sub = $"{Num(rows.Count)} SKU konsinyasi",
+            Kpi2Title = "Omzet Konsinyasi",
+            Kpi2Value = Rp(totOmzet),
+            Kpi2Sub = "Penjualan bersih periode",
+            Kpi3Title = "Hak Pemasok (Modal)",
+            Kpi3Value = Rp(totHak),
+            Kpi3Sub = "Qty terjual × HRG_BELI",
+            Kpi4Title = "Sudah Dibayar / Sisa",
+            Kpi4Value = Rp(sisa),
+            Kpi4Sub = $"Dibayar: {Rp(totalPaid)}",
+            Footnote = $"Kesimpulan: Dari total hak pemasok {Rp(totHak)}, telah dibayarkan {Rp(totalPaid)} melalui Petty Cash (Konsinyasi) sehingga sisa yang belum diselesaikan sebesar {Rp(sisa)}."
+        };
+        return new ReportDataset(rows, meta);
+    }
 }

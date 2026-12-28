@@ -796,3 +796,34 @@ public sealed class ConsignmentSettleRequest
     public string KelompokKas { get; set; } = "Kantor";
     public string? Keterangan { get; set; }
 }
+
+public sealed class ConsignmentReceiveItemRequest
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public decimal Qty { get; set; }
+    public decimal HargaBeli { get; set; }
+    public decimal? HargaJual { get; set; }
+}
+
+public sealed class ConsignmentReceiveRequest
+{
+    public string KodePemasok { get; set; } = string.Empty;
+    public string? KodeGudang { get; set; }
+    public string? Keterangan { get; set; }
+    public bool UpdateHarga { get; set; } = true;
+    public List<ConsignmentReceiveItemRequest> Items { get; set; } = new();
+}
+
+public sealed class ConsignmentReturnItemRequest
+{
+    public string KodeBarang { get; set; } = string.Empty;
+    public decimal Qty { get; set; }
+}
+
+public sealed class ConsignmentReturnRequest
+{
+    public string KodePemasok { get; set; } = string.Empty;
+    public string? KodeGudang { get; set; }
+    public string? Keterangan { get; set; }
+    public List<ConsignmentReturnItemRequest> Items { get; set; } = new();
+}

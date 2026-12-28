@@ -73,6 +73,7 @@ public partial class Program
         builder.Services.AddSingleton<ApiSelfUpdaterService>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ApiSelfUpdaterService>());
         builder.Services.AddSingleton<ExtendedSettingsStore>();
+        builder.Services.AddSingleton<CompanyProfileService>();
         builder.Services.AddSingleton<AiConfigService>();
         builder.Services.AddHttpClient();
         builder.Services.AddScoped<AuthService>();

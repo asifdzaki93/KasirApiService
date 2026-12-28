@@ -293,67 +293,124 @@ public sealed class PurchasingInventoryController : ControllerBase
         return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items, Installments = installments }));
     }
 
+    private static string DynStr(object? row, params string[] keys)
+    {
+        if (row is IDictionary<string, object> dict)
+        {
+            foreach (var k in keys)
+            {
+                if (dict.TryGetValue(k, out var val) && val is not null && val is not DBNull)
+                {
+                    var s = Convert.ToString(val)?.Trim();
+                    if (!string.IsNullOrEmpty(s)) return s;
+                }
+            }
+        }
+        return string.Empty;
+    }
+
+    private static decimal DynDec(object? row, params string[] keys)
+    {
+        if (row is IDictionary<string, object> dict)
+        {
+            foreach (var k in keys)
+            {
+                if (dict.TryGetValue(k, out var val) && val is not null && val is not DBNull)
+                {
+                    try { return Convert.ToDecimal(val); } catch { }
+                }
+            }
+        }
+        return 0m;
+    }
+
+    private static DateTime? DynDate(object? row, params string[] keys)
+    {
+        if (row is IDictionary<string, object> dict)
+        {
+            foreach (var k in keys)
+            {
+                if (dict.TryGetValue(k, out var val) && val is not null && val is not DBNull)
+                {
+                    if (val is DateTime dt) return dt;
+                    if (DateTime.TryParse(Convert.ToString(val), out var parsed)) return parsed;
+                }
+            }
+        }
+        return null;
+    }
+
     [HttpGet("purchasing/receipts/{notrans}/pdf")]
-    public async Task<IActionResult> GetPurchasePdf(string notrans)
+    public async Task<IActionResult> GetPurchasePdf(
+        string notrans,
+        [FromServices] CompanyProfileService profileSvc)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var seting = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 NAMA_PERUSAHAAN, ALAMAT, KOTA, TELP FROM SETING");
+        var company = await profileSvc.LoadCompanyProfileAsync(conn);
         var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
-            "SELECT FIRST 1 * FROM TRANS_BELI WHERE TRIM(NOTRANS) = @N", new { N = notrans.Trim() });
+            "SELECT FIRST 1 * FROM TRANS_BELI WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)", new { N = notrans.Trim() });
         if (header is null) return NotFound(ApiResponse<object>.Fail("Transaksi pembelian tidak ditemukan."));
-        var items = (await conn.QueryAsync("SELECT * FROM TRANS_BELI_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN", new { N = notrans.Trim() })).ToList();
+        var items = (await conn.QueryAsync("SELECT * FROM TRANS_BELI_DETIL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) ORDER BY URUTAN", new { N = notrans.Trim() })).ToList();
+
+        var itemMap = new Dictionary<string, (string Nama, string Satuan)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_BARANG) AS KODE, TRIM(NAMA_BARANG) AS NAMA, TRIM(SATUAN) AS SATUAN FROM BARANG"))
+        {
+            string k = Convert.ToString(b.KODE)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(k))
+                itemMap[k] = (Convert.ToString(b.NAMA)?.Trim() ?? k, Convert.ToString(b.SATUAN)?.Trim() ?? string.Empty);
+        }
+
+        var supMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var s in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_PEMASOK) AS KODE, TRIM(NAMA_PEMASOK) AS NAMA FROM PEMASOK"))
+        {
+            string k = Convert.ToString(s.KODE)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(k))
+                supMap[k] = Convert.ToString(s.NAMA)?.Trim() ?? k;
+        }
 
         var id = CultureInfo.GetCultureInfo("id-ID");
-        string store = Convert.ToString(seting?.NAMA_PERUSAHAAN)?.Trim() ?? "TOKO";
-        string alamat = $"{Convert.ToString(seting?.ALAMAT)?.Trim()} {Convert.ToString(seting?.KOTA)?.Trim()}".Trim();
-        string telp = Convert.ToString(seting?.TELP)?.Trim() ?? "";
-        string no = Convert.ToString(header.NOTRANS)?.Trim() ?? notrans.Trim();
-        string noref = Convert.ToString(header.NOREF)?.Trim() ?? "";
-        int stBeli = header.STATUS_BELI is null or DBNull ? 1 : Convert.ToInt32(header.STATUS_BELI);
+        string no = DynStr(header, "NOTRANS");
+        if (string.IsNullOrEmpty(no)) no = notrans.Trim();
+        string noref = DynStr(header, "NOREF");
+        int stBeli = (int)DynDec(header, "STATUS_BELI");
+        if (header is IDictionary<string, object> hd && !hd.ContainsKey("STATUS_BELI")) stBeli = 1;
         string title = !string.IsNullOrWhiteSpace(noref) ? "BUKTI RETUR PEMBELIAN" : (stBeli == 0 ? "PURCHASE ORDER (PO)" : "PENERIMAAN BARANG (GRN)");
-        string tgl = header.TGL_TRANS is null or DBNull ? "-" : Convert.ToDateTime(header.TGL_TRANS).ToString("dd MMM yyyy", id);
-        string sup = $"{Convert.ToString(header.KODE_PEMASOK)?.Trim()} - {Convert.ToString(header.NAMA_PEMASOK)?.Trim()}".Trim(' ', '-');
-        string faktur = Convert.ToString(header.NOFAKTUR)?.Trim() ?? "-";
-        string cb = Convert.ToString(header.CARA_BAYAR)?.Trim() ?? "Tunai";
-        decimal pot = header.POTONGAN is null or DBNull ? 0m : Convert.ToDecimal(header.POTONGAN);
-        decimal biaya = header.BIAYA_LAIN is null or DBNull ? 0m : Convert.ToDecimal(header.BIAYA_LAIN);
-        decimal sumItems = items.Sum(x => x.SUBTOTAL is null or DBNull ? 0m : Convert.ToDecimal(x.SUBTOTAL));
+        DateTime? tglDt = DynDate((object?)header, "TGL_TRANS");
+        string tgl = tglDt.HasValue ? tglDt.Value.ToString("dd MMM yyyy", id) : "-";
+        string kdSup = DynStr(header, "KODE_PEMASOK");
+        string nmSup = DynStr(header, "NAMA_PEMASOK");
+        if (string.IsNullOrEmpty(nmSup) && !string.IsNullOrEmpty(kdSup) && supMap.TryGetValue(kdSup, out var foundSup))
+            nmSup = foundSup;
+        string sup = $"{kdSup} - {nmSup}".Trim(' ', '-');
+        if (string.IsNullOrEmpty(sup)) sup = "-";
+        string faktur = DynStr(header, "NOFAKTUR");
+        if (string.IsNullOrEmpty(faktur)) faktur = "-";
+        string cb = DynStr(header, "CARA_BAYAR");
+        if (string.IsNullOrEmpty(cb)) cb = "Tunai";
+        decimal pot = DynDec(header, "POTONGAN", "DISKON");
+        decimal biaya = DynDec(header, "BIAYA_LAIN", "BIAYA");
+        decimal sumItems = items.Sum(x =>
+        {
+            decimal q = DynDec(x, "QTY");
+            decimal h = DynDec(x, "HRG_BELI");
+            decimal s = DynDec(x, "SUBTOTAL", "TOTAL");
+            return s > 0m ? s : q * h;
+        });
         decimal grandTotal = Math.Max(0, sumItems - pot + biaya);
+        string printedBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "Admin";
 
-        QuestPDF.Settings.License = LicenseType.Community;
+        KasirApiService.Core.Reports.PdfDocumentStyles.EnsureLicenseConfigured();
         var doc = Document.Create(c =>
         {
             c.Page(p =>
             {
                 p.Size(PageSizes.A4);
-                p.Margin(14, Unit.Millimetre);
-                p.DefaultTextStyle(t => t.FontSize(9).FontColor(Colors.Black));
-                p.Header().Column(col =>
-                {
-                    col.Item().Row(r =>
-                    {
-                        r.RelativeItem().Column(l =>
-                        {
-                            l.Item().Text(store).FontSize(14).Bold();
-                            if (!string.IsNullOrEmpty(alamat)) l.Item().Text(alamat).FontSize(8).FontColor(Colors.Grey.Darken2);
-                            if (!string.IsNullOrEmpty(telp)) l.Item().Text($"Telp: {telp}").FontSize(8).FontColor(Colors.Grey.Darken2);
-                        });
-                        r.ConstantItem(210).AlignRight().Column(rr =>
-                        {
-                            rr.Item().AlignRight().Text(title).FontSize(12).Bold();
-                            rr.Item().AlignRight().Text($"No: {no}").Bold();
-                            rr.Item().AlignRight().Text($"Tanggal: {tgl}");
-                        });
-                    });
-                    col.Item().PaddingVertical(6).LineHorizontal(1).LineColor(Colors.Grey.Medium);
-                    col.Item().Row(r =>
-                    {
-                        r.RelativeItem().Text($"Pemasok: {sup}");
-                        r.ConstantItem(180).AlignRight().Text($"No. Faktur: {faktur} · {cb}");
-                    });
-                    col.Item().PaddingBottom(6);
-                });
+                p.Margin(24);
+                p.DefaultTextStyle(t => t.FontFamily("Arial").FontSize(8.2f).FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextDark));
+                p.Header().Element(h =>
+                    KasirApiService.Core.Reports.PdfDocumentStyles.ComposeHeader(
+                        h, company, title, $"No. {no} · Tgl {tgl}", $"Pemasok: {sup} · Faktur: {faktur} ({cb})"));
                 p.Content().Column(col =>
                 {
                     col.Item().Table(t =>
@@ -372,8 +429,8 @@ public sealed class PurchasingInventoryController : ControllerBase
                         {
                             static void Th(IContainer x, string s, bool right = false)
                             {
-                                var e = x.Background(Colors.Grey.Lighten3).Padding(4);
-                                (right ? e.AlignRight() : e).Text(s).Bold().FontSize(8);
+                                var e = x.Background(KasirApiService.Core.Reports.PdfDocumentStyles.PrimaryColor).Padding(4.5f);
+                                (right ? e.AlignRight() : e).Text(s).Bold().FontSize(7.5f).FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.White);
                             }
                             Th(h.Cell(), "No"); Th(h.Cell(), "PLU"); Th(h.Cell(), "Nama Barang");
                             Th(h.Cell(), "Satuan"); Th(h.Cell(), "Qty", true); Th(h.Cell(), "Hrg Beli", true); Th(h.Cell(), "Subtotal", true);
@@ -382,12 +439,18 @@ public sealed class PurchasingInventoryController : ControllerBase
                         foreach (var it in items)
                         {
                             var bg = idx % 2 == 0 ? Colors.Grey.Lighten5 : Colors.White;
-                            decimal qty = it.QTY is null or DBNull ? 0m : Convert.ToDecimal(it.QTY);
-                            decimal hrg = it.HRG_BELI is null or DBNull ? 0m : Convert.ToDecimal(it.HRG_BELI);
-                            decimal sub = it.SUBTOTAL is null or DBNull ? qty * hrg : Convert.ToDecimal(it.SUBTOTAL);
-                            string kdBrg = Convert.ToString(it.KODE_BARANG)?.Trim() ?? "";
-                            string nmBrg = Convert.ToString(it.NAMA_BARANG)?.Trim() ?? "";
-                            string satBrg = Convert.ToString(it.SATUAN_BELI ?? it.SATUAN)?.Trim() ?? "";
+                            decimal qty = DynDec(it, "QTY");
+                            decimal hrg = DynDec(it, "HRG_BELI");
+                            decimal sub = DynDec(it, "SUBTOTAL", "TOTAL");
+                            if (sub <= 0m) sub = qty * hrg;
+                            string kdBrg = DynStr(it, "KODE_BARANG");
+                            string nmBrg = DynStr(it, "NAMA_BARANG");
+                            string satBrg = DynStr(it, "SATUAN_BELI", "SATUAN");
+                            if (itemMap.TryGetValue(kdBrg, out var bm))
+                            {
+                                if (string.IsNullOrEmpty(nmBrg)) nmBrg = bm.Nama;
+                                if (string.IsNullOrEmpty(satBrg)) satBrg = bm.Satuan;
+                            }
                             t.Cell().Background(bg).Padding(3).Text($"{idx++}").FontSize(8);
                             t.Cell().Background(bg).Padding(3).Text(kdBrg).FontSize(8);
                             t.Cell().Background(bg).Padding(3).Text(nmBrg).FontSize(8);
@@ -411,7 +474,7 @@ public sealed class PurchasingInventoryController : ControllerBase
                         sig.RelativeItem().AlignCenter().Text("Penerima Gudang\n\n\n( ____________ )");
                     });
                 });
-                p.Footer().AlignRight().Text(x => { x.Span("Halaman "); x.CurrentPageNumber(); x.Span(" / "); x.TotalPages(); });
+                p.Footer().Element(f => KasirApiService.Core.Reports.PdfDocumentStyles.ComposeFooter(f, printedBy, DateTime.Now));
             });
         });
 
@@ -511,14 +574,18 @@ public sealed class PurchasingInventoryController : ControllerBase
         await conn.OpenAsync();
         var clauses = new List<string>();
         if (!string.IsNullOrWhiteSpace(supplier))
-            clauses.Add("UPPER(TRIM(COALESCE(KODE_PEMASOK, ''))) = UPPER(@Sup)");
+            clauses.Add("UPPER(TRIM(COALESCE(h.KODE_PEMASOK, ''))) = UPPER(@Sup)");
         var st = string.IsNullOrWhiteSpace(status) ? "unpaid" : status.Trim().ToLowerInvariant();
-        if (st == "unpaid") clauses.Add("COALESCE(JML_SALDO, 0) > 0");
-        else if (st == "paid") clauses.Add("COALESCE(JML_SALDO, 0) = 0");
+        if (st == "unpaid") clauses.Add("COALESCE(h.JML_SALDO, 0) > 0");
+        else if (st == "paid") clauses.Add("COALESCE(h.JML_SALDO, 0) = 0");
         var where = clauses.Count > 0 ? $"WHERE {string.Join(" AND ", clauses)}" : "";
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync(
-            $"SELECT * FROM VIEW_HUTANG {where} ORDER BY TGL_TRANS DESC",
-            new { Sup = supplier?.Trim() })));
+        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync($"""
+            SELECT h.*, b.TGL_TRANS, b.TGL_JTH_TEMPO
+            FROM VIEW_HUTANG h
+            LEFT JOIN TRANS_BELI b ON TRIM(b.NOTRANS) = TRIM(h.NOTRANS)
+            {where}
+            ORDER BY b.TGL_TRANS DESC, h.NOTRANS DESC
+            """, new { Sup = supplier?.Trim() })));
     }
 
     [HttpGet("purchasing/payables/by-supplier/{kodePemasok}")]
@@ -665,14 +732,25 @@ public sealed class PurchasingInventoryController : ControllerBase
 
     [HttpGet("purchasing/consignments")]
     [RequireMenu("MN0036")]
-    public async Task<IActionResult> GetConsignmentItems([FromQuery] string? supplier = null)
+    public async Task<IActionResult> GetConsignmentItems(
+        [FromQuery] string? supplier = null,
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null)
     {
+        var dTo = (to ?? DateTime.Today).Date;
+        var dFrom = (from ?? dTo.AddDays(-29)).Date;
+        if (dTo < dFrom) (dFrom, dTo) = (dTo, dFrom);
+        var dToNext = dTo.AddDays(1);
+
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         bool hasSup = !string.IsNullOrWhiteSpace(supplier);
+        string supTrim = hasSup ? supplier!.Trim() : string.Empty;
         string supFilter = hasSup ? " AND UPPER(TRIM(COALESCE(b.PEMASOK, ''))) = UPPER(@Sup)" : string.Empty;
+
         var sql = $"""
             SELECT TRIM(b.KODE_BARANG) AS KODE_BARANG, TRIM(b.NAMA_BARANG) AS NAMA_BARANG,
+                   TRIM(COALESCE(b.SATUAN, 'PCS')) AS SATUAN,
                    TRIM(COALESCE(b.PEMASOK, '')) AS KODE_PEMASOK,
                    TRIM(COALESCE(p.NAMA_PEMASOK, '')) AS NAMA_PEMASOK,
                    COALESCE(b.STOK_MASUK, 0) AS STOK_MASUK, COALESCE(b.STOK_KELUAR, 0) AS STOK_KELUAR,
@@ -683,10 +761,274 @@ public sealed class PurchasingInventoryController : ControllerBase
             WHERE COALESCE(b.KONSINYASI, 0) = 1{supFilter}
             ORDER BY b.NAMA_BARANG
             """;
-        var rows = hasSup
-            ? await conn.QueryAsync(sql, new { Sup = supplier!.Trim() })
-            : await conn.QueryAsync(sql);
+        var baseRows = (hasSup
+            ? await conn.QueryAsync<dynamic>(sql, new { Sup = supTrim })
+            : await conn.QueryAsync<dynamic>(sql)).ToList();
+
+        var soldMap = new Dictionary<string, (decimal Qty, decimal Nilai)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sr in await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
+                   COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1 THEN COALESCE(QTY, 0) ELSE -COALESCE(QTY, 0) END), 0) AS QTY_NET,
+                   COALESCE(SUM(CASE WHEN COALESCE(TJUAL, 1) = 1 THEN (COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0) - COALESCE(DISKON, 0)) ELSE -(COALESCE(QTY, 0) * COALESCE(HRG_JUAL, 0) - COALESCE(DISKON, 0)) END), 0) AS NILAI_NET
+            FROM TRANS_JUAL_DETIL
+            WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
+            GROUP BY 1
+            """, new { From = dFrom, ToNext = dToNext }))
+        {
+            string kb = Convert.ToString(sr.KODE_BARANG)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(kb))
+                soldMap[kb] = (Convert.ToDecimal(sr.QTY_NET), Convert.ToDecimal(sr.NILAI_NET));
+        }
+
+        var paidMap = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pr in await conn.QueryAsync<dynamic>("""
+            SELECT UPPER(TRIM(COALESCE(NOINVOICE, ''))) AS KODE_PEMASOK,
+                   COALESCE(SUM(COALESCE(KAS_KELUAR, 0)), 0) AS TOTAL_BAYAR
+            FROM PETTY_CASH
+            WHERE UPPER(TRIM(COALESCE(JENIS_BIAYA, ''))) = 'KONSINYASI'
+              AND TGL >= @From AND TGL < @ToNext
+            GROUP BY 1
+            """, new { From = dFrom, ToNext = dToNext }))
+        {
+            string kp = Convert.ToString(pr.KODE_PEMASOK)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(kp))
+                paidMap[kp] = Convert.ToDecimal(pr.TOTAL_BAYAR);
+        }
+
+        var result = baseRows.Select(r =>
+        {
+            string kd = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
+            string kp = Convert.ToString(r.KODE_PEMASOK)?.Trim() ?? string.Empty;
+            decimal hrgBeli = Convert.ToDecimal(r.HRG_BELI);
+            soldMap.TryGetValue(kd, out var sold);
+            paidMap.TryGetValue(kp, out decimal paidSup);
+            decimal hakPemasok = Math.Max(0m, sold.Qty) * hrgBeli;
+            return new
+            {
+                KODE_BARANG = kd,
+                NAMA_BARANG = Convert.ToString(r.NAMA_BARANG)?.Trim() ?? string.Empty,
+                SATUAN = Convert.ToString(r.SATUAN)?.Trim() ?? "PCS",
+                KODE_PEMASOK = kp,
+                NAMA_PEMASOK = Convert.ToString(r.NAMA_PEMASOK)?.Trim() ?? string.Empty,
+                STOK_MASUK = Convert.ToDecimal(r.STOK_MASUK),
+                STOK_KELUAR = Convert.ToDecimal(r.STOK_KELUAR),
+                STOK_AKHIR = Convert.ToDecimal(r.STOK_AKHIR),
+                HRG_BELI = hrgBeli,
+                HRG_JUAL = Convert.ToDecimal(r.HRG_JUAL),
+                QTY_TERJUAL = sold.Qty,
+                NILAI_TERJUAL = sold.Nilai,
+                HAK_PEMASOK = hakPemasok,
+                SUDAH_DIBAYAR = paidSup,
+                PERIODE_FROM = dFrom.ToString("yyyy-MM-dd"),
+                PERIODE_TO = dTo.ToString("yyyy-MM-dd")
+            };
+        }).ToList();
+
+        return Ok(ApiResponse<object>.Ok(result));
+    }
+
+    [HttpGet("purchasing/consignments/settlements")]
+    [RequireMenu("MN0036")]
+    public async Task<IActionResult> GetConsignmentSettlements(
+        [FromQuery] string? supplier = null,
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null)
+    {
+        var dTo = (to ?? DateTime.Today).Date;
+        var dFrom = (from ?? dTo.AddDays(-29)).Date;
+        if (dTo < dFrom) (dFrom, dTo) = (dTo, dFrom);
+        var dToNext = dTo.AddDays(1);
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        bool hasSup = !string.IsNullOrWhiteSpace(supplier);
+        string supFilter = hasSup ? " AND UPPER(TRIM(COALESCE(pc.NOINVOICE, ''))) = UPPER(@Sup)" : string.Empty;
+        var sql = $"""
+            SELECT TRIM(pc.NOTRANS) AS NOTRANS,
+                   pc.TGL,
+                   TRIM(COALESCE(pc.NOINVOICE, '')) AS KODE_PEMASOK,
+                   TRIM(COALESCE(p.NAMA_PEMASOK, '')) AS NAMA_PEMASOK,
+                   TRIM(COALESCE(pc.KELOMPOK, '')) AS KELOMPOK_KAS,
+                   TRIM(COALESCE(pc.KETERANGAN, '')) AS KETERANGAN,
+                   COALESCE(pc.KAS_KELUAR, 0) AS NOMINAL,
+                   TRIM(COALESCE(pc.NAMA_KARYAWAN, '')) AS NAMA_KARYAWAN
+            FROM PETTY_CASH pc
+            LEFT JOIN PEMASOK p ON UPPER(TRIM(p.KODE_PEMASOK)) = UPPER(TRIM(pc.NOINVOICE))
+            WHERE UPPER(TRIM(COALESCE(pc.JENIS_BIAYA, ''))) = 'KONSINYASI'
+              AND pc.TGL >= @From AND pc.TGL < @ToNext{supFilter}
+            ORDER BY pc.TGL DESC, pc.NOTRANS DESC
+            """;
+        var rows = await conn.QueryAsync(sql, new { From = dFrom, ToNext = dToNext, Sup = hasSup ? supplier!.Trim() : null });
         return Ok(ApiResponse<object>.Ok(rows));
+    }
+
+    [HttpPost("purchasing/consignments/receive")]
+    [RequireMenu("MN0037")]
+    public async Task<IActionResult> ReceiveConsignment([FromBody] ConsignmentReceiveRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.KodePemasok))
+            return BadRequest(ApiResponse<object>.Fail("Kode pemasok wajib diisi."));
+        if (req.Items is null || req.Items.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Daftar barang konsinyasi kosong."));
+        if (req.Items.Any(i => string.IsNullOrWhiteSpace(i.KodeBarang) || i.Qty <= 0m))
+            return BadRequest(ApiResponse<object>.Fail("Setiap item harus memiliki kode barang dan qty > 0."));
+
+        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+        var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+        var kp = req.KodePemasok.Trim();
+
+        var result = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var supName = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(NAMA_PEMASOK) FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)",
+                new { K = kp }, tx) ?? kp;
+            var defaultGudang = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(GUDANG_PEMBELIAN) FROM SETING", transaction: tx) ?? "GD01";
+            var gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? defaultGudang : req.KodeGudang.Trim();
+            var periode = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
+
+            var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_PENYESUAIAN_STOK_ID, 1) FROM RDB$DATABASE", transaction: tx);
+            string notrans = $"KN{DateTime.Now:yyMMdd}{nextTid:D6}";
+            string ket = string.IsNullOrWhiteSpace(req.Keterangan) ? $"Terima Konsinyasi: {supName}" : req.Keterangan.Trim();
+
+            await conn.ExecuteAsync("""
+                INSERT INTO PENYESUAIAN_STOK (KODE, NOTRANS, TGL_TRANS, KODE_KARYAWAN, NAMA_KARYAWAN, KETERANGAN, KODE_PERIODE)
+                VALUES ('KN', @Notrans, CURRENT_DATE, @KdKar, @NmKar, @Ket, @Periode)
+                """, new { Notrans = notrans, KdKar = kdKar, NmKar = nmKar, Ket = ket, Periode = periode }, tx);
+
+            int urutan = 1;
+            decimal totalQty = 0m;
+            decimal totalNilai = 0m;
+            foreach (var item in req.Items)
+            {
+                string kb = item.KodeBarang.Trim();
+                var brg = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                    "SELECT FIRST 1 TRIM(NAMA_BARANG) AS NAMA_BARANG, TRIM(COALESCE(PEMASOK, '')) AS PEMASOK, COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR, COALESCE(HRG_BELI, 0) AS HRG_BELI, COALESCE(HRG_JUAL, 0) AS HRG_JUAL, COALESCE(HPP, 0) AS HPP FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@Kd)",
+                    new { Kd = kb }, tx)
+                    ?? throw new KeyNotFoundException($"Barang '{kb}' tidak ditemukan.");
+
+                string nmBrg = Convert.ToString(brg.NAMA_BARANG)?.Trim() ?? kb;
+                string existingSup = Convert.ToString(brg.PEMASOK)?.Trim() ?? string.Empty;
+                decimal stokAsli = Convert.ToDecimal(brg.STOK_AKHIR);
+                decimal hrgBeli = item.HargaBeli > 0m ? item.HargaBeli : Convert.ToDecimal(brg.HRG_BELI);
+                decimal hrgJual = item.HargaJual.HasValue && item.HargaJual.Value > 0m ? item.HargaJual.Value : Convert.ToDecimal(brg.HRG_JUAL);
+                decimal hpp = req.UpdateHarga && item.HargaBeli > 0m ? item.HargaBeli : Convert.ToDecimal(brg.HPP);
+
+                await conn.ExecuteAsync("""
+                    INSERT INTO PENYESUAIAN_STOK_DETIL (NOTRANS, URUTAN, KODE_BARANG, NAMA_BARANG, STOK_ASLI, STOK_MASUK, STOK_KELUAR, HPP)
+                    VALUES (@Notrans, @Urutan, @Kd, @Nm, @Asli, @Masuk, 0, @Hpp)
+                    """, new { Notrans = notrans, Urutan = urutan++, Kd = kb, Nm = nmBrg, Asli = stokAsli, Masuk = item.Qty, Hpp = hpp }, tx);
+
+                await conn.ExecuteAsync("""
+                    UPDATE BARANG
+                    SET KONSINYASI = 1,
+                        PEMASOK = CASE WHEN @HasSup = 0 THEN @Sup ELSE PEMASOK END,
+                        STOK_MASUK = COALESCE(STOK_MASUK, 0) + @Qty,
+                        STOK_AKHIR = COALESCE(STOK_AWAL, 0) + (COALESCE(STOK_MASUK, 0) + @Qty) - COALESCE(STOK_KELUAR, 0) + COALESCE(STOK_OPNAME, 0),
+                        HRG_BELI = CASE WHEN @UpdHarga = 1 AND @HrgBeli > 0 THEN @HrgBeli ELSE HRG_BELI END,
+                        HRG_JUAL = CASE WHEN @UpdHarga = 1 AND @HrgJual > 0 THEN @HrgJual ELSE HRG_JUAL END,
+                        HPP = CASE WHEN @UpdHarga = 1 AND @HrgBeli > 0 THEN @HrgBeli ELSE HPP END,
+                        TGLUPDATE = CURRENT_DATE
+                    WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@Kd)
+                    """, new
+                {
+                    HasSup = string.IsNullOrWhiteSpace(existingSup) ? 0 : 1,
+                    Sup = kp,
+                    Qty = item.Qty,
+                    UpdHarga = req.UpdateHarga ? 1 : 0,
+                    HrgBeli = hrgBeli,
+                    HrgJual = hrgJual,
+                    Kd = kb
+                }, tx);
+
+                await PosService.UpdateGudangStockAsync(conn, tx, periode, gudang, kb, item.Qty, 0);
+                await PosService.InsertKartuStokAsync(conn, tx, periode, kb, nmBrg, notrans, item.Qty, 0);
+
+                totalQty += item.Qty;
+                totalNilai += item.Qty * hrgBeli;
+            }
+
+            await UserLogService.WriteAsync(conn, tx, kdKar, notrans, ket, "Insert");
+            return new { Notrans = notrans, KodePemasok = kp, NamaPemasok = supName, Gudang = gudang, ItemCount = req.Items.Count, TotalQty = totalQty, TotalNilai = totalNilai };
+        });
+
+        return Ok(ApiResponse<object>.Ok(result));
+    }
+
+    [HttpPost("purchasing/consignments/return")]
+    [RequireMenu("MN0037")]
+    public async Task<IActionResult> ReturnConsignment([FromBody] ConsignmentReturnRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.KodePemasok))
+            return BadRequest(ApiResponse<object>.Fail("Kode pemasok wajib diisi."));
+        if (req.Items is null || req.Items.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Daftar barang retur konsinyasi kosong."));
+        if (req.Items.Any(i => string.IsNullOrWhiteSpace(i.KodeBarang) || i.Qty <= 0m))
+            return BadRequest(ApiResponse<object>.Fail("Setiap item harus memiliki kode barang dan qty > 0."));
+
+        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+        var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+        var kp = req.KodePemasok.Trim();
+
+        var result = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var supName = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(NAMA_PEMASOK) FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)",
+                new { K = kp }, tx) ?? kp;
+            var defaultGudang = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(GUDANG_PEMBELIAN) FROM SETING", transaction: tx) ?? "GD01";
+            var gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? defaultGudang : req.KodeGudang.Trim();
+            var periode = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
+
+            var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_PENYESUAIAN_STOK_ID, 1) FROM RDB$DATABASE", transaction: tx);
+            string notrans = $"KR{DateTime.Now:yyMMdd}{nextTid:D6}";
+            string ket = string.IsNullOrWhiteSpace(req.Keterangan) ? $"Retur/Ambil Konsinyasi: {supName}" : req.Keterangan.Trim();
+
+            await conn.ExecuteAsync("""
+                INSERT INTO PENYESUAIAN_STOK (KODE, NOTRANS, TGL_TRANS, KODE_KARYAWAN, NAMA_KARYAWAN, KETERANGAN, KODE_PERIODE)
+                VALUES ('KR', @Notrans, CURRENT_DATE, @KdKar, @NmKar, @Ket, @Periode)
+                """, new { Notrans = notrans, KdKar = kdKar, NmKar = nmKar, Ket = ket, Periode = periode }, tx);
+
+            int urutan = 1;
+            decimal totalQty = 0m;
+            foreach (var item in req.Items)
+            {
+                string kb = item.KodeBarang.Trim();
+                var brg = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                    "SELECT FIRST 1 TRIM(NAMA_BARANG) AS NAMA_BARANG, COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR, COALESCE(HPP, 0) AS HPP FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@Kd)",
+                    new { Kd = kb }, tx)
+                    ?? throw new KeyNotFoundException($"Barang '{kb}' tidak ditemukan.");
+
+                string nmBrg = Convert.ToString(brg.NAMA_BARANG)?.Trim() ?? kb;
+                decimal stokAsli = Convert.ToDecimal(brg.STOK_AKHIR);
+                decimal hpp = Convert.ToDecimal(brg.HPP);
+
+                await conn.ExecuteAsync("""
+                    INSERT INTO PENYESUAIAN_STOK_DETIL (NOTRANS, URUTAN, KODE_BARANG, NAMA_BARANG, STOK_ASLI, STOK_MASUK, STOK_KELUAR, HPP)
+                    VALUES (@Notrans, @Urutan, @Kd, @Nm, @Asli, 0, @Keluar, @Hpp)
+                    """, new { Notrans = notrans, Urutan = urutan++, Kd = kb, Nm = nmBrg, Asli = stokAsli, Keluar = item.Qty, Hpp = hpp }, tx);
+
+                await conn.ExecuteAsync("""
+                    UPDATE BARANG
+                    SET STOK_KELUAR = COALESCE(STOK_KELUAR, 0) + @Qty,
+                        STOK_AKHIR = COALESCE(STOK_AWAL, 0) + COALESCE(STOK_MASUK, 0) - (COALESCE(STOK_KELUAR, 0) + @Qty) + COALESCE(STOK_OPNAME, 0),
+                        TGLUPDATE = CURRENT_DATE
+                    WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@Kd)
+                    """, new { Qty = item.Qty, Kd = kb }, tx);
+
+                await PosService.UpdateGudangStockAsync(conn, tx, periode, gudang, kb, 0, item.Qty);
+                await PosService.InsertKartuStokAsync(conn, tx, periode, kb, nmBrg, notrans, 0, item.Qty);
+
+                totalQty += item.Qty;
+            }
+
+            await UserLogService.WriteAsync(conn, tx, kdKar, notrans, ket, "Insert");
+            return new { Notrans = notrans, KodePemasok = kp, NamaPemasok = supName, Gudang = gudang, ItemCount = req.Items.Count, TotalQty = totalQty };
+        });
+
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpPost("purchasing/consignments/settle")]

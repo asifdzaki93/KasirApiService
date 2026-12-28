@@ -11,11 +11,13 @@ public sealed class ReportPdfService
 {
     private readonly IFirebirdDbFactory _db;
     private readonly ReportService _reports;
+    private readonly CompanyProfileService _profiles;
 
-    public ReportPdfService(IFirebirdDbFactory db, ReportService reports)
+    public ReportPdfService(IFirebirdDbFactory db, ReportService reports, CompanyProfileService profiles)
     {
         _db = db;
         _reports = reports;
+        _profiles = profiles;
         PdfDocumentStyles.EnsureLicenseConfigured();
     }
 
@@ -240,49 +242,8 @@ public sealed class ReportPdfService
         return (bytes, $"{safeSlug}_{DateTime.Now:yyyyMMdd}.pdf");
     }
 
-    private async Task<CompanyProfileDto> LoadCompanyProfileAsync(FbConnection conn)
-    {
-        var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
-            "SELECT FIRST 1 TRIM(NAMA_PERUSAHAAN) AS NAMA, TRIM(ALAMAT) AS ALAMAT, TRIM(KOTA) AS KOTA, TRIM(TELP) AS TELP FROM SETING");
-
-        string nama = Convert.ToString(row?.NAMA)?.Trim() ?? string.Empty;
-        string alamat = Convert.ToString(row?.ALAMAT)?.Trim() ?? string.Empty;
-        string kota = Convert.ToString(row?.KOTA)?.Trim() ?? string.Empty;
-        string telp = Convert.ToString(row?.TELP)?.Trim() ?? string.Empty;
-
-        if (!string.IsNullOrWhiteSpace(kota))
-            alamat = string.IsNullOrWhiteSpace(alamat) ? kota : $"{alamat}, {kota}";
-        if (string.IsNullOrWhiteSpace(nama))
-            nama = "SIMPOS BackOffice";
-
-        byte[]? logo = TryLoadLogoBytes();
-        return new CompanyProfileDto(nama, alamat, telp, logo);
-    }
-
-    private static byte[]? TryLoadLogoBytes()
-    {
-        string[] candidateDirs =
-        [
-            Path.Combine(AppContext.BaseDirectory, "_image"),
-            Path.Combine(Directory.GetCurrentDirectory(), "_image"),
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "_image"))
-        ];
-        string[] names = ["logo.png", "logo.jpg", "logo.jpeg"];
-
-        foreach (var dir in candidateDirs)
-        {
-            if (!Directory.Exists(dir)) continue;
-            foreach (var name in names)
-            {
-                var path = Path.Combine(dir, name);
-                if (File.Exists(path))
-                {
-                    try { return File.ReadAllBytes(path); } catch { /* fallback monogram */ }
-                }
-            }
-        }
-        return null;
-    }
+    private Task<CompanyProfileDto> LoadCompanyProfileAsync(FbConnection conn) =>
+        _profiles.LoadCompanyProfileAsync(conn);
 
     private static decimal Dec(Dictionary<string, object?> r, string k) =>
         r.TryGetValue(k, out var v) && v is not null ? Convert.ToDecimal(v) : 0m;
@@ -624,6 +585,200 @@ public sealed class ReportPdfService
                     Rp(Dec(r, "NILAI_PERSEDIAAN"))
                 ]).ToList();
                 return (cols, rows, ["TOTAL", $"{Num(src.Count)} SKU", "100,0%", Qty(src.Sum(r => Dec(r, "STOK_AKHIR"))), "-", Rp(src.Sum(r => Dec(r, "NILAI_PERSEDIAAN")))]);
+            }
+
+            case "sales-by-group":
+            {
+                var cols = new List<ReportPdfColumnDto>
+                {
+                    new("Kode", 56, PdfCellAlign.Center, true),
+                    new("Nama Kelompok", 1.8f, PdfCellAlign.Left),
+                    new("Qty", 50, PdfCellAlign.Right, true),
+                    new("Omzet Bersih", 1.0f, PdfCellAlign.Right),
+                    new("Laba Kotor", 1.0f, PdfCellAlign.Right),
+                    new("Kontribusi", 52, PdfCellAlign.Right, true)
+                };
+                var rows = src.Select(r => (IReadOnlyList<string>)
+                [
+                    Str(r, "KODE_KELOMPOK"),
+                    Str(r, "NAMA_KELOMPOK"),
+                    Qty(Dec(r, "QTY_TERJUAL")),
+                    Rp(Dec(r, "OMZET_BERSIH")),
+                    Rp(Dec(r, "LABA_KOTOR")),
+                    Pct(Dec(r, "KONTRIBUSI"))
+                ]).ToList();
+                return (cols, rows, ["TOTAL", $"{Num(src.Count)} Kelompok", Qty(src.Sum(r => Dec(r, "QTY_TERJUAL"))), Rp(src.Sum(r => Dec(r, "OMZET_BERSIH"))), Rp(src.Sum(r => Dec(r, "LABA_KOTOR"))), "100,0%"]);
+            }
+
+            case "salesman-commission":
+            {
+                var cols = new List<ReportPdfColumnDto>
+                {
+                    new("Kode", 64, PdfCellAlign.Center, true),
+                    new("Nama Karyawan", 1.8f, PdfCellAlign.Left),
+                    new("Jml Transaksi", 70, PdfCellAlign.Right, true),
+                    new("Total Komisi", 1.0f, PdfCellAlign.Right),
+                    new("Porsi", 52, PdfCellAlign.Right, true)
+                };
+                var rows = src.Select(r => (IReadOnlyList<string>)
+                [
+                    Str(r, "KODE_KARYAWAN"),
+                    Str(r, "NAMA_KARYAWAN"),
+                    Num(Int(r, "JML_KOMISI")),
+                    Rp(Dec(r, "TOTAL_KOMISI")),
+                    Pct(Dec(r, "PORSI"))
+                ]).ToList();
+                return (cols, rows, ["TOTAL", $"{Num(src.Count)} Salesman", Num(src.Sum(r => Int(r, "JML_KOMISI"))), Rp(src.Sum(r => Dec(r, "TOTAL_KOMISI"))), "100,0%"]);
+            }
+
+            case "loyalty-redemptions":
+            {
+                var cols = new List<ReportPdfColumnDto>
+                {
+                    new("Tanggal", 58, PdfCellAlign.Center, true),
+                    new("Jenis", 60, PdfCellAlign.Center, true),
+                    new("No. Transaksi", 76, PdfCellAlign.Left, true),
+                    new("Pelanggan", 1.2f, PdfCellAlign.Left),
+                    new("Keterangan", 1.2f, PdfCellAlign.Left),
+                    new("Nilai / Poin", 76, PdfCellAlign.Right, true)
+                };
+                var rows = src.Select(r =>
+                {
+                    var poin = Dec(r, "POIN");
+                    var nilai = Dec(r, "NILAI");
+                    var valText = poin > 0 && nilai > 0
+                        ? $"{Rp(nilai)} ({Qty(poin)} pt)"
+                        : poin > 0 ? $"{Qty(poin)} poin" : Rp(nilai);
+                    return (IReadOnlyList<string>)
+                    [
+                        Str(r, "TGL"),
+                        Str(r, "JENIS"),
+                        Str(r, "NOTRANS"),
+                        Str(r, "PELANGGAN"),
+                        Str(r, "KETERANGAN"),
+                        valText
+                    ];
+                }).ToList();
+                return (cols, rows, ["TOTAL", $"{Num(src.Count)} entri", "-", "-", $"{Qty(src.Sum(r => Dec(r, "POIN")))} poin", Rp(src.Sum(r => Dec(r, "NILAI")))]);
+            }
+
+            case "item-history":
+            {
+                var cols = new List<ReportPdfColumnDto>
+                {
+                    new("Tanggal", 54, PdfCellAlign.Center, true),
+                    new("No. Transaksi", 72, PdfCellAlign.Left, true),
+                    new("Barang", 1.4f, PdfCellAlign.Left),
+                    new("Keterangan", 1.0f, PdfCellAlign.Left),
+                    new("Masuk", 44, PdfCellAlign.Right, true),
+                    new("Keluar", 44, PdfCellAlign.Right, true),
+                    new("Saldo", 48, PdfCellAlign.Right, true)
+                };
+                var rows = src.Select(r => (IReadOnlyList<string>)
+                [
+                    Str(r, "TGL_TRANS"),
+                    Str(r, "NOTRANS"),
+                    Str(r, "NAMA_BARANG"),
+                    Str(r, "KETERANGAN"),
+                    Qty(Dec(r, "MASUK")),
+                    Qty(Dec(r, "KELUAR")),
+                    Qty(Dec(r, "STOK_AKHIR"))
+                ]).ToList();
+                return (cols, rows, ["TOTAL", $"{Num(src.Count)} mutasi", "-", "-", Qty(src.Sum(r => Dec(r, "MASUK"))), Qty(src.Sum(r => Dec(r, "KELUAR"))), "-"]);
+            }
+
+            case "service-orders":
+            {
+                var cols = new List<ReportPdfColumnDto>
+                {
+                    new("Tgl Terima", 58, PdfCellAlign.Center, true),
+                    new("No. Order", 74, PdfCellAlign.Left, true),
+                    new("Pelanggan", 1.2f, PdfCellAlign.Left),
+                    new("Perangkat / Keluhan", 1.4f, PdfCellAlign.Left),
+                    new("Status", 58, PdfCellAlign.Center, true),
+                    new("Total Biaya", 76, PdfCellAlign.Right, true)
+                };
+                var rows = src.Select(r => (IReadOnlyList<string>)
+                [
+                    Str(r, "TGL_TERIMA"),
+                    Str(r, "NOTRANS"),
+                    Str(r, "PELANGGAN"),
+                    Str(r, "PERANGKAT"),
+                    Str(r, "STATUS"),
+                    Rp(Dec(r, "TOTAL_BIAYA"))
+                ]).ToList();
+                return (cols, rows, ["TOTAL", $"{Num(src.Count)} order", "-", "-", "-", Rp(src.Sum(r => Dec(r, "TOTAL_BIAYA")))]);
+            }
+
+            case "expiring":
+            {
+                var cols = new List<ReportPdfColumnDto>
+                {
+                    new("SKU", 64, PdfCellAlign.Center, true),
+                    new("Nama Barang", 1.8f, PdfCellAlign.Left),
+                    new("Tgl Expired", 60, PdfCellAlign.Center, true),
+                    new("Sisa Hari", 54, PdfCellAlign.Right, true),
+                    new("Stok", 46, PdfCellAlign.Right, true),
+                    new("Nilai Risiko", 76, PdfCellAlign.Right, true)
+                };
+                var rows = src.Select(r => (IReadOnlyList<string>)
+                [
+                    Str(r, "KODE_BARANG"),
+                    Str(r, "NAMA_BARANG"),
+                    Str(r, "TGL_EXP"),
+                    Str(r, "SISA_HARI"),
+                    Qty(Dec(r, "STOK_AKHIR")),
+                    Rp(Dec(r, "NILAI_RISIKO"))
+                ]).ToList();
+                return (cols, rows, ["TOTAL", $"{Num(src.Count)} SKU", "-", "-", Qty(src.Sum(r => Dec(r, "STOK_AKHIR"))), Rp(src.Sum(r => Dec(r, "NILAI_RISIKO")))]);
+            }
+
+            case "forecast":
+            {
+                var cols = new List<ReportPdfColumnDto>
+                {
+                    new("SKU", 58, PdfCellAlign.Center, true),
+                    new("Nama Barang", 1.6f, PdfCellAlign.Left),
+                    new("Stok", 42, PdfCellAlign.Right, true),
+                    new("Min", 38, PdfCellAlign.Right, true),
+                    new("Avg/Hr", 42, PdfCellAlign.Right, true),
+                    new("Habis", 46, PdfCellAlign.Right, true),
+                    new("Saran Order", 56, PdfCellAlign.Right, true)
+                };
+                var rows = src.Select(r => (IReadOnlyList<string>)
+                [
+                    Str(r, "KODE_BARANG"),
+                    Str(r, "NAMA_BARANG"),
+                    Qty(Dec(r, "STOK_AKHIR")),
+                    Qty(Dec(r, "STOK_MIN")),
+                    Qty(Dec(r, "AVG_DAILY_SALES")),
+                    Str(r, "EST_HARI_HABIS"),
+                    Qty(Dec(r, "SUGGESTED_ORDER_QTY"))
+                ]).ToList();
+                return (cols, rows, ["TOTAL", $"{Num(src.Count)} SKU", Qty(src.Sum(r => Dec(r, "STOK_AKHIR"))), "-", "-", "-", Qty(src.Sum(r => Dec(r, "SUGGESTED_ORDER_QTY")))]);
+            }
+
+            case "consignment-sales":
+            {
+                var cols = new List<ReportPdfColumnDto>
+                {
+                    new("SKU", 58, PdfCellAlign.Center, true),
+                    new("Nama Barang", 1.5f, PdfCellAlign.Left),
+                    new("Pemasok", 1.1f, PdfCellAlign.Left),
+                    new("Sisa Stok", 46, PdfCellAlign.Right, true),
+                    new("Terjual", 46, PdfCellAlign.Right, true),
+                    new("Hak Pemasok", 78, PdfCellAlign.Right, true)
+                };
+                var rows = src.Select(r => (IReadOnlyList<string>)
+                [
+                    Str(r, "KODE_BARANG"),
+                    Str(r, "NAMA_BARANG"),
+                    Str(r, "NAMA_PEMASOK"),
+                    Qty(Dec(r, "STOK_AKHIR")),
+                    Qty(Dec(r, "QTY_TERJUAL")),
+                    Rp(Dec(r, "HAK_PEMASOK"))
+                ]).ToList();
+                return (cols, rows, ["TOTAL", $"{Num(src.Count)} SKU", "-", Qty(src.Sum(r => Dec(r, "STOK_AKHIR"))), Qty(src.Sum(r => Dec(r, "QTY_TERJUAL"))), Rp(src.Sum(r => Dec(r, "HAK_PEMASOK")))]);
             }
 
             default:

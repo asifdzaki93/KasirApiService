@@ -1509,7 +1509,7 @@ public sealed class PosController : ControllerBase
 
     private static decimal Dec(object? v) => v is null or DBNull ? 0m : Convert.ToDecimal(v);
 
-    private static async Task<(DocStoreInfo Store, dynamic? Header, List<DocLineItem> Items, string CustAddr, string CustPhone)>
+    private async Task<(DocStoreInfo Store, dynamic? Header, List<DocLineItem> Items, string CustAddr, string CustPhone)>
         LoadSaleDocDataAsync(System.Data.Common.DbConnection conn, string notrans)
     {
         var seting = await conn.QueryFirstOrDefaultAsync<dynamic>("""
@@ -1529,7 +1529,8 @@ public sealed class PosController : ControllerBase
             Convert.ToString(seting?.TELP)?.Trim() ?? "",
             Convert.ToString(seting?.FAKTUR_HEADER1)?.Trim() ?? "",
             Convert.ToString(seting?.FAKTUR_FOOTER1)?.Trim() ?? "Terima Kasih",
-            Convert.ToString(seting?.FAKTUR_FOOTER2)?.Trim() ?? "");
+            Convert.ToString(seting?.FAKTUR_FOOTER2)?.Trim() ?? "",
+            new CompanyProfileService(_db).LoadLogoBytes().Bytes);
 
         var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
             "SELECT FIRST 1 * FROM TRANS_JUAL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",

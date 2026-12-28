@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using Dapper;
@@ -24,6 +25,19 @@ public sealed record AiAnalystChatResponse(
     bool UsedWebSearch,
     List<string> Sources);
 
+public sealed record ReceiptItemCandidateDto(
+    string KodeBarang,
+    string NamaBarang,
+    string Satuan,
+    decimal HrgBeli,
+    decimal HrgJual,
+    int Score);
+
+public sealed record ReceiptSupplierCandidateDto(
+    string KodePemasok,
+    string NamaPemasok,
+    int Score);
+
 public sealed record ReceiptParsedItemDto(
     string RawName,
     string? Barcode,
@@ -36,7 +50,11 @@ public sealed record ReceiptParsedItemDto(
     string? MatchedNamaBarang,
     decimal? CurrentHrgBeli,
     decimal? CurrentHrgJual,
-    bool IsNewItem);
+    bool IsNewItem,
+    decimal DiscPercent = 0m,
+    string MatchStatus = "new",
+    int MatchScore = 0,
+    List<ReceiptItemCandidateDto>? Candidates = null);
 
 public sealed record ReceiptParseResponse(
     string? SupplierName,
@@ -45,7 +63,48 @@ public sealed record ReceiptParseResponse(
     decimal GrandTotal,
     decimal DiscountTotal,
     string RawJson,
-    List<ReceiptParsedItemDto> Items);
+    List<ReceiptParsedItemDto> Items,
+    string? SupplierAddress = null,
+    string? SupplierPhone = null,
+    string? MatchedKodePemasok = null,
+    string? MatchedNamaPemasok = null,
+    bool IsNewSupplier = false,
+    int SupplierMatchScore = 0,
+    List<ReceiptSupplierCandidateDto>? SupplierCandidates = null,
+    string? CaraBayar = null,
+    decimal BiayaLain = 0m,
+    decimal Bayar = 0m,
+    string? JatuhTempo = null);
+
+public sealed record EnsureReceiptNewItemRequest(
+    string TempId,
+    string NamaBarang,
+    string? Barcode,
+    string? Satuan,
+    decimal HrgBeli,
+    decimal? HrgJual);
+
+public sealed record EnsureReceiptMastersRequest(
+    bool CreateSupplier,
+    string? SupplierName,
+    string? SupplierAddress,
+    string? SupplierPhone,
+    string? ExistingKodePemasok,
+    List<EnsureReceiptNewItemRequest> NewItems);
+
+public sealed record EnsureReceiptCreatedItemDto(
+    string TempId,
+    string KodeBarang,
+    string NamaBarang,
+    decimal HrgBeli,
+    decimal HrgJual,
+    string Satuan);
+
+public sealed record EnsureReceiptMastersResponse(
+    string? KodePemasok,
+    string? NamaPemasok,
+    bool SupplierCreated,
+    List<EnsureReceiptCreatedItemDto> CreatedItems);
 
 [ApiController]
 [Route("api")]
@@ -196,8 +255,11 @@ public sealed class AiController : ControllerBase
                 type = "text",
                 text = """
                     Ekstrak isi nota/faktur pembelian retail Indonesia ini menjadi JSON murni tanpa markdown code fence:
-                    {"supplierName":"","invoiceNumber":"","invoiceDate":"YYYY-MM-DD","discountTotal":0,"grandTotal":0,"items":[{"rawName":"","barcode":"","qty":1,"unit":"PCS","unitPrice":0,"discountRp":0,"subtotal":0}]}
-                    Semua angka wajib numeric (bukan string berformat Rp). Gabungkan semua halaman bila lebih dari 1 foto.
+                    {"supplierName":"","supplierAddress":"","supplierPhone":"","invoiceNumber":"","invoiceDate":"YYYY-MM-DD","caraBayar":"Tunai","jatuhTempo":"","discountTotal":0,"biayaLain":0,"bayar":0,"grandTotal":0,"items":[{"rawName":"","barcode":"","qty":1,"unit":"PCS","unitPrice":0,"discPercent":0,"discountRp":0,"subtotal":0}]}
+                    Aturan:
+                    - caraBayar hanya "Tunai", "Kredit", atau "Transfer" (jika tertulis tempo/hutang/belum lunas pilih "Kredit").
+                    - Semua angka wajib numeric (bukan string berformat Rp).
+                    - Gabungkan semua halaman bila lebih dari 1 foto.
                     """
             }
         };
@@ -247,22 +309,52 @@ public sealed class AiController : ControllerBase
         }
 
         var parsedItems = new List<ReceiptParsedItemDto>();
-        string? sup = null, invNo = null, invDate = null;
-        decimal grandTotal = 0m, discTotal = 0m;
-
         using var doc = JsonDocument.Parse(cleaned);
         var root = doc.RootElement;
-        sup = GetStr(root, "supplierName");
-        invNo = GetStr(root, "invoiceNumber");
-        invDate = GetStr(root, "invoiceDate");
-        grandTotal = GetDec(root, "grandTotal");
-        discTotal = GetDec(root, "discountTotal");
+        var sup = GetStr(root, "supplierName");
+        var supAddr = GetStr(root, "supplierAddress");
+        var supPhone = GetStr(root, "supplierPhone");
+        var invNo = GetStr(root, "invoiceNumber");
+        var invDate = GetStr(root, "invoiceDate");
+        var caraBayar = GetStr(root, "caraBayar");
+        var jatuhTempo = GetStr(root, "jatuhTempo");
+        var grandTotal = GetDec(root, "grandTotal");
+        var discTotal = GetDec(root, "discountTotal");
+        var biayaLain = GetDec(root, "biayaLain");
+        var bayar = GetDec(root, "bayar");
 
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct);
-        var catalog = (await conn.QueryAsync<dynamic>(
-            "SELECT TRIM(KODE_BARANG) AS KODE, TRIM(COALESCE(BARCODE,'')) AS BC1, TRIM(COALESCE(BARCODE2,'')) AS BC2, TRIM(COALESCE(NAMA_BARANG,'')) AS NAMA, COALESCE(HRG_BELI,0) AS HB, COALESCE(HRG_JUAL,0) AS HJ FROM BARANG WHERE COALESCE(AKTIF,1)=1")).ToList();
 
+        var catalog = (await conn.QueryAsync<dynamic>(
+            "SELECT TRIM(KODE_BARANG) AS KODE, TRIM(COALESCE(BARCODE,'')) AS BC1, TRIM(COALESCE(BARCODE2,'')) AS BC2, TRIM(COALESCE(NAMA_BARANG,'')) AS NAMA, TRIM(COALESCE(SATUAN,'PCS')) AS SAT, COALESCE(HRG_BELI,0) AS HB, COALESCE(HRG_JUAL,0) AS HJ FROM BARANG WHERE COALESCE(AKTIF,1)=1"))
+            .Select(c => new KasirApiService.Core.Services.MatcherItemEntry(
+                Convert.ToString(c.KODE) ?? "",
+                Convert.ToString(c.BC1) ?? "",
+                Convert.ToString(c.BC2) ?? "",
+                Convert.ToString(c.NAMA) ?? "",
+                Convert.ToString(c.SAT) ?? "PCS",
+                Convert.ToDecimal(c.HB ?? 0m),
+                Convert.ToDecimal(c.HJ ?? 0m)))
+            .ToList();
+
+        var suppliers = (await conn.QueryAsync<dynamic>(
+            "SELECT TRIM(KODE_PEMASOK) AS KODE, TRIM(COALESCE(NAMA_PEMASOK,'')) AS NAMA FROM PEMASOK WHERE COALESCE(AKTIF,1)=1"))
+            .Select(s => new KasirApiService.Core.Services.MatcherSupplierEntry(
+                Convert.ToString(s.KODE) ?? "",
+                Convert.ToString(s.NAMA) ?? ""))
+            .ToList();
+
+        // Stage 1: Fast local fuzzy matching for supplier
+        var supCands = KasirApiService.Core.Services.ReceiptMatcherService.FindTopSupplierCandidates(sup, suppliers, 5);
+        var topSup = supCands.FirstOrDefault();
+        var supStatus = topSup is null ? "new" : KasirApiService.Core.Services.ReceiptMatcherService.ClassifyMatch(topSup.Score);
+        string? matchedSupKode = topSup is not null && supStatus != "new" ? topSup.Entry.KodePemasok : null;
+        string? matchedSupNama = topSup is not null && supStatus != "new" ? topSup.Entry.NamaPemasok : null;
+        int supScore = topSup?.Score ?? 0;
+
+        // Stage 1: Fast local fuzzy matching for items
+        var staged = new List<(string RawName, string? Bc, decimal Qty, string Unit, decimal Price, decimal DiscPct, decimal DiscRp, decimal Sub, List<KasirApiService.Core.Services.MatcherCandidateResult<KasirApiService.Core.Services.MatcherItemEntry>> Cands, string Status, KasirApiService.Core.Services.MatcherItemEntry? Picked, int Score)>();
         if (root.TryGetProperty("items", out var itemsEl) && itemsEl.ValueKind == JsonValueKind.Array)
         {
             foreach (var it in itemsEl.EnumerateArray())
@@ -272,31 +364,265 @@ public sealed class AiController : ControllerBase
                 var qty = GetDec(it, "qty"); if (qty <= 0) qty = 1;
                 var unit = GetStr(it, "unit") ?? "PCS";
                 var price = GetDec(it, "unitPrice");
-                var disc = GetDec(it, "discountRp");
-                var sub = GetDec(it, "subtotal"); if (sub <= 0) sub = Math.Max(0, qty * price - disc);
+                var discPct = GetDec(it, "discPercent");
+                var discRp = GetDec(it, "discountRp");
+                if (discRp <= 0 && discPct > 0) discRp = Math.Round(qty * price * discPct / 100m, 0);
+                if (discPct <= 0 && discRp > 0 && qty * price > 0) discPct = Math.Round(discRp / (qty * price) * 100m, 2);
+                var sub = GetDec(it, "subtotal"); if (sub <= 0) sub = Math.Max(0, qty * price - discRp);
 
-                dynamic? hit = null;
-                if (!string.IsNullOrWhiteSpace(bc))
-                    hit = catalog.FirstOrDefault(c =>
-                        string.Equals($"{c.BC1}", bc, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals($"{c.BC2}", bc, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals($"{c.KODE}", bc, StringComparison.OrdinalIgnoreCase));
-                if (hit is null && rawName.Length >= 3)
-                    hit = catalog.FirstOrDefault(c =>
-                        string.Equals($"{c.NAMA}", rawName, StringComparison.OrdinalIgnoreCase) ||
-                        $"{c.NAMA}".Contains(rawName, StringComparison.OrdinalIgnoreCase));
-
-                parsedItems.Add(new ReceiptParsedItemDto(
-                    rawName, bc, qty, unit, price, disc, sub,
-                    hit is null ? null : $"{hit.KODE}",
-                    hit is null ? null : $"{hit.NAMA}",
-                    hit is null ? null : Convert.ToDecimal(hit.HB ?? 0m),
-                    hit is null ? null : Convert.ToDecimal(hit.HJ ?? 0m),
-                    hit is null));
+                var cands = KasirApiService.Core.Services.ReceiptMatcherService.FindTopItemCandidates(rawName, bc, catalog, 5);
+                var top = cands.FirstOrDefault();
+                var isBarcode = top?.Reason == "barcode";
+                var status = top is null ? "new" : KasirApiService.Core.Services.ReceiptMatcherService.ClassifyMatch(top.Score, isBarcode);
+                var picked = status == "new" ? null : top?.Entry;
+                staged.Add((rawName, bc, qty, unit, price, discPct, discRp, sub, cands, status, picked, top?.Score ?? 0));
             }
         }
 
-        return Ok(ApiResponse<ReceiptParseResponse>.Ok(new ReceiptParseResponse(sup, invNo, invDate, grandTotal, discTotal, cleaned, parsedItems)));
+        // Stage 2: Single lightweight batch AI verification ONLY for ambiguous items / supplier
+        var ambiguousItems = staged.Select((s, idx) => (s, idx)).Where(x => x.s.Status == "review" && x.s.Cands.Count > 0).ToList();
+        if (ambiguousItems.Count > 0 || (supStatus == "review" && supCands.Count > 0))
+        {
+            try
+            {
+                var verifyObj = new
+                {
+                    supplier = supStatus == "review" ? new
+                    {
+                        raw = sup,
+                        candidates = supCands.Select(c => new { code = c.Entry.KodePemasok, name = c.Entry.NamaPemasok })
+                    } : null,
+                    items = ambiguousItems.Select(x => new
+                    {
+                        idx = x.idx,
+                        raw = x.s.RawName,
+                        candidates = x.s.Cands.Select(c => new { code = c.Entry.KodeBarang, name = c.Entry.NamaBarang })
+                    })
+                };
+                var vPayload = new
+                {
+                    model = cfg.SumopodModel,
+                    temperature = 0.0,
+                    messages = new object[]
+                    {
+                        new
+                        {
+                            role = "user",
+                            content = "Cocokkan nama nota (raw) dengan kandidat database terbaik (pertimbangkan singkatan, typo, dan jangan cocokkan jika beda ukuran/varian). Jawab JSON murni tanpa markdown: {\"supplierCode\":null,\"items\":[{\"idx\":0,\"code\":null}]}. Gunakan null jika tidak ada yang cocok.\n" + JsonSerializer.Serialize(verifyObj)
+                        }
+                    }
+                };
+                using var vReq = new HttpRequestMessage(HttpMethod.Post, $"{cfg.SumopodBaseUrl.TrimEnd('/')}/v1/chat/completions");
+                vReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", sumopodKey);
+                vReq.Content = new StringContent(JsonSerializer.Serialize(vPayload), Encoding.UTF8, "application/json");
+                using var vResp = await llmClient.SendAsync(vReq, ct);
+                if (vResp.IsSuccessStatusCode)
+                {
+                    var vRaw = await vResp.Content.ReadAsStringAsync(ct);
+                    using var vOuter = JsonDocument.Parse(vRaw);
+                    var vText = vOuter.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString() ?? "{}";
+                    vText = vText.Trim();
+                    if (vText.StartsWith("```"))
+                    {
+                        var fn = vText.IndexOf('\n'); if (fn > 0) vText = vText[(fn + 1)..];
+                        if (vText.EndsWith("```")) vText = vText[..^3];
+                        vText = vText.Trim();
+                    }
+                    using var vDoc = JsonDocument.Parse(vText);
+                    if (supStatus == "review" && vDoc.RootElement.TryGetProperty("supplierCode", out var scEl))
+                    {
+                        var chosenSup = scEl.ValueKind == JsonValueKind.String ? scEl.GetString() : null;
+                        var hitSup = chosenSup is null ? null : supCands.FirstOrDefault(c => string.Equals(c.Entry.KodePemasok, chosenSup, StringComparison.OrdinalIgnoreCase));
+                        if (hitSup is not null)
+                        {
+                            matchedSupKode = hitSup.Entry.KodePemasok;
+                            matchedSupNama = hitSup.Entry.NamaPemasok;
+                            supStatus = "auto";
+                        }
+                        else
+                        {
+                            matchedSupKode = null;
+                            matchedSupNama = null;
+                            supStatus = "new";
+                        }
+                    }
+                    if (vDoc.RootElement.TryGetProperty("items", out var vItems) && vItems.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var vi in vItems.EnumerateArray())
+                        {
+                            if (!vi.TryGetProperty("idx", out var idxEl) || !idxEl.TryGetInt32(out int idx) || idx < 0 || idx >= staged.Count) continue;
+                            var chosenCode = vi.TryGetProperty("code", out var cEl) && cEl.ValueKind == JsonValueKind.String ? cEl.GetString() : null;
+                            var st = staged[idx];
+                            if (string.IsNullOrWhiteSpace(chosenCode))
+                            {
+                                staged[idx] = (st.RawName, st.Bc, st.Qty, st.Unit, st.Price, st.DiscPct, st.DiscRp, st.Sub, st.Cands, "new", null, st.Score);
+                            }
+                            else
+                            {
+                                var hit = st.Cands.FirstOrDefault(c => string.Equals(c.Entry.KodeBarang, chosenCode, StringComparison.OrdinalIgnoreCase));
+                                if (hit is not null)
+                                    staged[idx] = (st.RawName, st.Bc, st.Qty, st.Unit, st.Price, st.DiscPct, st.DiscRp, st.Sub, st.Cands, "review", hit.Entry, hit.Score);
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Stage 2 is best-effort; fallback cleanly to Stage 1 candidates
+            }
+        }
+
+        foreach (var s in staged)
+        {
+            var candDtos = s.Cands.Select(c => new ReceiptItemCandidateDto(
+                c.Entry.KodeBarang, c.Entry.NamaBarang, c.Entry.Satuan, c.Entry.HrgBeli, c.Entry.HrgJual, c.Score)).ToList();
+            parsedItems.Add(new ReceiptParsedItemDto(
+                s.RawName, s.Bc, s.Qty, s.Unit, s.Price, s.DiscRp, s.Sub,
+                s.Picked?.KodeBarang,
+                s.Picked?.NamaBarang,
+                s.Picked?.HrgBeli,
+                s.Picked?.HrgJual,
+                s.Picked is null,
+                s.DiscPct,
+                s.Status,
+                s.Score,
+                candDtos));
+        }
+
+        var supCandDtos = supCands.Select(c => new ReceiptSupplierCandidateDto(
+            c.Entry.KodePemasok, c.Entry.NamaPemasok, c.Score)).ToList();
+
+        return Ok(ApiResponse<ReceiptParseResponse>.Ok(new ReceiptParseResponse(
+            sup, invNo, invDate, grandTotal, discTotal, cleaned, parsedItems,
+            supAddr, supPhone, matchedSupKode, matchedSupNama, matchedSupKode is null && !string.IsNullOrWhiteSpace(sup),
+            supScore, supCandDtos, caraBayar, biayaLain, bayar, jatuhTempo)));
+    }
+
+    [HttpPost("ai/receipt/ensure-masters")]
+    [Authorize]
+    public async Task<IActionResult> EnsureReceiptMasters([FromBody] EnsureReceiptMastersRequest req, CancellationToken ct)
+    {
+        try
+        {
+            var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+            var result = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+            {
+                string? kodePem = req.ExistingKodePemasok?.Trim();
+                string? namaPem = null;
+                bool supCreated = false;
+
+                if (req.CreateSupplier && !string.IsNullOrWhiteSpace(req.SupplierName) && string.IsNullOrWhiteSpace(kodePem))
+                {
+                    var nextPid = await conn.ExecuteScalarAsync<long>("SELECT COALESCE(MAX(PID), 0) + 1 FROM PEMASOK", transaction: tx);
+                    kodePem = $"P{nextPid:D4}";
+                    while (await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { K = kodePem }, tx) > 0)
+                    {
+                        nextPid++;
+                        kodePem = $"P{nextPid:D4}";
+                    }
+                    namaPem = TrimLen(req.SupplierName, 100);
+                    var alamat = TrimLen(req.SupplierAddress, 100);
+                    var tlp = TrimLen(req.SupplierPhone, 15);
+
+                    await conn.ExecuteAsync("""
+                        INSERT INTO PEMASOK (PID, KODE_PEMASOK, NAMA_PEMASOK, ALAMAT, KOTA, NO_TLP, NO_HP, EMAIL, BATAS_KREDIT, AKTIF)
+                        VALUES (NULL, @Kode, @Nama, @Alamat, '', @Tlp, '', '', 0, 1)
+                        """, new { Kode = kodePem, Nama = namaPem, Alamat = alamat, Tlp = tlp }, tx);
+                    await KasirApiService.Core.Services.UserLogService.WriteAsync(conn, tx, kdKar, kodePem, $"Auto-create Pemasok Scan Faktur: {namaPem}", "Insert");
+                    supCreated = true;
+                }
+                else if (!string.IsNullOrWhiteSpace(kodePem))
+                {
+                    namaPem = await conn.ExecuteScalarAsync<string?>(
+                        "SELECT FIRST 1 TRIM(NAMA_PEMASOK) FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)",
+                        new { K = kodePem }, tx) ?? kodePem;
+                }
+
+                var createdItems = new List<EnsureReceiptCreatedItemDto>();
+                var defaultSat = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_SATUAN) FROM SATUAN", transaction: tx) ?? "PCS";
+                var defaultDiv = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_DIVISI) FROM DIVISI", transaction: tx) ?? string.Empty;
+                var defaultKel = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_KELOMPOK) FROM KELOMPOK", transaction: tx) ?? string.Empty;
+                var thnProd = DateTime.Today.Year.ToString();
+
+                foreach (var it in req.NewItems ?? [])
+                {
+                    if (string.IsNullOrWhiteSpace(it.NamaBarang)) continue;
+
+                    var nextBid = await conn.ExecuteScalarAsync<long>("SELECT COALESCE(MAX(BID), 0) + 1 FROM BARANG", transaction: tx);
+                    var kdBrg = $"SF{nextBid:D6}";
+                    while (await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", new { K = kdBrg }, tx) > 0)
+                    {
+                        nextBid++;
+                        kdBrg = $"SF{nextBid:D6}";
+                    }
+                    var kdCari = kdBrg.Length >= 5 ? kdBrg[^5..] : kdBrg;
+
+                    var nm = TrimLen(it.NamaBarang, 300);
+                    var alias = TrimLen(nm, 30);
+                    var satRaw = string.IsNullOrWhiteSpace(it.Satuan) ? defaultSat : it.Satuan.Trim().ToUpperInvariant();
+                    var satExists = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM SATUAN WHERE UPPER(TRIM(KODE_SATUAN)) = UPPER(@S)", new { S = satRaw }, tx) > 0;
+                    var sat = satExists ? satRaw : defaultSat;
+                    if (sat.Length > 10) sat = sat[..10];
+
+                    var bc = TrimLen(it.Barcode, 50);
+                    if (string.IsNullOrEmpty(bc)) bc = kdBrg;
+
+                    var hb = Math.Max(0m, it.HrgBeli);
+                    var hj = it.HrgJual.HasValue && it.HrgJual.Value > 0m ? it.HrgJual.Value : Math.Round(hb * 1.15m, 0);
+                    var margin = hb > 0m && hj > 0m ? Math.Round((hj - hb) / hb * 100m, 2) : 0m;
+
+                    await conn.ExecuteAsync("""
+                        INSERT INTO BARANG (
+                            BID, KODE_BARANG, KODE_CARI, BARCODE, BARCODE2, NAMA_BARANG, ALIAS,
+                            SATUAN, DIVISI, KELOMPOK, PEMASOK, KODE_RAK, JENIS, THN_PRODUKSI, JML_REORDER,
+                            HRG_BELI, MARGIN, HRG_JUAL, HPP,
+                            STOK_MIN, STOK_MAKS, STOK_AWAL, STOK_MASUK, STOK_KELUAR, STOK_OPNAME, STOK_AKHIR,
+                            KETERANGAN, CEKFISIK, DPT_VOUCHER, STPOIN, POIN, POIN_PENUKARAN, KOMISI,
+                            KONSINYASI, STATUS_TRANS, AKTIF, TGLUPDATE, JAMUPDATE
+                        ) VALUES (
+                            NULL, @Kd, @Kc, @Bc, '', @Nm, @Alias,
+                            @Sat, @Div, @Kel, @Pem, '', 'Barang', @Thn, 0,
+                            @Hb, @Margin, @Hj, @Hb,
+                            0, 0, 0, 0, 0, 0, 0,
+                            'Auto-create Scan Faktur', 0, 0, 0, 0, 0, 0,
+                            0, 0, 1, CURRENT_DATE, CURRENT_TIME
+                        )
+                        """, new
+                    {
+                        Kd = kdBrg,
+                        Kc = kdCari,
+                        Bc = bc,
+                        Nm = nm,
+                        Alias = alias,
+                        Sat = sat,
+                        Div = defaultDiv,
+                        Kel = defaultKel,
+                        Pem = kodePem ?? string.Empty,
+                        Thn = thnProd,
+                        Hb = hb,
+                        Margin = margin,
+                        Hj = hj
+                    }, tx);
+                    await KasirApiService.Core.Services.UserLogService.WriteAsync(conn, tx, kdKar, kdBrg, $"Auto-create Barang Scan Faktur: {nm}", "Insert");
+                    createdItems.Add(new EnsureReceiptCreatedItemDto(it.TempId, kdBrg, nm, hb, hj, sat));
+                }
+
+                return new EnsureReceiptMastersResponse(kodePem, namaPem, supCreated, createdItems);
+            });
+
+            return Ok(ApiResponse<EnsureReceiptMastersResponse>.Ok(result));
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(500, ApiResponse<object>.Fail($"Gagal membuat master pemasok/produk baru: {ex.Message}"));
+        }
+    }
+
+    private static string TrimLen(string? s, int maxLen)
+    {
+        var t = (s ?? string.Empty).Trim();
+        return t.Length > maxLen ? t[..maxLen] : t;
     }
 
     private static string? GetStr(JsonElement el, string prop) =>

@@ -1,5 +1,6 @@
 using System.Globalization;
 using KasirApiService.Core.Models;
+using KasirApiService.Core.Reports;
 using QuestPDF.Fluent;
 using QuestPDF.Helpers;
 using QuestPDF.Infrastructure;
@@ -12,15 +13,18 @@ public sealed class SuppliersExportPdfDocument : IDocument
     private readonly string _title;
     private readonly string _printedBy;
     private readonly List<SupplierListItemDto> _rows;
+    private readonly CompanyProfileDto _company;
 
-    public SuppliersExportPdfDocument(string title, string printedBy, List<SupplierListItemDto> rows)
+    public SuppliersExportPdfDocument(string title, string printedBy, List<SupplierListItemDto> rows, CompanyProfileDto? company = null)
     {
         _title = string.IsNullOrWhiteSpace(title) ? "Daftar Pemasok Terpilih" : title;
         _printedBy = string.IsNullOrWhiteSpace(printedBy) ? "Admin" : printedBy;
         _rows = rows;
+        _company = company ?? new CompanyProfileDto("SIMPOS BackOffice", "", "", null);
+        PdfDocumentStyles.EnsureLicenseConfigured();
     }
 
-    public DocumentMetadata GetMetadata() => new() { Title = _title, Author = "SIMPOS BackOffice" };
+    public DocumentMetadata GetMetadata() => new() { Title = _title, Author = _company.Name };
 
     public void Compose(IDocumentContainer container)
     {
@@ -31,18 +35,11 @@ public sealed class SuppliersExportPdfDocument : IDocument
         container.Page(page =>
         {
             page.Size(PageSizes.A4.Landscape());
-            page.Margin(12, Unit.Millimetre);
-            page.DefaultTextStyle(x => x.FontSize(8).FontColor(Colors.Black));
+            page.Margin(24);
+            page.DefaultTextStyle(x => x.FontFamily("Arial").FontSize(7.5f).FontColor(PdfDocumentStyles.TextDark));
 
-            page.Header().PaddingBottom(6).Column(col =>
-            {
-                col.Item().Row(r =>
-                {
-                    r.RelativeItem().Text(_title).FontSize(14).Bold();
-                    r.AutoItem().Text($"{_rows.Count:N0} pemasok").FontSize(10).SemiBold().FontColor(Colors.Grey.Darken2);
-                });
-                col.Item().PaddingTop(2).LineHorizontal(1).LineColor(Colors.Grey.Darken2);
-            });
+            page.Header().Element(c =>
+                PdfDocumentStyles.ComposeHeader(c, _company, _title, $"Dicetak {PdfDocumentStyles.FormatDateLong(DateTime.Today)}", $"{_rows.Count:N0} pemasok · A4 Landscape"));
 
             page.Content().Table(table =>
             {
@@ -131,15 +128,18 @@ public sealed class CustomersExportPdfDocument : IDocument
     private readonly string _title;
     private readonly string _printedBy;
     private readonly List<CustomerListItemDto> _rows;
+    private readonly CompanyProfileDto _company;
 
-    public CustomersExportPdfDocument(string title, string printedBy, List<CustomerListItemDto> rows)
+    public CustomersExportPdfDocument(string title, string printedBy, List<CustomerListItemDto> rows, CompanyProfileDto? company = null)
     {
         _title = string.IsNullOrWhiteSpace(title) ? "Daftar Pelanggan Terpilih" : title;
         _printedBy = string.IsNullOrWhiteSpace(printedBy) ? "Admin" : printedBy;
         _rows = rows;
+        _company = company ?? new CompanyProfileDto("SIMPOS BackOffice", "", "", null);
+        PdfDocumentStyles.EnsureLicenseConfigured();
     }
 
-    public DocumentMetadata GetMetadata() => new() { Title = _title, Author = "SIMPOS BackOffice" };
+    public DocumentMetadata GetMetadata() => new() { Title = _title, Author = _company.Name };
 
     public void Compose(IDocumentContainer container)
     {
@@ -150,18 +150,11 @@ public sealed class CustomersExportPdfDocument : IDocument
         container.Page(page =>
         {
             page.Size(PageSizes.A4.Landscape());
-            page.Margin(12, Unit.Millimetre);
-            page.DefaultTextStyle(x => x.FontSize(8).FontColor(Colors.Black));
+            page.Margin(24);
+            page.DefaultTextStyle(x => x.FontFamily("Arial").FontSize(7.5f).FontColor(PdfDocumentStyles.TextDark));
 
-            page.Header().PaddingBottom(6).Column(col =>
-            {
-                col.Item().Row(r =>
-                {
-                    r.RelativeItem().Text(_title).FontSize(14).Bold();
-                    r.AutoItem().Text($"{_rows.Count:N0} pelanggan").FontSize(10).SemiBold().FontColor(Colors.Grey.Darken2);
-                });
-                col.Item().PaddingTop(2).LineHorizontal(1).LineColor(Colors.Grey.Darken2);
-            });
+            page.Header().Element(c =>
+                PdfDocumentStyles.ComposeHeader(c, _company, _title, $"Dicetak {PdfDocumentStyles.FormatDateLong(DateTime.Today)}", $"{_rows.Count:N0} pelanggan · A4 Landscape"));
 
             page.Content().Table(table =>
             {

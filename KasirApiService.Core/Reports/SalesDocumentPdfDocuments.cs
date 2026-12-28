@@ -11,7 +11,8 @@ public sealed record DocStoreInfo(
     string Phone,
     string Header1 = "",
     string Footer1 = "",
-    string Footer2 = "");
+    string Footer2 = "",
+    byte[]? LogoBytes = null);
 
 public sealed record DocLineItem(
     string Kode,
@@ -55,6 +56,48 @@ public sealed class SalesInvoicePdfDocument(SalesInvoicePdfModel model) : IDocum
     private const string Border = "#CBD5E1";
     private const string SoftBg = "#F1F5F9";
 
+    public static void ComposeDocHeader(
+        IContainer container,
+        DocStoreInfo store,
+        string docTitle,
+        string line1,
+        string line2,
+        bool tiny)
+    {
+        if (tiny)
+        {
+            container.Column(col =>
+            {
+                col.Item().Row(row =>
+                {
+                    if (store.LogoBytes is { Length: > 0 })
+                    {
+                        row.ConstantItem(22).Height(22).AlignMiddle().AlignCenter().Image(store.LogoBytes).FitArea();
+                        row.ConstantItem(6);
+                    }
+                    row.RelativeItem(1.5f).Column(left =>
+                    {
+                        left.Item().Text(store.StoreName).Bold().FontSize(8.8f).FontColor(PdfDocumentStyles.PrimaryColor);
+                        if (!string.IsNullOrWhiteSpace(store.Address))
+                            left.Item().Text(store.Address).FontSize(6f).FontColor(PdfDocumentStyles.TextMuted);
+                    });
+                    row.RelativeItem(1f).AlignRight().Column(right =>
+                    {
+                        right.Item().Text(docTitle).Bold().FontSize(8f).FontColor(PdfDocumentStyles.PrimaryColor);
+                        right.Item().Text(line1).Bold().FontSize(7.1f);
+                        if (!string.IsNullOrWhiteSpace(line2))
+                            right.Item().Text(line2).FontSize(6.2f).FontColor(PdfDocumentStyles.TextMuted);
+                    });
+                });
+                col.Item().PaddingVertical(3).LineHorizontal(1f).LineColor(PdfDocumentStyles.PrimaryColor);
+            });
+            return;
+        }
+
+        var profile = new KasirApiService.Core.Models.CompanyProfileDto(store.StoreName, store.Address, store.Phone, store.LogoBytes);
+        PdfDocumentStyles.ComposeHeader(container, profile, docTitle, line1, line2);
+    }
+
     public DocumentMetadata GetMetadata() => new() { Title = $"Faktur Penjualan {model.Notrans}", Author = "SIMPOS" };
 
     public void Compose(IDocumentContainer container)
@@ -74,25 +117,7 @@ public sealed class SalesInvoicePdfDocument(SalesInvoicePdfModel model) : IDocum
 
             page.Header().Column(col =>
             {
-                col.Item().Row(row =>
-                {
-                    row.RelativeItem(1.5f).Column(left =>
-                    {
-                        left.Item().Text(model.Store.StoreName).Bold().FontSize(baseFs + (tiny ? 2f : 4f)).FontColor(Accent);
-                        if (!string.IsNullOrWhiteSpace(model.Store.Address))
-                            left.Item().Text(model.Store.Address).FontSize(baseFs - 0.8f).FontColor("#475569");
-                        if (!string.IsNullOrWhiteSpace(model.Store.Phone))
-                            left.Item().Text($"Telp. {model.Store.Phone}").FontSize(baseFs - 0.8f).FontColor("#475569");
-                    });
-                    row.RelativeItem(1f).AlignRight().Column(right =>
-                    {
-                        right.Item().Text("FAKTUR PENJUALAN").Bold().FontSize(baseFs + (tiny ? 1.2f : 2.5f)).FontColor(Accent);
-                        right.Item().Text($"No. {model.Notrans}").Bold().FontSize(baseFs + 0.3f);
-                        right.Item().Text($"Tgl: {model.Tanggal} {model.Jam}".Trim()).FontSize(baseFs - 0.6f).FontColor("#475569");
-                    });
-                });
-
-                col.Item().PaddingVertical(3).LineHorizontal(1f).LineColor(Accent);
+                col.Item().Element(h => ComposeDocHeader(h, model.Store, "FAKTUR PENJUALAN", $"No. {model.Notrans}", $"Tgl: {model.Tanggal} {model.Jam}".Trim(), tiny));
 
                 col.Item().PaddingBottom(4).Row(r =>
                 {
@@ -266,25 +291,7 @@ public sealed class DeliveryNotePdfDocument(DeliveryNotePdfModel model) : IDocum
 
             page.Header().Column(col =>
             {
-                col.Item().Row(row =>
-                {
-                    row.RelativeItem(1.5f).Column(left =>
-                    {
-                        left.Item().Text(model.Store.StoreName).Bold().FontSize(baseFs + 4f).FontColor(Accent);
-                        if (!string.IsNullOrWhiteSpace(model.Store.Address))
-                            left.Item().Text(model.Store.Address).FontSize(baseFs - 0.8f).FontColor("#475569");
-                        if (!string.IsNullOrWhiteSpace(model.Store.Phone))
-                            left.Item().Text($"Telp. {model.Store.Phone}").FontSize(baseFs - 0.8f).FontColor("#475569");
-                    });
-                    row.RelativeItem(1f).AlignRight().Column(right =>
-                    {
-                        right.Item().Text("SURAT JALAN").Bold().FontSize(baseFs + 3.5f).FontColor(Accent);
-                        right.Item().Text($"No. {model.Notrans}").Bold();
-                        right.Item().Text($"Tanggal: {model.Tanggal}").FontSize(baseFs - 0.6f).FontColor("#475569");
-                    });
-                });
-
-                col.Item().PaddingVertical(4).LineHorizontal(1f).LineColor(Accent);
+                col.Item().Element(h => SalesInvoicePdfDocument.ComposeDocHeader(h, model.Store, "SURAT JALAN", $"No. {model.Notrans}", $"Tanggal: {model.Tanggal}", false));
 
                 col.Item().Border(0.5f).BorderColor(Border).Background(SoftBg).Padding(6).Row(r =>
                 {
@@ -407,22 +414,8 @@ public sealed class SalesReturnPdfDocument(SalesReturnPdfModel model) : IDocumen
 
             page.Header().Column(col =>
             {
-                col.Item().Row(row =>
-                {
-                    row.RelativeItem(1.4f).Column(left =>
-                    {
-                        left.Item().Text(model.Store.StoreName).Bold().FontSize(baseFs + 3.5f);
-                        if (!string.IsNullOrWhiteSpace(model.Store.Address))
-                            left.Item().Text(model.Store.Address).FontSize(baseFs - 0.8f).FontColor("#475569");
-                    });
-                    row.RelativeItem(1f).AlignRight().Column(right =>
-                    {
-                        right.Item().Text("BUKTI RETUR PENJUALAN").Bold().FontSize(baseFs + 2.5f).FontColor(Accent);
-                        right.Item().Text($"No. Retur: {model.NoRetur}").Bold();
-                        right.Item().Text($"Ref. Faktur: {model.RefFaktur}").FontSize(baseFs - 0.5f).FontColor("#475569");
-                    });
-                });
-                col.Item().PaddingVertical(4).LineHorizontal(1f).LineColor(Accent);
+                col.Item().Element(h => SalesInvoicePdfDocument.ComposeDocHeader(h, model.Store, "BUKTI RETUR PENJUALAN", $"No. Retur: {model.NoRetur}", $"Ref. Faktur: {model.RefFaktur}", false));
+
                 col.Item().PaddingBottom(6).Row(r =>
                 {
                     r.RelativeItem().Text($"Pelanggan: {model.Pelanggan}  |  Metode: {model.Metode}");
@@ -536,25 +529,8 @@ public sealed class CashierDepositPdfDocument(CashierDepositPdfModel model) : ID
             page.Margin(14, Unit.Millimetre);
             page.DefaultTextStyle(x => x.FontSize(9.5f).FontColor("#0F172A"));
 
-            page.Header().Column(col =>
-            {
-                col.Item().Row(r =>
-                {
-                    r.RelativeItem().Column(l =>
-                    {
-                        l.Item().Text(model.Store.StoreName).Bold().FontSize(14).FontColor(Accent);
-                        if (!string.IsNullOrWhiteSpace(model.Store.Address))
-                            l.Item().Text(model.Store.Address).FontSize(8.5f).FontColor("#475569");
-                    });
-                    r.RelativeItem().AlignRight().Column(rt =>
-                    {
-                        rt.Item().Text("LAPORAN SETORAN KASIR").Bold().FontSize(13).FontColor(Accent);
-                        rt.Item().Text($"No. Setor: {model.Notrans}").Bold();
-                        rt.Item().Text($"Kasir: {model.Kasir}  |  {model.Tanggal}").FontSize(8.5f).FontColor("#475569");
-                    });
-                });
-                col.Item().PaddingVertical(6).LineHorizontal(1.2f).LineColor(Accent);
-            });
+            page.Header().Element(h =>
+                SalesInvoicePdfDocument.ComposeDocHeader(h, model.Store, "LAPORAN SETORAN KASIR", $"No. Setor: {model.Notrans}", $"Kasir: {model.Kasir}  |  {model.Tanggal}", false));
 
             page.Content().Column(col =>
             {

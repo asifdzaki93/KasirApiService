@@ -629,6 +629,7 @@ public sealed class InventoryPurchasingService
                     SET STOK_OPNAME = COALESCE(STOK_OPNAME, 0) + @Diff,
                         STOK_AKHIR = COALESCE(STOK_AWAL, 0) + COALESCE(STOK_MASUK, 0) - COALESCE(STOK_KELUAR, 0) + (COALESCE(STOK_OPNAME, 0) + @Diff),
                         STOK_FISIK = @Fisik,
+                        TGLOPNAME_LALU = TGLOPNAME_AKHIR,
                         TGLOPNAME_AKHIR = CURRENT_DATE
                     WHERE TRIM(KODE_BARANG) = @Kd
                     """, new { Diff = diff, Fisik = item.StokFisik, Kd = item.KodeBarang.Trim() }, tx);

@@ -64,6 +64,8 @@ public sealed class MasterCatalogService
         public string Keterangan { get; init; } = string.Empty;
         public DateTime? TglBeliAkhir { get; init; }
         public DateTime? TglJualAkhir { get; init; }
+        public DateTime? TglOpnameLalu { get; init; }
+        public DateTime? TglOpnameAkhir { get; init; }
         public int Aktif { get; init; } = 1;
         public string? Gambar { get; init; }
         public DateTime? ExpDate { get; init; }
@@ -112,6 +114,8 @@ public sealed class MasterCatalogService
             ["KETERANGAN"] = Keterangan,
             ["TGL_BELI_AKHIR"] = TglBeliAkhir,
             ["TGL_JUAL_AKHIR"] = TglJualAkhir,
+            ["TGLOPNAME_LALU"] = TglOpnameLalu,
+            ["TGLOPNAME_AKHIR"] = TglOpnameAkhir,
             ["AKTIF"] = Aktif,
             ["GAMBAR"] = Gambar,
             ["EXP_DATE"] = ExpDate
@@ -218,6 +222,7 @@ public sealed class MasterCatalogService
                 COALESCE(POIN_PENUKARAN, 0) AS POIN_PENUKARAN, COALESCE(KOMISI, 0) AS KOMISI,
                 COALESCE(KONSINYASI, 0) AS KONSINYASI, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN,
                 TGL_BELI_AKHIR, TGL_JUAL_AKHIR,
+                TGLOPNAME_LALU, TGLOPNAME_AKHIR,
                 COALESCE(AKTIF, 1) AS AKTIF,
                 CASE WHEN GAMBAR IS NOT NULL THEN 1 ELSE 0 END AS HAS_GAMBAR,
                 "EXP" AS EXP_DATE
@@ -283,6 +288,8 @@ public sealed class MasterCatalogService
                 Keterangan = Str(r.KETERANGAN),
                 TglBeliAkhir = Date(r.TGL_BELI_AKHIR),
                 TglJualAkhir = Date(r.TGL_JUAL_AKHIR),
+                TglOpnameLalu = Date(r.TGLOPNAME_LALU),
+                TglOpnameAkhir = Date(r.TGLOPNAME_AKHIR),
                 Aktif = Int(r.AKTIF, 1),
                 Gambar = hasGambar ? $"/api/master/items/{Uri.EscapeDataString(kb)}/image" : null,
                 ExpDate = Date(r.EXP_DATE),
