@@ -1,3 +1,4 @@
+using KasirApiService.Core.Config;
 using KasirApiService.Host.Services;
 
 namespace KasirApiService.Tests;
@@ -81,6 +82,92 @@ public sealed class AiAndSettingsSyncTests : IDisposable
         Assert.Equal("11", all["ppnPersen"]);
         Assert.Equal("24", all["masaAktifMemberBulan"]);
         Assert.False(all.ContainsKey("unknownIgnoredKey"));
+    }
+
+    [Fact]
+    public void SettingIniSyncHelper_ReadsAndWritesOnlySyncedApplicationFlags()
+    {
+        var iniPath = Path.Combine(_tempDir, "Setting.ini");
+        File.WriteAllText(iniPath, """
+            [PathLoc]
+            ComputerName=localhost
+            Port=3050
+            DatabaseLoc=D:\Data\DATA.FDB
+
+            [Application]
+            FirstInstall=0
+            TambahJmlBrgSama=1
+            HargaLbhRendah=1
+            Protek=0
+            KonfirmasiBHP=0
+            ONLINE=0
+            LAYAR=0
+            TINGKAT=0
+            FontSize=7.2
+            """);
+
+        var initial = SettingIniSyncHelper.ReadApplicationFlags(iniPath);
+        Assert.Equal("1", initial["updateJmlBarangSama"]);
+        Assert.Equal("1", initial["blockBelowCost"]);
+        Assert.Equal("0", initial["proteksiDeleteKasir"]);
+        Assert.Equal("0", initial["aktifHargaBertingkat"]);
+
+        var updated = SettingIniSyncHelper.WriteApplicationFlags(new Dictionary<string, string?>
+        {
+            ["blockBelowCost"] = "0",
+            ["proteksiDeleteKasir"] = "1",
+            ["aktifHargaBertingkat"] = "1",
+            ["aktifDualDisplay"] = "1",
+            ["aktifAndroidOnline"] = "1",
+            ["tampilBhpTransaksi"] = "1",
+            ["updateJmlBarangSama"] = "0"
+        }, iniPath);
+
+        Assert.True(updated);
+        var text = File.ReadAllText(iniPath);
+        Assert.Contains("DatabaseLoc=D:\\Data\\DATA.FDB", text);
+        Assert.Contains("FirstInstall=0", text);
+        Assert.Contains("FontSize=7.2", text);
+        Assert.Contains("HargaLbhRendah=0", text);
+        Assert.Contains("Protek=1", text);
+        Assert.Contains("TINGKAT=1", text);
+        Assert.Contains("LAYAR=1", text);
+        Assert.Contains("ONLINE=1", text);
+        Assert.Contains("KonfirmasiBHP=1", text);
+        Assert.Contains("TambahJmlBrgSama=0", text);
+    }
+
+    [Fact]
+    public void ExtendedSettingsStore_SyncsWithSettingIniWhenEnabled()
+    {
+        var iniPath = Path.Combine(_tempDir, "SettingSync.ini");
+        File.WriteAllText(iniPath, """
+            [Application]
+            HargaLbhRendah=1
+            TambahJmlBrgSama=0
+            Protek=1
+            KonfirmasiBHP=0
+            ONLINE=0
+            LAYAR=0
+            TINGKAT=0
+            """);
+        var jsonPath = Path.Combine(_tempDir, "ext_sync.json");
+        var store = new ExtendedSettingsStore(jsonPath, iniPath, syncWithSettingIni: true);
+
+        Assert.True(store.SettingIniSynced);
+        Assert.True(store.GetBool("blockBelowCost"));
+        Assert.False(store.GetBool("updateJmlBarangSama"));
+        Assert.True(store.GetBool("proteksiDeleteKasir"));
+
+        store.MergeUpdate(new Dictionary<string, string?>
+        {
+            ["blockBelowCost"] = "0",
+            ["aktifDualDisplay"] = "1"
+        });
+
+        var iniAfter = SettingIniSyncHelper.ReadApplicationFlags(iniPath);
+        Assert.Equal("0", iniAfter["blockBelowCost"]);
+        Assert.Equal("1", iniAfter["aktifDualDisplay"]);
     }
 }
 

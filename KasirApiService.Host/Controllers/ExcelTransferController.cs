@@ -1,4 +1,6 @@
 using System.Security.Claims;
+using Dapper;
+using KasirApiService.Core.Data;
 using KasirApiService.Core.Models;
 using KasirApiService.Core.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -17,10 +19,45 @@ namespace KasirApiService.Host.Controllers;
 public sealed class ExcelTransferController : ControllerBase
 {
     private readonly ExcelImportExportService _excel;
+    private readonly IFirebirdDbFactory _db;
 
-    public ExcelTransferController(ExcelImportExportService excel)
+    public ExcelTransferController(ExcelImportExportService excel, IFirebirdDbFactory db)
     {
         _excel = excel;
+        _db = db;
+    }
+
+    /// <summary>
+    /// Mengembalikan jumlah baris terkini pada masing-masing 8 tabel master untuk badge Ekspor Excel.
+    /// </summary>
+    [HttpGet("counts")]
+    public async Task<IActionResult> GetSheetCounts()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var counts = await conn.QueryFirstAsync<dynamic>("""
+            SELECT FIRST 1
+                (SELECT COUNT(*) FROM BARANG) AS BARANG,
+                (SELECT COUNT(*) FROM KONVERSI_SATUAN) AS KONVERSI,
+                (SELECT COUNT(*) FROM DIVISI) AS DIVISI,
+                (SELECT COUNT(*) FROM SATUAN) AS SATUAN,
+                (SELECT COUNT(*) FROM KELOMPOK) AS KELOMPOK,
+                (SELECT COUNT(*) FROM PEMASOK) AS PEMASOK,
+                (SELECT COUNT(*) FROM KARYAWAN) AS KARYAWAN,
+                (SELECT COUNT(*) FROM PELANGGAN) AS PELANGGAN
+            FROM RDB$DATABASE
+            """);
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            barang = Convert.ToInt32(counts.BARANG ?? 0),
+            konversi = Convert.ToInt32(counts.KONVERSI ?? 0),
+            divisi = Convert.ToInt32(counts.DIVISI ?? 0),
+            satuan = Convert.ToInt32(counts.SATUAN ?? 0),
+            kelompok = Convert.ToInt32(counts.KELOMPOK ?? 0),
+            pemasok = Convert.ToInt32(counts.PEMASOK ?? 0),
+            karyawan = Convert.ToInt32(counts.KARYAWAN ?? 0),
+            pelanggan = Convert.ToInt32(counts.PELANGGAN ?? 0)
+        }));
     }
 
     /// <summary>

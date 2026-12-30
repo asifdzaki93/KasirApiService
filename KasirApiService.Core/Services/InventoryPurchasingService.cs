@@ -10,6 +10,49 @@ public sealed class InventoryPurchasingService
 
     public InventoryPurchasingService(IFirebirdDbFactory db) => _db = db;
 
+    private static string PickNonEmpty(string fallback, params string?[] candidates)
+    {
+        foreach (var c in candidates)
+            if (!string.IsNullOrWhiteSpace(c)) return c.Trim();
+        return fallback;
+    }
+
+    private static DateTime ComputeInstallmentDate(DateTime baseDate, string? jenisCicilan, int stepIndex)
+    {
+        var j = (jenisCicilan ?? "Bulanan").Trim().ToLowerInvariant();
+        return j switch
+        {
+            "harian" => baseDate.AddDays(stepIndex - 1).Date,
+            "mingguan" => baseDate.AddDays((stepIndex - 1) * 7).Date,
+            _ => baseDate.AddMonths(stepIndex - 1).Date
+        };
+    }
+
+    private static async Task InsertPurchaseInstallmentsAsync(
+        System.Data.IDbConnection conn,
+        System.Data.IDbTransaction tx,
+        string notrans,
+        decimal totalKredit,
+        int jmlCicilan,
+        string? jenisCicilan,
+        DateTime? tglJatuhTempo,
+        string kdKar,
+        string nmKar)
+    {
+        int count = Math.Clamp(jmlCicilan, 1, 36);
+        decimal per = Math.Floor(totalKredit / count);
+        decimal remainder = totalKredit - (per * count);
+        var baseDate = (tglJatuhTempo ?? DateTime.Today.AddDays(30)).Date;
+        for (int i = 1; i <= count; i++)
+        {
+            decimal amount = i == count ? per + remainder : per;
+            await conn.ExecuteAsync("""
+                INSERT INTO TRANS_BELI_CICILAN (NOTRANS, SETORANKE, TGLSETOR, JMLBAYAR, JMLTERBAYAR, TERBAYAR, KODE_KARYAWAN, NAMA_KARYAWAN)
+                VALUES (@No, @Ke, @Tgl, @Jml, 0, 0, @KdKar, @NmKar)
+                """, new { No = notrans, Ke = i, Tgl = ComputeInstallmentDate(baseDate, jenisCicilan, i), Jml = amount, KdKar = kdKar, NmKar = nmKar }, tx);
+        }
+    }
+
     public async Task<object> CreatePurchaseAsync(CreatePurchaseRequest req, string kodeKaryawan, string namaKaryawan)
     {
         if (req.Items.Count == 0)
@@ -20,10 +63,8 @@ public sealed class InventoryPurchasingService
             var seting = await conn.QueryFirstAsync<dynamic>(
                 "SELECT FIRST 1 TRIM(PREFIK_BELI) AS PREFIK_BELI, TRIM(GUDANG_PEMBELIAN) AS GUDANG_PEMBELIAN, COALESCE(UPDATE_HRGBELI, 1) AS UPD_BELI, COALESCE(UPDATE_HRGJUAL, 0) AS UPD_JUAL FROM SETING",
                 transaction: tx);
-            string prefik = Convert.ToString(seting.PREFIK_BELI) ?? "PO";
-            string gudang = string.IsNullOrWhiteSpace(req.KodeGudang)
-                ? (Convert.ToString(seting.GUDANG_PEMBELIAN) ?? "GD01")
-                : req.KodeGudang.Trim();
+            string prefik = PickNonEmpty("PO", Convert.ToString(seting.PREFIK_BELI));
+            string gudang = PickNonEmpty("GD01", req.KodeGudang, Convert.ToString(seting.GUDANG_PEMBELIAN));
 
             var periode = await conn.ExecuteScalarAsync<string?>(
                 "SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx)
@@ -36,23 +77,72 @@ public sealed class InventoryPurchasingService
             var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_TRANS_BELI_ID, 1) FROM RDB$DATABASE", transaction: tx);
             string notrans = $"{prefik}{DateTime.Now:yyMMdd}{nextTid:D6}";
 
-            decimal totalBeli = req.Items.Sum(i => (i.HargaBeli * i.Qty) - i.Diskon) - req.Potongan + req.BiayaLain;
-            int statusTerbayar = req.CaraBayar.Equals("Kredit", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+            decimal itemsTotal = req.Items.Sum(i => (i.HargaBeli * i.Qty) - i.Diskon);
+            decimal baseTotal = Math.Max(0m, itemsTotal - req.Potongan + req.BiayaLain);
+            decimal biayaAdmin = req.BiayaAdmin > 0m
+                ? req.BiayaAdmin
+                : (req.BiayaAdminPersen > 0m ? Math.Round(baseTotal * req.BiayaAdminPersen / 100m, 0) : 0m);
+            decimal totalBeli = Math.Max(0m, baseTotal + biayaAdmin);
+
+            string caraBayar = string.IsNullOrWhiteSpace(req.CaraBayar) ? "Tunai" : req.CaraBayar.Trim();
+            bool isKredit = caraBayar.Equals("Kredit", StringComparison.OrdinalIgnoreCase);
+            bool isGiro = caraBayar.Equals("Giro", StringComparison.OrdinalIgnoreCase);
+
+            if (isGiro && !req.IsOrderOnly)
+            {
+                if (string.IsNullOrWhiteSpace(req.NoBg))
+                    throw new ArgumentException("Nomor Bilyet Giro wajib diisi untuk cara bayar Giro.");
+                if (req.JmlBg <= 0m)
+                    throw new ArgumentException("Nominal Bilyet Giro harus lebih dari 0.");
+            }
+
             int statusBeli = req.IsOrderOnly ? 0 : 1;
-            decimal jmlBayarEfektif = statusTerbayar == 0 ? Math.Max(0m, req.JmlBayar) : (req.JmlBayar > 0 ? req.JmlBayar : totalBeli);
-            decimal totalKredit = statusTerbayar == 0 ? Math.Max(0m, totalBeli - jmlBayarEfektif) : 0m;
-            if (statusTerbayar == 0 && totalKredit <= 0m) statusTerbayar = 1;
+            decimal jmlBayarEfektif;
+            decimal jmlBgEfektif = 0m;
+            decimal totalKredit;
+            int statusTerbayar;
+            string jenisCicilan = string.IsNullOrWhiteSpace(req.JenisCicilan) ? "Bulanan" : req.JenisCicilan.Trim();
+            int jmlCicilanEfektif = isKredit ? Math.Max(1, req.JmlCicilan) : 0;
+
+            if (isKredit)
+            {
+                jmlBayarEfektif = Math.Max(0m, req.JmlBayar);
+                totalKredit = Math.Max(0m, totalBeli - jmlBayarEfektif);
+                statusTerbayar = totalKredit <= 0m ? 1 : 0;
+            }
+            else if (isGiro)
+            {
+                jmlBayarEfektif = Math.Max(0m, req.JmlBayar);
+                jmlBgEfektif = Math.Max(0m, req.JmlBg);
+                totalKredit = Math.Max(0m, totalBeli - jmlBayarEfektif - jmlBgEfektif);
+                statusTerbayar = totalKredit <= 0m ? 1 : 0;
+                if (totalKredit > 0m) jmlCicilanEfektif = Math.Max(1, req.JmlCicilan);
+            }
+            else
+            {
+                jmlBayarEfektif = req.JmlBayar > 0m ? req.JmlBayar : totalBeli;
+                totalKredit = 0m;
+                statusTerbayar = 1;
+            }
+
+            string noRefBayar = req.NoRef?.Trim() ?? string.Empty;
+            string noBg = isGiro ? (req.NoBg?.Trim() ?? string.Empty) : string.Empty;
+            DateTime? tglBg = isGiro ? (req.TglBg?.Date ?? DateTime.Today.AddDays(30)) : null;
 
             await conn.ExecuteAsync("""
                 INSERT INTO TRANS_BELI (
                     NOTRANS, KODE, NOFAKTUR, TGL_TRANS, KETERANGAN, KODE_PEMASOK, NAMA_PEMASOK,
                     CARA_BAYAR, KODE_KARYAWAN, NAMA_KARYAWAN, POTONGAN, BIAYA_LAIN,
-                    STATUS_BELI, TERKIRIM, JML_CICILAN, TGL_JTH_TEMPO, TOTAL_KREDIT,
+                    BIAYA_ADMIN_PERSEN, BIAYA_ADMIN, NOREF,
+                    NOBG, JMLBG, TGLBG,
+                    STATUS_BELI, TERKIRIM, JNS_CICILAN, JML_CICILAN, TGL_JTH_TEMPO, TOTAL_KREDIT,
                     JML_BAYAR, STATUS_TERBAYAR, KODE_PERIODE
                 ) VALUES (
                     @Notrans, @Kode, @NoFaktur, CURRENT_DATE, @Ket, @KdPem, @NmPem,
                     @CaraBayar, @KdKar, @NmKar, @Potongan, @BiayaLain,
-                    @StatusBeli, @StatusBeli, @JmlCicilan, @TglJthTempo, @TotalKredit,
+                    @BiayaAdminPersen, @BiayaAdmin, @NoRef,
+                    @NoBg, @JmlBg, @TglBg,
+                    @StatusBeli, @StatusBeli, @JnsCicilan, @JmlCicilan, @TglJthTempo, @TotalKredit,
                     @JmlBayar, @StatusTerbayar, @Periode
                 )
                 """, new
@@ -63,14 +153,21 @@ public sealed class InventoryPurchasingService
                 Ket = req.Keterangan,
                 KdPem = req.KodePemasok.Trim(),
                 NmPem = namaPemasok,
-                req.CaraBayar,
+                CaraBayar = caraBayar,
                 KdKar = kodeKaryawan,
                 NmKar = namaKaryawan,
                 req.Potongan,
                 req.BiayaLain,
+                BiayaAdminPersen = req.BiayaAdminPersen,
+                BiayaAdmin = biayaAdmin,
+                NoRef = noRefBayar,
+                NoBg = noBg,
+                JmlBg = jmlBgEfektif,
+                TglBg = tglBg,
                 StatusBeli = statusBeli,
-                req.JmlCicilan,
-                TglJthTempo = req.TglJatuhTempo?.Date,
+                JnsCicilan = isKredit || (isGiro && totalKredit > 0m) ? jenisCicilan : "",
+                JmlCicilan = jmlCicilanEfektif,
+                TglJthTempo = (isKredit || (isGiro && totalKredit > 0m)) ? req.TglJatuhTempo?.Date : null,
                 TotalKredit = totalKredit,
                 JmlBayar = jmlBayarEfektif,
                 StatusTerbayar = statusTerbayar,
@@ -96,6 +193,7 @@ public sealed class InventoryPurchasingService
                         SET STOK_MASUK = COALESCE(STOK_MASUK, 0) + @Qty,
                             HRG_BELI = CASE WHEN @UpdBeli = 1 THEN @HrgBeli ELSE HRG_BELI END,
                             HRG_JUAL = CASE WHEN @UpdJual = 1 AND @HrgJual > 0 THEN @HrgJual ELSE HRG_JUAL END,
+                            "EXP" = CASE WHEN @HasExp = 1 THEN CAST(@ExpDate AS DATE) ELSE "EXP" END,
                             TGL_BELI_AKHIR = CURRENT_DATE,
                             STATUS_TRANS = 1
                         WHERE TRIM(KODE_BARANG) = @Kd
@@ -106,6 +204,8 @@ public sealed class InventoryPurchasingService
                         UpdJual = Convert.ToInt32(seting.UPD_JUAL),
                         HrgBeli = item.HargaBeli,
                         HrgJual = item.HargaJual ?? 0m,
+                        HasExp = item.ExpDate.HasValue ? 1 : 0,
+                        ExpDate = item.ExpDate?.Date,
                         Kd = item.KodeBarang.Trim()
                     }, tx);
                 }
@@ -139,20 +239,21 @@ public sealed class InventoryPurchasingService
                 }
             }
 
-            if (statusTerbayar == 0 && totalKredit > 0m && req.JmlCicilan > 0 && !req.IsOrderOnly)
+            if (isGiro && !req.IsOrderOnly && !string.IsNullOrWhiteSpace(noBg) && jmlBgEfektif > 0m)
             {
-                decimal per = Math.Round(totalKredit / req.JmlCicilan, 2);
-                var baseDate = req.TglJatuhTempo ?? DateTime.Today.AddMonths(1);
-                for (int i = 1; i <= req.JmlCicilan; i++)
-                {
-                    await conn.ExecuteAsync("""
-                        INSERT INTO TRANS_BELI_CICILAN (NOTRANS, SETORANKE, TGLSETOR, JMLBAYAR, JMLTERBAYAR, TERBAYAR, KODE_KARYAWAN, NAMA_KARYAWAN)
-                        VALUES (@No, @Ke, @Tgl, @Jml, 0, 0, @KdKar, @NmKar)
-                        """, new { No = notrans, Ke = i, Tgl = baseDate.AddMonths(i - 1).Date, Jml = per, KdKar = kodeKaryawan, NmKar = namaKaryawan }, tx);
-                }
+                var bgKet = $"Pembelian {notrans} - {namaPemasok}" + (string.IsNullOrWhiteSpace(req.KodeBank) ? "" : $" ({req.KodeBank.Trim()})");
+                await conn.ExecuteAsync("""
+                    INSERT INTO TRANS_BG (NO_BG, JML_BG, TGL_PROSES, JATUH_TEMPO, NOREF, KETERANGAN, KODE_KARYAWAN, NAMA_KARYAWAN)
+                    VALUES (@Bg, @Jml, CURRENT_DATE, @Jt, @Ref, @Ket, @KdKar, @NmKar)
+                    """, new { Bg = noBg, Jml = jmlBgEfektif, Jt = tglBg!.Value, Ref = notrans, Ket = bgKet, KdKar = kodeKaryawan, NmKar = namaKaryawan }, tx);
             }
 
-            return new { Notrans = notrans, TotalBeli = totalBeli, ItemCount = req.Items.Count, Gudang = gudang, IsOrderOnly = req.IsOrderOnly };
+            if (statusTerbayar == 0 && totalKredit > 0m && !req.IsOrderOnly)
+            {
+                await InsertPurchaseInstallmentsAsync(conn, tx, notrans, totalKredit, jmlCicilanEfektif, jenisCicilan, req.TglJatuhTempo, kodeKaryawan, namaKaryawan);
+            }
+
+            return new { Notrans = notrans, TotalBeli = totalBeli, ItemCount = req.Items.Count, Gudang = gudang, IsOrderOnly = req.IsOrderOnly, CaraBayar = caraBayar, StatusTerbayar = statusTerbayar };
         });
     }
 
@@ -179,11 +280,7 @@ public sealed class InventoryPurchasingService
             var seting = await conn.QueryFirstAsync<dynamic>(
                 "SELECT FIRST 1 TRIM(GUDANG_PEMBELIAN) AS GUDANG_PEMBELIAN, COALESCE(UPDATE_HRGBELI, 1) AS UPD_BELI, COALESCE(UPDATE_HRGJUAL, 0) AS UPD_JUAL FROM SETING",
                 transaction: tx);
-            var gudang = !string.IsNullOrWhiteSpace(req?.KodeGudang)
-                ? req!.KodeGudang!.Trim()
-                : !string.IsNullOrWhiteSpace(kodeGudang)
-                    ? kodeGudang.Trim()
-                    : (Convert.ToString(seting.GUDANG_PEMBELIAN) ?? "GD01");
+            var gudang = PickNonEmpty("GD01", req?.KodeGudang, kodeGudang, Convert.ToString(seting.GUDANG_PEMBELIAN));
             int updBeli = Convert.ToInt32(seting.UPD_BELI);
             int updJual = Convert.ToInt32(seting.UPD_JUAL);
 
@@ -272,11 +369,44 @@ public sealed class InventoryPurchasingService
                 : (Convert.ToString(po.CATATAN)?.Trim() ?? string.Empty);
 
             decimal subtotalItems = realizedItems.Sum(i => (i.HargaBeli * i.Qty) - i.Diskon);
-            decimal totalBeli = Math.Max(0m, subtotalItems - potongan + biayaLain);
-            int statusTerbayar = caraBayar.Equals("Kredit", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
-            decimal jmlBayar = req?.JmlBayar is > 0 ? req.JmlBayar.Value : (statusTerbayar == 1 ? totalBeli : 0m);
-            int jmlCicilan = statusTerbayar == 0 ? (req?.JmlCicilan ?? 0) : 0;
-            DateTime? tglJthTempo = req?.TglJatuhTempo?.Date ?? (po.TGL_JTH_TEMPO is null or DBNull ? null : Convert.ToDateTime(po.TGL_JTH_TEMPO).Date);
+            decimal baseTotal = Math.Max(0m, subtotalItems - potongan + biayaLain);
+            decimal biayaAdminPersen = req?.BiayaAdminPersen ?? 0m;
+            decimal biayaAdmin = (req?.BiayaAdmin ?? 0m) > 0m
+                ? req!.BiayaAdmin
+                : (biayaAdminPersen > 0m ? Math.Round(baseTotal * biayaAdminPersen / 100m, 0) : 0m);
+            decimal totalBeli = Math.Max(0m, baseTotal + biayaAdmin);
+
+            bool isKredit = caraBayar.Equals("Kredit", StringComparison.OrdinalIgnoreCase);
+            bool isGiro = caraBayar.Equals("Giro", StringComparison.OrdinalIgnoreCase);
+            if (isGiro)
+            {
+                if (string.IsNullOrWhiteSpace(req?.NoBg))
+                    throw new ArgumentException("Nomor Bilyet Giro wajib diisi untuk cara bayar Giro.");
+                if ((req?.JmlBg ?? 0m) <= 0m)
+                    throw new ArgumentException("Nominal Bilyet Giro harus lebih dari 0.");
+            }
+
+            string jenisCicilan = string.IsNullOrWhiteSpace(req?.JenisCicilan) ? "Bulanan" : req!.JenisCicilan!.Trim();
+            decimal jmlBayar = isKredit
+                ? Math.Max(0m, req?.JmlBayar ?? 0m)
+                : isGiro
+                    ? Math.Max(0m, req?.JmlBayar ?? 0m)
+                    : (req?.JmlBayar is > 0 ? req.JmlBayar.Value : totalBeli);
+            decimal jmlBgEfektif = isGiro ? Math.Max(0m, req?.JmlBg ?? 0m) : 0m;
+            decimal totalKredit = isKredit
+                ? Math.Max(0m, totalBeli - jmlBayar)
+                : isGiro
+                    ? Math.Max(0m, totalBeli - jmlBayar - jmlBgEfektif)
+                    : 0m;
+            int statusTerbayar = totalKredit <= 0m ? 1 : 0;
+            int jmlCicilan = statusTerbayar == 0 ? Math.Max(1, req?.JmlCicilan ?? 1) : 0;
+            DateTime? tglJthTempo = (statusTerbayar == 0)
+                ? (req?.TglJatuhTempo?.Date ?? (po.TGL_JTH_TEMPO is null or DBNull ? DateTime.Today.AddDays(30) : Convert.ToDateTime(po.TGL_JTH_TEMPO).Date))
+                : null;
+            string noBg = isGiro ? (req?.NoBg?.Trim() ?? string.Empty) : string.Empty;
+            DateTime? tglBg = isGiro ? (req?.TglBg?.Date ?? DateTime.Today.AddDays(30)) : null;
+            string noRefBayar = req?.NoRef?.Trim() ?? string.Empty;
+            string nmPemasok = Convert.ToString(po.NAMA_PEMASOK)?.Trim() ?? string.Empty;
 
             // Jika ada revisi item, ganti isi TRANS_BELI_DETIL sesuai realisasi (sama seperti KASIR.exe)
             if (replaceItems)
@@ -328,6 +458,7 @@ public sealed class InventoryPurchasingService
                         STOK_AKHIR = COALESCE(STOK_AWAL, 0) + (COALESCE(STOK_MASUK, 0) + @Qty) - COALESCE(STOK_KELUAR, 0) + COALESCE(STOK_OPNAME, 0),
                         HRG_BELI = CASE WHEN @UpdBeli = 1 AND @HrgBeli > 0 THEN @HrgBeli ELSE HRG_BELI END,
                         HRG_JUAL = CASE WHEN @UpdJual = 1 AND @HrgJual > 0 THEN @HrgJual ELSE HRG_JUAL END,
+                        "EXP" = CASE WHEN @HasExp = 1 THEN CAST(@ExpDate AS DATE) ELSE "EXP" END,
                         TGL_BELI_AKHIR = CURRENT_DATE,
                         STATUS_TRANS = 1
                     WHERE TRIM(KODE_BARANG) = @Kd
@@ -338,6 +469,8 @@ public sealed class InventoryPurchasingService
                     HrgBeli = item.HargaBeli,
                     UpdJual = updJual,
                     HrgJual = item.HargaJual ?? 0m,
+                    HasExp = item.ExpDate.HasValue ? 1 : 0,
+                    ExpDate = item.ExpDate?.Date,
                     Kd = kb
                 }, tx);
 
@@ -353,9 +486,16 @@ public sealed class InventoryPurchasingService
                     CARA_BAYAR = @CaraBayar,
                     POTONGAN = @Potongan,
                     BIAYA_LAIN = @BiayaLain,
+                    BIAYA_ADMIN_PERSEN = @BiayaAdminPersen,
+                    BIAYA_ADMIN = @BiayaAdmin,
+                    NOREF = CASE WHEN @NoRef <> '' THEN @NoRef ELSE NOREF END,
+                    NOBG = @NoBg,
+                    JMLBG = @JmlBg,
+                    TGLBG = @TglBg,
                     JML_BAYAR = @JmlBayar,
                     TOTAL_KREDIT = @TotalKredit,
                     STATUS_TERBAYAR = @StatusTerbayar,
+                    JNS_CICILAN = @JnsCicilan,
                     JML_CICILAN = @JmlCicilan,
                     TGL_JTH_TEMPO = @TglJthTempo,
                     CATATAN = @Catatan,
@@ -370,9 +510,16 @@ public sealed class InventoryPurchasingService
                 CaraBayar = caraBayar,
                 Potongan = potongan,
                 BiayaLain = biayaLain,
+                BiayaAdminPersen = biayaAdminPersen,
+                BiayaAdmin = biayaAdmin,
+                NoRef = noRefBayar,
+                NoBg = noBg,
+                JmlBg = jmlBgEfektif,
+                TglBg = tglBg,
                 JmlBayar = jmlBayar,
-                TotalKredit = statusTerbayar == 0 ? Math.Max(0m, totalBeli - jmlBayar) : 0m,
+                TotalKredit = totalKredit,
                 StatusTerbayar = statusTerbayar,
+                JnsCicilan = statusTerbayar == 0 ? jenisCicilan : "",
                 JmlCicilan = jmlCicilan,
                 TglJthTempo = tglJthTempo,
                 Catatan = catatan,
@@ -382,19 +529,19 @@ public sealed class InventoryPurchasingService
                 N = no
             }, tx);
 
-            if (statusTerbayar == 0 && jmlCicilan > 0)
+            if (isGiro && !string.IsNullOrWhiteSpace(noBg) && jmlBgEfektif > 0m)
+            {
+                var bgKet = $"Terima PO {no} - {nmPemasok}" + (string.IsNullOrWhiteSpace(req?.KodeBank) ? "" : $" ({req!.KodeBank!.Trim()})");
+                await conn.ExecuteAsync("""
+                    INSERT INTO TRANS_BG (NO_BG, JML_BG, TGL_PROSES, JATUH_TEMPO, NOREF, KETERANGAN, KODE_KARYAWAN, NAMA_KARYAWAN)
+                    VALUES (@Bg, @Jml, CURRENT_DATE, @Jt, @Ref, @Ket, @KdKar, @NmKar)
+                    """, new { Bg = noBg, Jml = jmlBgEfektif, Jt = tglBg!.Value, Ref = no, Ket = bgKet, KdKar = kodeKaryawan, NmKar = namaKaryawan }, tx);
+            }
+
+            if (statusTerbayar == 0 && totalKredit > 0m)
             {
                 await conn.ExecuteAsync("DELETE FROM TRANS_BELI_CICILAN WHERE TRIM(NOTRANS) = @No", new { No = no }, tx);
-                decimal sisa = Math.Max(0m, totalBeli - jmlBayar);
-                decimal per = Math.Round(sisa / jmlCicilan, 2);
-                var baseDate = tglJthTempo ?? DateTime.Today.AddMonths(1);
-                for (int i = 1; i <= jmlCicilan; i++)
-                {
-                    await conn.ExecuteAsync("""
-                        INSERT INTO TRANS_BELI_CICILAN (NOTRANS, SETORANKE, TGLSETOR, JMLBAYAR, JMLTERBAYAR, TERBAYAR, KODE_KARYAWAN, NAMA_KARYAWAN)
-                        VALUES (@No, @Ke, @Tgl, @Jml, 0, 0, @KdKar, @NmKar)
-                        """, new { No = no, Ke = i, Tgl = baseDate.AddMonths(i - 1).Date, Jml = per, KdKar = kodeKaryawan, NmKar = namaKaryawan }, tx);
-                }
+                await InsertPurchaseInstallmentsAsync(conn, tx, no, totalKredit, jmlCicilan, jenisCicilan, tglJthTempo, kodeKaryawan, namaKaryawan);
             }
 
             if (diffs.Count > 0)
@@ -419,21 +566,86 @@ public sealed class InventoryPurchasingService
 
     public async Task<object> PayPayableAsync(string notrans, InstallmentPayRequest req, string kodeKaryawan, string namaKaryawan)
     {
+        if (req.JmlBayar < 0m) throw new ArgumentException("Nominal pembayaran tidak boleh negatif.");
+        if (req.Potongan < 0m) throw new ArgumentException("Potongan tidak boleh negatif.");
+        if (req.Denda < 0m) throw new ArgumentException("Denda tidak boleh negatif.");
+        if (req.JmlBayar == 0m && req.Potongan == 0m) throw new ArgumentException("Nominal bayar atau potongan harus > 0.");
+
+        var no = notrans.Trim();
+        var tglBayar = (req.TglBayar ?? DateTime.Today).Date;
+
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
+            var cur = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+                SELECT FIRST 1
+                    COALESCE(JMLBAYAR, 0) AS TAGIHAN,
+                    COALESCE(JMLTERBAYAR, 0) AS TERBAYAR_LAMA,
+                    COALESCE(POTONGAN, 0) AS POT_LAMA,
+                    COALESCE(DENDA, 0) AS DENDA_LAMA
+                FROM TRANS_BELI_CICILAN
+                WHERE TRIM(NOTRANS) = @No AND SETORANKE = @Ke
+                """, new { No = no, Ke = req.SetoranKe }, tx)
+                ?? throw new KeyNotFoundException($"Cicilan #{req.SetoranKe} untuk faktur '{no}' tidak ditemukan.");
+
+            decimal tagihan = Convert.ToDecimal(cur.TAGIHAN ?? 0m);
+            decimal terbayarLama = Convert.ToDecimal(cur.TERBAYAR_LAMA ?? 0m);
+            decimal potLama = Convert.ToDecimal(cur.POT_LAMA ?? 0m);
+            decimal dendaLama = Convert.ToDecimal(cur.DENDA_LAMA ?? 0m);
+
+            decimal newTerbayar = terbayarLama + req.JmlBayar;
+            decimal newPot = potLama + req.Potongan;
+            decimal newDenda = dendaLama + req.Denda;
+            decimal totalKewajiban = tagihan + newDenda;
+            int isSettled = (newTerbayar + newPot) >= totalKewajiban ? 1 : 0;
+
             await conn.ExecuteAsync("""
                 UPDATE TRANS_BELI_CICILAN
-                SET JMLTERBAYAR = COALESCE(JMLTERBAYAR, 0) + @Bayar,
-                    TERBAYAR = 1, TGLBAYAR = CURRENT_DATE, POTONGAN = @Pot, DENDA = @Denda,
-                    KETERANGAN = @Ket, KODE_KARYAWAN = @KdKar, NAMA_KARYAWAN = @NmKar
+                SET JMLTERBAYAR = @NewTerbayar,
+                    POTONGAN = @NewPot,
+                    DENDA = @NewDenda,
+                    TERBAYAR = @IsSettled,
+                    TGLBAYAR = @TglBayar,
+                    KETERANGAN = @Ket,
+                    KODE_KARYAWAN = @KdKar,
+                    NAMA_KARYAWAN = @NmKar
                 WHERE TRIM(NOTRANS) = @No AND SETORANKE = @Ke
-                """, new { Bayar = req.JmlBayar, Pot = req.Potongan, Denda = req.Denda, Ket = req.Keterangan ?? "", KdKar = kodeKaryawan, NmKar = namaKaryawan, No = notrans.Trim(), Ke = req.SetoranKe }, tx);
+                """, new
+            {
+                NewTerbayar = newTerbayar,
+                NewPot = newPot,
+                NewDenda = newDenda,
+                IsSettled = isSettled,
+                TglBayar = tglBayar,
+                Ket = req.Keterangan ?? "",
+                KdKar = kodeKaryawan,
+                NmKar = namaKaryawan,
+                No = no,
+                Ke = req.SetoranKe
+            }, tx);
 
-            var unpaid = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM TRANS_BELI_CICILAN WHERE TRIM(NOTRANS) = @No AND COALESCE(TERBAYAR, 0) = 0", new { No = notrans.Trim() }, tx);
-            if (unpaid == 0)
-                await conn.ExecuteAsync("UPDATE TRANS_BELI SET STATUS_TERBAYAR = 1 WHERE TRIM(NOTRANS) = @No", new { No = notrans.Trim() }, tx);
+            var unpaid = await conn.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM TRANS_BELI_CICILAN WHERE TRIM(NOTRANS) = @No AND COALESCE(TERBAYAR, 0) = 0",
+                new { No = no }, tx);
 
-            return new { Notrans = notrans.Trim(), req.SetoranKe, Lunas = unpaid == 0 };
+            await conn.ExecuteAsync("""
+                UPDATE TRANS_BELI
+                SET JML_BAYAR = COALESCE(JML_BAYAR, 0) + @Bayar,
+                    STATUS_TERBAYAR = CASE WHEN @Unpaid = 0 THEN 1 ELSE 0 END
+                WHERE TRIM(NOTRANS) = @No
+                """, new { Bayar = req.JmlBayar, Unpaid = unpaid, No = no }, tx);
+
+            return new
+            {
+                Notrans = no,
+                req.SetoranKe,
+                req.JmlBayar,
+                req.Potongan,
+                req.Denda,
+                CicilanLunas = isSettled == 1,
+                FakturLunas = unpaid == 0,
+                Lunas = unpaid == 0,
+                SisaCicilan = Math.Max(0m, totalKewajiban - (newTerbayar + newPot))
+            };
         });
     }
 
@@ -450,8 +662,8 @@ public sealed class InventoryPurchasingService
             var orig = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM TRANS_BELI WHERE TRIM(NOTRANS) = @N", new { N = refNo }, tx)
                 ?? throw new KeyNotFoundException($"Pembelian '{refNo}' tidak ditemukan.");
             var seting = await conn.QueryFirstAsync<dynamic>("SELECT FIRST 1 TRIM(PREFIK_RETUR_BELI) AS PREFIK, TRIM(GUDANG_PEMBELIAN) AS GUDANG FROM SETING", transaction: tx);
-            string prefik = Convert.ToString(seting.PREFIK) ?? "PR";
-            string gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? (Convert.ToString(seting.GUDANG) ?? "GD01") : req.KodeGudang.Trim();
+            string prefik = PickNonEmpty("PR", Convert.ToString(seting.PREFIK));
+            string gudang = PickNonEmpty("GD01", req.KodeGudang, Convert.ToString(seting.GUDANG));
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
 
             var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_TRANS_BELI_ID, 1) FROM RDB$DATABASE", transaction: tx);
@@ -556,7 +768,7 @@ public sealed class InventoryPurchasingService
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
-            string kode = $"MC{DateTime.Now:yyMMddHHmmss}";
+            string kode = await MasterCodeGenerator.ComputeNextBranchMutationCodeAsync(conn, tx);
             await conn.ExecuteAsync("""
                 INSERT INTO MUTASI_CABANG (KODE_MUTASI, TGL_MUTASI, MUSER, KODE_KARYAWAN, JENIS, KODE_GUDANG, CABANG_ASAL, CABANG_TUJUAN, STATUS, CATATAN, KODE_REFERENSI)
                 VALUES (@K, CURRENT_DATE, @U, @Kar, @Jns, @Gud, @Asal, @Tuj, 'Selesai', @Cat, @Ref)
@@ -592,8 +804,8 @@ public sealed class InventoryPurchasingService
             var seting = await conn.QueryFirstAsync<dynamic>(
                 "SELECT FIRST 1 TRIM(PREFIK_PENYESUAIAN) AS PREFIK, TRIM(GUDANG_PENJUALAN) AS GUDANG FROM SETING",
                 transaction: tx);
-            string prefik = Convert.ToString(seting.PREFIK) ?? "PS";
-            string gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? (Convert.ToString(seting.GUDANG) ?? "GD01") : req.KodeGudang.Trim();
+            string prefik = PickNonEmpty("PS", Convert.ToString(seting.PREFIK));
+            string gudang = PickNonEmpty("GD01", req.KodeGudang, Convert.ToString(seting.GUDANG));
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx)
                 ?? DateTime.Now.ToString("yyyyMM");
 

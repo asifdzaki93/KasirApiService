@@ -9,7 +9,7 @@
     <RootNamespace>KasirApiService.Host</RootNamespace>
     <OutputType>WinExe</OutputType>
     <ApplicationIcon>Assets\Icon.ico</ApplicationIcon>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
@@ -29,6 +29,7 @@
   </ItemGroup>
 
 </Project>
+
 
 
 

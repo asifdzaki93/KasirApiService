@@ -1013,11 +1013,22 @@ public sealed class PosController : ControllerBase
     }
 
     [HttpGet("top-items")]
-    public async Task<IActionResult> GetTopItemsForPos([FromQuery] int limit = 40, [FromQuery] int days = 30)
+    public async Task<IActionResult> GetTopItemsForPos(
+        [FromQuery] int limit = 40,
+        [FromQuery] int days = 30,
+        [FromQuery] string? konsinyasi = null,
+        [FromQuery] string? pemasok = null)
     {
         limit = Math.Clamp(limit, 1, 100);
         days = Math.Clamp(days, 1, 365);
         DateTime fromDate = DateTime.Today.AddDays(-days);
+        int? konsiFilter = konsinyasi?.Trim().ToLowerInvariant() switch
+        {
+            "1" or "true" or "konsinyasi" => 1,
+            "0" or "false" or "bukan" => 0,
+            _ => null
+        };
+        string? pemasokFilter = string.IsNullOrWhiteSpace(pemasok) ? null : pemasok.Trim();
 
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -1030,15 +1041,19 @@ public sealed class PosController : ControllerBase
                 COALESCE(b.HRG_BELI, 0) AS HRG_BELI,
                 COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL,
                 COALESCE(b.STOK_AKHIR, 0) AS STOK_AKHIR,
+                COALESCE(b.KONSINYASI, 0) AS KONSINYASI,
+                TRIM(COALESCE(b.PEMASOK, '')) AS PEMASOK,
                 SUM(CASE WHEN COALESCE(d.TJUAL, 1) = 1 THEN COALESCE(d.QTY, 0) ELSE -COALESCE(d.QTY, 0) END) AS QTY_TERJUAL
             FROM TRANS_JUAL_DETIL d
             JOIN BARANG b ON UPPER(TRIM(b.KODE_BARANG)) = UPPER(TRIM(d.KODE_BARANG))
             WHERE d.TGL_JUAL >= @FromDate
               AND COALESCE(b.AKTIF, 1) = 1
-            GROUP BY 1, 2, 3, 4, 5, 6
+              AND (@Konsi IS NULL OR COALESCE(b.KONSINYASI, 0) = @Konsi)
+              AND (@Pemasok IS NULL OR UPPER(TRIM(COALESCE(b.PEMASOK, ''))) = UPPER(@Pemasok))
+            GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
             HAVING SUM(CASE WHEN COALESCE(d.TJUAL, 1) = 1 THEN COALESCE(d.QTY, 0) ELSE -COALESCE(d.QTY, 0) END) > 0
-            ORDER BY 7 DESC, 2 ASC
-            """, new { Lim = limit, FromDate = fromDate })).ToList();
+            ORDER BY 9 DESC, 2 ASC
+            """, new { Lim = limit, FromDate = fromDate, Konsi = konsiFilter, Pemasok = pemasokFilter })).ToList();
 
         var result = new List<Dictionary<string, object?>>(limit);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1054,6 +1069,8 @@ public sealed class PosController : ControllerBase
                 ["HRG_BELI"] = Convert.ToDecimal(r.HRG_BELI ?? 0m),
                 ["HRG_JUAL"] = Convert.ToDecimal(r.HRG_JUAL ?? 0m),
                 ["STOK_AKHIR"] = Convert.ToDecimal(r.STOK_AKHIR ?? 0m),
+                ["KONSINYASI"] = Convert.ToInt32(r.KONSINYASI ?? 0),
+                ["PEMASOK"] = Convert.ToString(r.PEMASOK)?.Trim() ?? string.Empty,
                 ["QTY_TERJUAL"] = Convert.ToDecimal(r.QTY_TERJUAL ?? 0m),
                 ["GAMBAR"] = $"/api/master/items/{Uri.EscapeDataString(kb)}/image"
             });
@@ -1068,11 +1085,15 @@ public sealed class PosController : ControllerBase
                     TRIM(COALESCE(SATUAN, 'PCS')) AS SATUAN,
                     COALESCE(HRG_BELI, 0) AS HRG_BELI,
                     COALESCE(HRG_JUAL, 0) AS HRG_JUAL,
-                    COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR
+                    COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
+                    COALESCE(KONSINYASI, 0) AS KONSINYASI,
+                    TRIM(COALESCE(PEMASOK, '')) AS PEMASOK
                 FROM BARANG
                 WHERE COALESCE(AKTIF, 1) = 1
+                  AND (@Konsi IS NULL OR COALESCE(KONSINYASI, 0) = @Konsi)
+                  AND (@Pemasok IS NULL OR UPPER(TRIM(COALESCE(PEMASOK, ''))) = UPPER(@Pemasok))
                 ORDER BY NAMA_BARANG ASC
-                """, new { Lim = limit * 2 });
+                """, new { Lim = limit * 2, Konsi = konsiFilter, Pemasok = pemasokFilter });
             foreach (var r in extraRows)
             {
                 if (result.Count >= limit) break;
@@ -1086,6 +1107,8 @@ public sealed class PosController : ControllerBase
                     ["HRG_BELI"] = Convert.ToDecimal(r.HRG_BELI ?? 0m),
                     ["HRG_JUAL"] = Convert.ToDecimal(r.HRG_JUAL ?? 0m),
                     ["STOK_AKHIR"] = Convert.ToDecimal(r.STOK_AKHIR ?? 0m),
+                    ["KONSINYASI"] = Convert.ToInt32(r.KONSINYASI ?? 0),
+                    ["PEMASOK"] = Convert.ToString(r.PEMASOK)?.Trim() ?? string.Empty,
                     ["QTY_TERJUAL"] = 0m,
                     ["GAMBAR"] = $"/api/master/items/{Uri.EscapeDataString(kb)}/image"
                 });
@@ -1127,7 +1150,8 @@ public sealed class PosController : ControllerBase
                 var seting = await conn.QueryFirstAsync<dynamic>(
                     "SELECT FIRST 1 TRIM(GUDANG_PENJUALAN) AS GUDANG, COALESCE(IJIN_STOKMIN, 1) AS IJIN_STOKMIN FROM SETING",
                     transaction: tx);
-                string gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? (Convert.ToString(seting.GUDANG) ?? "GD01") : req.KodeGudang.Trim();
+                string rawGd = Convert.ToString(seting.GUDANG)?.Trim() ?? string.Empty;
+                string gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? (string.IsNullOrWhiteSpace(rawGd) ? "GD01" : rawGd) : req.KodeGudang.Trim();
                 int ijinStokMin = Convert.ToInt32(seting.IJIN_STOKMIN ?? 1);
                 var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
                 var nextTid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_TRANS_JUAL_ID, 1) FROM RDB$DATABASE", transaction: tx);
@@ -1212,7 +1236,8 @@ public sealed class PosController : ControllerBase
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
         var res = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            var prefik = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_SERVICE) FROM SETING", transaction: tx) ?? "SV";
+            var prefikRaw = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_SERVICE) FROM SETING", transaction: tx);
+            var prefik = string.IsNullOrWhiteSpace(prefikRaw) ? "SV" : prefikRaw.Trim();
             var tid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_TRANS_SERVICE_ID, 1) FROM RDB$DATABASE", transaction: tx);
             string notrans = $"{prefik}{DateTime.Now:yyMMdd}{tid:D6}";
             decimal total = Math.Max(0m, (req.Biaya * req.Qty) - req.DiskonNilai);

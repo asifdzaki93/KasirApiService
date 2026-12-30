@@ -313,6 +313,7 @@ public sealed class CloudflareTunnelService : BackgroundService
     {
         string[] candidates =
         [
+            Path.Combine(KasirApiService.Core.Config.SettingIniReader.GetExecutableDirectory(), "cloudflared.exe"),
             Path.Combine(AppContext.BaseDirectory, "cloudflared.exe"),
             Path.Combine(_dataDir, "cloudflared.exe"),
             @"C:\Program Files (x86)\cloudflared\cloudflared.exe",

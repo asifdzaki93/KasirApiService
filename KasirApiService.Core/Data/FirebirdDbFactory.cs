@@ -9,6 +9,7 @@ public interface IFirebirdDbFactory
 {
     FirebirdSettings Settings { get; }
     FbConnection CreateConnection();
+    void UpdateSettings(FirebirdSettings newSettings);
     Task<T> ExecuteInTransactionAsync<T>(Func<FbConnection, FbTransaction, Task<T>> action);
     Task ExecuteInTransactionAsync(Func<FbConnection, FbTransaction, Task> action);
     Task<(bool Connected, string? ServerVersion, string? Error)> PingAsync();
@@ -16,16 +17,38 @@ public interface IFirebirdDbFactory
 
 public sealed class FirebirdDbFactory : IFirebirdDbFactory
 {
-    private readonly string _connectionString;
-    public FirebirdSettings Settings { get; }
+    private readonly object _sync = new();
+    private FirebirdSettings _settings;
+    private string _connectionString;
+
+    public FirebirdSettings Settings
+    {
+        get { lock (_sync) return _settings; }
+    }
 
     public FirebirdDbFactory(FirebirdSettings settings)
     {
-        Settings = settings;
+        _settings = settings;
         _connectionString = settings.BuildConnectionString();
     }
 
-    public FbConnection CreateConnection() => new(_connectionString);
+    public FbConnection CreateConnection()
+    {
+        string cs;
+        lock (_sync) cs = _connectionString;
+        return new FbConnection(cs);
+    }
+
+    public void UpdateSettings(FirebirdSettings newSettings)
+    {
+        lock (_sync)
+        {
+            _settings = newSettings;
+            _connectionString = newSettings.BuildConnectionString();
+        }
+        try { FbConnection.ClearAllPools(); } catch { }
+        MasterCatalogService.InvalidateGlobal();
+    }
 
     public async Task<T> ExecuteInTransactionAsync<T>(Func<FbConnection, FbTransaction, Task<T>> action)
     {
@@ -67,4 +90,3 @@ public sealed class FirebirdDbFactory : IFirebirdDbFactory
         }
     }
 }
-

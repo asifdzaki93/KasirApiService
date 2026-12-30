@@ -8,6 +8,7 @@ using KasirApiService.Host.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Microsoft.Extensions.DependencyInjection;
 using QuestPDF.Fluent;
 using QuestPDF.Helpers;
 using QuestPDF.Infrastructure;
@@ -35,7 +36,9 @@ public sealed class PurchasingInventoryController : ControllerBase
     {
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        return Ok(ApiResponse<object>.Ok(await _svc.CreatePurchaseAsync(req, kdKar, nmKar)));
+        var result = await _svc.CreatePurchaseAsync(req, kdKar, nmKar);
+        MasterCatalogService.InvalidateGlobal();
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpPost("purchasing/orders")]
@@ -45,7 +48,9 @@ public sealed class PurchasingInventoryController : ControllerBase
         req.IsOrderOnly = true;
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        return Ok(ApiResponse<object>.Ok(await _svc.CreatePurchaseAsync(req, kdKar, nmKar)));
+        var result = await _svc.CreatePurchaseAsync(req, kdKar, nmKar);
+        MasterCatalogService.InvalidateGlobal();
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpPost("purchasing/orders/{notrans}/receive")]
@@ -59,7 +64,9 @@ public sealed class PurchasingInventoryController : ControllerBase
         {
             var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
             var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-            return Ok(ApiResponse<object>.Ok(await _svc.ReceiveOrderAsync(notrans, kodeGudang, kdKar, nmKar, req)));
+            var result = await _svc.ReceiveOrderAsync(notrans, kodeGudang, kdKar, nmKar, req);
+            MasterCatalogService.InvalidateGlobal();
+            return Ok(ApiResponse<object>.Ok(result));
         }
         catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
         catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
@@ -519,8 +526,23 @@ public sealed class PurchasingInventoryController : ControllerBase
     }
 
     public sealed record BulkReceiveRequest(List<string> NotransList, string? KodeGudang = null);
-    public sealed record BatchPayItem(string Notrans, int SetoranKe, decimal JmlBayar, decimal Potongan = 0m, string? Keterangan = null);
-    public sealed record BatchPayRequest(List<BatchPayItem> Items);
+    public sealed record BatchPayItem(
+        string Notrans,
+        int SetoranKe,
+        decimal JmlBayar,
+        decimal Potongan = 0m,
+        decimal Denda = 0m,
+        string? Keterangan = null);
+
+    public sealed record BatchPayRequest(
+        List<BatchPayItem> Items,
+        string? CaraBayar = null,
+        DateTime? TglBayar = null,
+        string? KodeBank = null,
+        string? NoRef = null,
+        string? NoBg = null,
+        DateTime? TglBg = null,
+        string? Keterangan = null);
 
     [HttpPost("purchasing/orders/bulk-receive")]
     [RequireMenu("MN0027")]
@@ -595,10 +617,16 @@ public sealed class PurchasingInventoryController : ControllerBase
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         var rows = await conn.QueryAsync("""
-            SELECT TRIM(c.NOTRANS) AS NOTRANS, b.TGL_TRANS, c.SETORANKE, c.TGLSETOR,
+            SELECT TRIM(c.NOTRANS) AS NOTRANS,
+                   TRIM(COALESCE(b.NOFAKTUR, '')) AS NOFAKTUR,
+                   b.TGL_TRANS,
+                   c.SETORANKE,
+                   c.TGLSETOR,
                    COALESCE(c.JMLBAYAR, 0) AS JMLBAYAR,
                    COALESCE(c.JMLTERBAYAR, 0) AS JMLTERBAYAR,
-                   (COALESCE(c.JMLBAYAR, 0) - COALESCE(c.JMLTERBAYAR, 0)) AS KEKURANGAN
+                   COALESCE(c.POTONGAN, 0) AS POTONGAN,
+                   COALESCE(c.DENDA, 0) AS DENDA,
+                   ((COALESCE(c.JMLBAYAR, 0) + COALESCE(c.DENDA, 0)) - (COALESCE(c.JMLTERBAYAR, 0) + COALESCE(c.POTONGAN, 0))) AS KEKURANGAN
             FROM TRANS_BELI_CICILAN c
             INNER JOIN TRANS_BELI b ON TRIM(b.NOTRANS) = TRIM(c.NOTRANS)
             WHERE COALESCE(c.TERBAYAR, 0) = 0
@@ -614,20 +642,264 @@ public sealed class PurchasingInventoryController : ControllerBase
     {
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+        var cara = string.IsNullOrWhiteSpace(req.CaraBayar) ? "Tunai" : req.CaraBayar.Trim();
+        var tgl = (req.TglBayar ?? DateTime.Today).Date;
+        var extraParts = new List<string> { $"Bayar {cara}" };
+        if (!string.IsNullOrWhiteSpace(req.KodeBank)) extraParts.Add($"Bank: {req.KodeBank.Trim()}");
+        if (!string.IsNullOrWhiteSpace(req.NoRef)) extraParts.Add($"Ref: {req.NoRef.Trim()}");
+        if (!string.IsNullOrWhiteSpace(req.NoBg)) extraParts.Add($"BG: {req.NoBg.Trim()}");
+        var metaTag = string.Join(" · ", extraParts);
+
         int paid = 0;
+        decimal totalBayar = 0m, totalPotongan = 0m, totalDenda = 0m;
+        var results = new List<object>();
+        var notransSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var it in req.Items ?? [])
         {
-            if (it.JmlBayar <= 0) continue;
-            await _svc.PayPayableAsync(it.Notrans, new InstallmentPayRequest
+            if (it.JmlBayar <= 0m && it.Potongan <= 0m) continue;
+            var rawNote = !string.IsNullOrWhiteSpace(it.Keterangan) ? it.Keterangan.Trim() : req.Keterangan?.Trim();
+            var fullNote = string.IsNullOrWhiteSpace(rawNote) ? metaTag : $"{metaTag} · {rawNote}";
+            if (fullNote.Length > 200) fullNote = fullNote[..197] + "...";
+
+            var r = await _svc.PayPayableAsync(it.Notrans, new InstallmentPayRequest
             {
                 SetoranKe = it.SetoranKe,
                 JmlBayar = it.JmlBayar,
                 Potongan = it.Potongan,
-                Keterangan = it.Keterangan
+                Denda = it.Denda,
+                CaraBayar = cara,
+                TglBayar = tgl,
+                KodeBank = req.KodeBank,
+                NoRef = req.NoRef,
+                Keterangan = fullNote
             }, kdKar, nmKar);
+            results.Add(r);
+            notransSet.Add(it.Notrans.Trim());
+            totalBayar += it.JmlBayar;
+            totalPotongan += it.Potongan;
+            totalDenda += it.Denda;
             paid++;
         }
-        return Ok(ApiResponse<object>.Ok(new { Paid = paid }));
+
+        if (paid > 0 && cara.Equals("Giro", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(req.NoBg) && totalBayar > 0m)
+        {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync();
+            var noBg = req.NoBg.Trim();
+            var refStr = string.Join(",", notransSet);
+            if (refStr.Length > 50) refStr = refStr[..50];
+            var bgKet = $"Pelunasan Hutang {refStr}" + (string.IsNullOrWhiteSpace(req.KodeBank) ? "" : $" ({req.KodeBank.Trim()})");
+            if (bgKet.Length > 200) bgKet = bgKet[..197] + "...";
+            await conn.ExecuteAsync("""
+                INSERT INTO TRANS_BG (NO_BG, JML_BG, TGL_PROSES, JATUH_TEMPO, NOREF, KETERANGAN, KODE_KARYAWAN, NAMA_KARYAWAN)
+                VALUES (@Bg, @Jml, @Tgl, @Jt, @Ref, @Ket, @KdKar, @NmKar)
+                """, new
+            {
+                Bg = noBg,
+                Jml = totalBayar,
+                Tgl = tgl,
+                Jt = (req.TglBg ?? tgl.AddDays(30)).Date,
+                Ref = refStr,
+                Ket = bgKet,
+                KdKar = kdKar,
+                NmKar = nmKar
+            });
+        }
+
+        MasterCatalogService.InvalidateGlobal();
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            Paid = paid,
+            TotalBayar = totalBayar,
+            TotalPotongan = totalPotongan,
+            TotalDenda = totalDenda,
+            TglBayar = tgl,
+            CaraBayar = cara,
+            req.KodeBank,
+            req.NoRef,
+            req.NoBg,
+            Items = results
+        }));
+    }
+
+    [HttpGet("purchasing/payables/{notrans}/receipt-pdf")]
+    [RequireMenu("MN0059")]
+    public async Task<IActionResult> GetPayableReceiptPdf(
+        string notrans,
+        [FromServices] CompanyProfileService profileSvc)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var company = await profileSvc.LoadCompanyProfileAsync(conn);
+        var noTrim = notrans.Trim();
+
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 * FROM TRANS_BELI WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",
+            new { N = noTrim });
+        if (header is null)
+            return NotFound(ApiResponse<object>.Fail($"Faktur pembelian '{noTrim}' tidak ditemukan."));
+
+        object headerObj = (object)header;
+        string no = DynStr(headerObj, "NOTRANS");
+        if (string.IsNullOrEmpty(no)) no = noTrim;
+        string noFaktur = DynStr(headerObj, "NOFAKTUR");
+        string sup = DynStr(headerObj, "NAMA_PEMASOK");
+        if (string.IsNullOrEmpty(sup)) sup = DynStr(headerObj, "KODE_PEMASOK");
+        DateTime? tglDt = DynDate(headerObj, "TGL_TRANS");
+        string tglStr = tglDt.HasValue ? KasirApiService.Core.Reports.PdfDocumentStyles.FormatDateLong(tglDt.Value) : "-";
+        string cara = DynStr(headerObj, "CARA_BAYAR");
+        decimal dpAwal = DynDec(headerObj, "JML_BAYAR");
+
+        var rows = (await conn.QueryAsync<dynamic>("""
+            SELECT SETORANKE, TGLSETOR, TGLBAYAR,
+                   COALESCE(JMLBAYAR, 0) AS JMLBAYAR,
+                   COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR,
+                   COALESCE(POTONGAN, 0) AS POTONGAN,
+                   COALESCE(DENDA, 0) AS DENDA,
+                   COALESCE(TERBAYAR, 0) AS TERBAYAR,
+                   TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN,
+                   TRIM(COALESCE(NAMA_KARYAWAN, '')) AS NAMA_KARYAWAN
+            FROM TRANS_BELI_CICILAN
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)
+            ORDER BY SETORANKE
+            """, new { N = no })).ToList();
+
+        decimal totTagihan = 0m, totPot = 0m, totDenda = 0m, totBayar = 0m;
+        foreach (var r in rows)
+        {
+            totTagihan += Convert.ToDecimal(r.JMLBAYAR ?? 0m);
+            totPot += Convert.ToDecimal(r.POTONGAN ?? 0m);
+            totDenda += Convert.ToDecimal(r.DENDA ?? 0m);
+            totBayar += Convert.ToDecimal(r.JMLTERBAYAR ?? 0m);
+        }
+        decimal totSisa = Math.Max(0m, (totTagihan + totDenda) - (totBayar + totPot));
+
+        string printedBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "Admin";
+        KasirApiService.Core.Reports.PdfDocumentStyles.EnsureLicenseConfigured();
+
+        var doc = Document.Create(c =>
+        {
+            c.Page(p =>
+            {
+                p.Size(PageSizes.A4);
+                p.Margin(24);
+                p.DefaultTextStyle(t => t.FontFamily("Arial").FontSize(8f).FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextDark));
+                p.Header().Element(h =>
+                    KasirApiService.Core.Reports.PdfDocumentStyles.ComposeHeader(
+                        h, company, "KARTU & BUKTI PEMBAYARAN HUTANG PEMBELIAN",
+                        $"No. {no}" + (string.IsNullOrEmpty(noFaktur) || noFaktur == no ? "" : $" · Faktur {noFaktur}"),
+                        $"Pemasok: {sup} · Tgl Transaksi: {tglStr} · Cara Bayar: {cara}"));
+
+                p.Content().Column(col =>
+                {
+                    col.Item().Table(t =>
+                    {
+                        t.ColumnsDefinition(cd =>
+                        {
+                            cd.ConstantColumn(26);
+                            cd.ConstantColumn(64);
+                            cd.ConstantColumn(68);
+                            cd.ConstantColumn(60);
+                            cd.ConstantColumn(56);
+                            cd.ConstantColumn(68);
+                            cd.ConstantColumn(66);
+                            cd.ConstantColumn(62);
+                            cd.RelativeColumn();
+                        });
+
+                        t.Header(h =>
+                        {
+                            static IContainer HdrCell(IContainer cc) =>
+                                cc.Background(KasirApiService.Core.Reports.PdfDocumentStyles.PrimaryColor)
+                                  .PaddingVertical(5).PaddingHorizontal(3.5f);
+
+                            h.Cell().Element(HdrCell).AlignCenter().Text("Ke").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignCenter().Text("Jth Tempo").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Tagihan").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Potongan").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Denda").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Terbayar").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Sisa").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignCenter().Text("Tgl Bayar").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignCenter().Text("Status").FontColor(Colors.White).Bold().FontSize(7.3f);
+                        });
+
+                        for (int i = 0; i < rows.Count; i++)
+                        {
+                            var r = rows[i];
+                            var bg = i % 2 == 1 ? KasirApiService.Core.Reports.PdfDocumentStyles.ZebraBg : KasirApiService.Core.Reports.PdfDocumentStyles.White;
+                            IContainer BodyCell(IContainer cc) =>
+                                cc.Background(bg).BorderBottom(0.4f).BorderColor(KasirApiService.Core.Reports.PdfDocumentStyles.BorderLight)
+                                  .PaddingVertical(4).PaddingHorizontal(3.5f);
+
+                            int ke = Convert.ToInt32(r.SETORANKE ?? (i + 1));
+                            string jth = r.TGLSETOR is null or DBNull ? "-" : Convert.ToDateTime(r.TGLSETOR).ToString("dd/MM/yyyy");
+                            string tglB = r.TGLBAYAR is null or DBNull ? "-" : Convert.ToDateTime(r.TGLBAYAR).ToString("dd/MM/yyyy");
+                            decimal tag = Convert.ToDecimal(r.JMLBAYAR ?? 0m);
+                            decimal pot = Convert.ToDecimal(r.POTONGAN ?? 0m);
+                            decimal den = Convert.ToDecimal(r.DENDA ?? 0m);
+                            decimal bay = Convert.ToDecimal(r.JMLTERBAYAR ?? 0m);
+                            decimal sisa = Math.Max(0m, (tag + den) - (bay + pot));
+                            bool lunas = Convert.ToInt32(r.TERBAYAR ?? 0) == 1 || sisa <= 0m;
+
+                            t.Cell().Element(BodyCell).AlignCenter().Text(ke.ToString());
+                            t.Cell().Element(BodyCell).AlignCenter().Text(jth);
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(tag));
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(pot));
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(den));
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(bay)).SemiBold();
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(sisa));
+                            t.Cell().Element(BodyCell).AlignCenter().Text(tglB);
+                            t.Cell().Element(BodyCell).AlignCenter().Text(lunas ? "Lunas" : "Belum")
+                                .SemiBold().FontColor(lunas ? "#107C10" : "#D13438");
+                        }
+                    });
+
+                    col.Item().PaddingTop(12).Row(row =>
+                    {
+                        row.RelativeItem().Column(left =>
+                        {
+                            left.Item().Text("Catatan").FontSize(7.5f).Bold().FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextMuted);
+                            left.Item().PaddingTop(2).Text(rows.Count == 0
+                                ? $"Pembelian ini tercatat lunas / tanpa jadwal cicilan (Total terbayar: {KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(dpAwal)})."
+                                : $"Total cicilan: {rows.Count} kali. Dokumen ini sah sebagai arsip pembayaran hutang pemasok.")
+                                .FontSize(7.5f).Italic().FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextMuted);
+                        });
+                        row.ConstantItem(18);
+                        row.ConstantItem(220).Border(0.75f).BorderColor(KasirApiService.Core.Reports.PdfDocumentStyles.BorderColor)
+                            .Background(KasirApiService.Core.Reports.PdfDocumentStyles.KpiBg).Padding(8).Column(sum =>
+                            {
+                                sum.Item().Row(r => { r.RelativeItem().Text("Total Tagihan + Denda").FontSize(7.6f); r.ConstantItem(96).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(totTagihan + totDenda)).Bold().FontSize(7.6f); });
+                                sum.Item().PaddingTop(2).Row(r => { r.RelativeItem().Text("Total Terbayar + Pot.").FontSize(7.6f); r.ConstantItem(96).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(totBayar + totPot)).Bold().FontSize(7.6f).FontColor("#107C10"); });
+                                sum.Item().PaddingTop(4).LineHorizontal(0.6f).LineColor(KasirApiService.Core.Reports.PdfDocumentStyles.BorderColor);
+                                sum.Item().PaddingTop(4).Row(r => { r.RelativeItem().Text("Sisa Hutang").FontSize(8.5f).Bold(); r.ConstantItem(96).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(totSisa)).Bold().FontSize(9f).FontColor(totSisa > 0 ? "#D13438" : "#107C10"); });
+                            });
+                    });
+
+                    col.Item().PaddingTop(28).Row(sig =>
+                    {
+                        sig.RelativeItem().AlignCenter().Column(s =>
+                        {
+                            s.Item().AlignCenter().Text("Bagian Keuangan,").FontSize(8f);
+                            s.Item().Height(40);
+                            s.Item().AlignCenter().Text($"( {printedBy} )").FontSize(8f).SemiBold();
+                        });
+                        sig.ConstantItem(40);
+                        sig.RelativeItem().AlignCenter().Column(s =>
+                        {
+                            s.Item().AlignCenter().Text("Penerima / Pemasok,").FontSize(8f);
+                            s.Item().Height(40);
+                            s.Item().AlignCenter().Text($"( {sup} )").FontSize(8f).SemiBold();
+                        });
+                    });
+                });
+
+                p.Footer().Element(f => KasirApiService.Core.Reports.PdfDocumentStyles.ComposeFooter(f, printedBy, DateTime.Now));
+            });
+        });
+
+        return File(doc.GeneratePdf(), "application/pdf", $"kartu_hutang_{no}.pdf");
     }
 
     [HttpPost("purchasing/payables/{notrans}/pay")]
@@ -864,7 +1136,9 @@ public sealed class PurchasingInventoryController : ControllerBase
 
     [HttpPost("purchasing/consignments/receive")]
     [RequireMenu("MN0037")]
-    public async Task<IActionResult> ReceiveConsignment([FromBody] ConsignmentReceiveRequest req)
+    public async Task<IActionResult> ReceiveConsignment(
+        [FromBody] ConsignmentReceiveRequest req,
+        [FromServices] MasterCatalogService catalog)
     {
         if (string.IsNullOrWhiteSpace(req.KodePemasok))
             return BadRequest(ApiResponse<object>.Fail("Kode pemasok wajib diisi."));
@@ -882,8 +1156,9 @@ public sealed class PurchasingInventoryController : ControllerBase
             var supName = await conn.ExecuteScalarAsync<string?>(
                 "SELECT FIRST 1 TRIM(NAMA_PEMASOK) FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)",
                 new { K = kp }, tx) ?? kp;
-            var defaultGudang = await conn.ExecuteScalarAsync<string?>(
-                "SELECT FIRST 1 TRIM(GUDANG_PEMBELIAN) FROM SETING", transaction: tx) ?? "GD01";
+            var rawDefGd1 = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(GUDANG_PEMBELIAN) FROM SETING", transaction: tx);
+            var defaultGudang = string.IsNullOrWhiteSpace(rawDefGd1) ? "GD01" : rawDefGd1.Trim();
             var gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? defaultGudang : req.KodeGudang.Trim();
             var periode = await conn.ExecuteScalarAsync<string?>(
                 "SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
@@ -953,12 +1228,15 @@ public sealed class PurchasingInventoryController : ControllerBase
             return new { Notrans = notrans, KodePemasok = kp, NamaPemasok = supName, Gudang = gudang, ItemCount = req.Items.Count, TotalQty = totalQty, TotalNilai = totalNilai };
         });
 
+        catalog.Invalidate();
         return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpPost("purchasing/consignments/return")]
     [RequireMenu("MN0037")]
-    public async Task<IActionResult> ReturnConsignment([FromBody] ConsignmentReturnRequest req)
+    public async Task<IActionResult> ReturnConsignment(
+        [FromBody] ConsignmentReturnRequest req,
+        [FromServices] MasterCatalogService catalog)
     {
         if (string.IsNullOrWhiteSpace(req.KodePemasok))
             return BadRequest(ApiResponse<object>.Fail("Kode pemasok wajib diisi."));
@@ -976,8 +1254,9 @@ public sealed class PurchasingInventoryController : ControllerBase
             var supName = await conn.ExecuteScalarAsync<string?>(
                 "SELECT FIRST 1 TRIM(NAMA_PEMASOK) FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)",
                 new { K = kp }, tx) ?? kp;
-            var defaultGudang = await conn.ExecuteScalarAsync<string?>(
-                "SELECT FIRST 1 TRIM(GUDANG_PEMBELIAN) FROM SETING", transaction: tx) ?? "GD01";
+            var rawDefGd2 = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(GUDANG_PEMBELIAN) FROM SETING", transaction: tx);
+            var defaultGudang = string.IsNullOrWhiteSpace(rawDefGd2) ? "GD01" : rawDefGd2.Trim();
             var gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? defaultGudang : req.KodeGudang.Trim();
             var periode = await conn.ExecuteScalarAsync<string?>(
                 "SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
@@ -1028,7 +1307,292 @@ public sealed class PurchasingInventoryController : ControllerBase
             return new { Notrans = notrans, KodePemasok = kp, NamaPemasok = supName, Gudang = gudang, ItemCount = req.Items.Count, TotalQty = totalQty };
         });
 
+        catalog.Invalidate();
         return Ok(ApiResponse<object>.Ok(result));
+    }
+
+    [HttpGet("purchasing/consignments/documents")]
+    [RequireMenu("MN0036")]
+    public async Task<IActionResult> GetConsignmentDocuments(
+        [FromQuery] string? supplier = null,
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        [FromQuery] string? type = null)
+    {
+        var dTo = (to ?? DateTime.Today).Date;
+        var dFrom = (from ?? dTo.AddDays(-29)).Date;
+        if (dTo < dFrom) (dFrom, dTo) = (dTo, dFrom);
+        var dToNext = dTo.AddDays(1);
+
+        string typeFilter = (type ?? "all").Trim().ToUpperInvariant() switch
+        {
+            "KN" or "RECEIVE" or "TERIMA" => "KN",
+            "KR" or "RETURN" or "RETUR" => "KR",
+            _ => "ALL"
+        };
+        bool hasSup = !string.IsNullOrWhiteSpace(supplier);
+        string supTrim = hasSup ? supplier!.Trim() : string.Empty;
+
+        string kodeClause = typeFilter == "ALL"
+            ? "UPPER(TRIM(COALESCE(ps.KODE, ''))) IN ('KN', 'KR')"
+            : "UPPER(TRIM(COALESCE(ps.KODE, ''))) = @TypeCode";
+        string supClause = hasSup
+            ? """
+               AND (
+                   UPPER(COALESCE(ps.KETERANGAN, '')) CONTAINING UPPER(@Sup)
+                   OR EXISTS (
+                       SELECT 1 FROM PENYESUAIAN_STOK_DETIL d2
+                       JOIN BARANG b2 ON UPPER(TRIM(b2.KODE_BARANG)) = UPPER(TRIM(d2.KODE_BARANG))
+                       WHERE TRIM(d2.NOTRANS) = TRIM(ps.NOTRANS)
+                         AND UPPER(TRIM(COALESCE(b2.PEMASOK, ''))) = UPPER(@Sup)
+                   )
+               )
+              """
+            : string.Empty;
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var sql = $"""
+            SELECT FIRST 200
+                TRIM(ps.NOTRANS) AS NOTRANS,
+                TRIM(COALESCE(ps.KODE, '')) AS KODE,
+                ps.TGL_TRANS,
+                TRIM(COALESCE(ps.NAMA_KARYAWAN, '')) AS NAMA_KARYAWAN,
+                TRIM(COALESCE(ps.KETERANGAN, '')) AS KETERANGAN,
+                (SELECT COUNT(*) FROM PENYESUAIAN_STOK_DETIL d WHERE TRIM(d.NOTRANS) = TRIM(ps.NOTRANS)) AS ITEM_COUNT,
+                (SELECT COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(ps.KODE, ''))) = 'KN' THEN COALESCE(d.STOK_MASUK, 0) ELSE COALESCE(d.STOK_KELUAR, 0) END), 0)
+                 FROM PENYESUAIAN_STOK_DETIL d WHERE TRIM(d.NOTRANS) = TRIM(ps.NOTRANS)) AS TOTAL_QTY,
+                (SELECT COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(ps.KODE, ''))) = 'KN' THEN COALESCE(d.STOK_MASUK, 0) * COALESCE(d.HPP, 0) ELSE COALESCE(d.STOK_KELUAR, 0) * COALESCE(d.HPP, 0) END), 0)
+                 FROM PENYESUAIAN_STOK_DETIL d WHERE TRIM(d.NOTRANS) = TRIM(ps.NOTRANS)) AS TOTAL_NILAI
+            FROM PENYESUAIAN_STOK ps
+            WHERE {kodeClause}
+              AND ps.TGL_TRANS >= @From AND ps.TGL_TRANS < @ToNext
+              {supClause}
+            ORDER BY ps.TGL_TRANS DESC, ps.NOTRANS DESC
+            """;
+
+        var rows = await conn.QueryAsync<dynamic>(sql, new { From = dFrom, ToNext = dToNext, TypeCode = typeFilter, Sup = supTrim });
+        var result = rows.Select(r =>
+        {
+            string kd = Convert.ToString(r.KODE)?.Trim().ToUpperInvariant() ?? "";
+            return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["NOTRANS"] = Convert.ToString(r.NOTRANS)?.Trim() ?? "",
+                ["KODE"] = kd,
+                ["JENIS"] = kd == "KR" ? "Retur / Ambil" : "Penerimaan",
+                ["TGL_TRANS"] = r.TGL_TRANS,
+                ["NAMA_KARYAWAN"] = Convert.ToString(r.NAMA_KARYAWAN)?.Trim() ?? "",
+                ["KETERANGAN"] = Convert.ToString(r.KETERANGAN)?.Trim() ?? "",
+                ["ITEM_COUNT"] = Convert.ToInt32(r.ITEM_COUNT ?? 0),
+                ["TOTAL_QTY"] = Convert.ToDecimal(r.TOTAL_QTY ?? 0m),
+                ["TOTAL_NILAI"] = Convert.ToDecimal(r.TOTAL_NILAI ?? 0m)
+            };
+        }).ToList();
+
+        return Ok(ApiResponse<object>.Ok(result));
+    }
+
+    [HttpGet("purchasing/consignments/documents/{notrans}/pdf")]
+    [RequireMenu("MN0036")]
+    public async Task<IActionResult> GetConsignmentDocumentPdf(
+        string notrans,
+        [FromServices] CompanyProfileService profileSvc)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var company = await profileSvc.LoadCompanyProfileAsync(conn);
+        var noTrim = notrans.Trim();
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 * FROM PENYESUAIAN_STOK WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",
+            new { N = noTrim });
+        if (header is null)
+            return NotFound(ApiResponse<object>.Fail($"Dokumen konsinyasi '{noTrim}' tidak ditemukan."));
+
+        object headerObj = (object)header;
+        string no = DynStr(headerObj, "NOTRANS");
+        if (string.IsNullOrEmpty(no)) no = noTrim;
+        string kode = DynStr(headerObj, "KODE").ToUpperInvariant();
+        bool isReturn = kode == "KR" || no.StartsWith("KR", StringComparison.OrdinalIgnoreCase);
+
+        var items = (await conn.QueryAsync<dynamic>("""
+            SELECT d.URUTAN,
+                   TRIM(d.KODE_BARANG) AS KODE_BARANG,
+                   TRIM(COALESCE(d.NAMA_BARANG, b.NAMA_BARANG)) AS NAMA_BARANG,
+                   TRIM(COALESCE(b.SATUAN, 'PCS')) AS SATUAN,
+                   COALESCE(d.STOK_MASUK, 0) AS STOK_MASUK,
+                   COALESCE(d.STOK_KELUAR, 0) AS STOK_KELUAR,
+                   COALESCE(d.HPP, 0) AS HPP,
+                   COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL,
+                   TRIM(COALESCE(b.PEMASOK, '')) AS KODE_PEMASOK,
+                   TRIM(COALESCE(p.NAMA_PEMASOK, '')) AS NAMA_PEMASOK
+            FROM PENYESUAIAN_STOK_DETIL d
+            LEFT JOIN BARANG b ON UPPER(TRIM(b.KODE_BARANG)) = UPPER(TRIM(d.KODE_BARANG))
+            LEFT JOIN PEMASOK p ON UPPER(TRIM(p.KODE_PEMASOK)) = UPPER(TRIM(b.PEMASOK))
+            WHERE UPPER(TRIM(d.NOTRANS)) = UPPER(@N)
+            ORDER BY d.URUTAN
+            """, new { N = no })).ToList();
+
+        string title = isReturn ? "BUKTI RETUR / PENGAMBILAN KONSINYASI" : "TANDA TERIMA BARANG KONSINYASI";
+        DateTime? tglDt = DynDate(headerObj, "TGL_TRANS");
+        string tglStr = tglDt.HasValue ? KasirApiService.Core.Reports.PdfDocumentStyles.FormatDateLong(tglDt.Value) : "-";
+        string petugas = DynStr(headerObj, "NAMA_KARYAWAN");
+        if (string.IsNullOrEmpty(petugas)) petugas = User.FindFirstValue(ClaimTypes.Name) ?? "Admin";
+        string ket = DynStr(headerObj, "KETERANGAN");
+
+        var firstSup = items.Select(x => new { Kd = Convert.ToString(x.KODE_PEMASOK)?.Trim() ?? "", Nm = Convert.ToString(x.NAMA_PEMASOK)?.Trim() ?? "" })
+                            .FirstOrDefault(x => !string.IsNullOrEmpty(x.Kd) || !string.IsNullOrEmpty(x.Nm));
+        var supDisplay = firstSup is not null
+            ? $"{firstSup.Kd} - {firstSup.Nm}".Trim(' ', '-')
+            : (!string.IsNullOrEmpty(ket) ? ket : "-");
+
+        decimal totalQty = 0m;
+        decimal totalNilai = 0m;
+        foreach (var x in items)
+        {
+            object? rawQ = isReturn ? x.STOK_KELUAR : x.STOK_MASUK;
+            object? rawH = x.HPP;
+            decimal q = rawQ is null or DBNull ? 0m : Convert.ToDecimal(rawQ);
+            decimal h = rawH is null or DBNull ? 0m : Convert.ToDecimal(rawH);
+            totalQty += q;
+            totalNilai += q * h;
+        }
+
+        string printedBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "Admin";
+        KasirApiService.Core.Reports.PdfDocumentStyles.EnsureLicenseConfigured();
+
+        var doc = Document.Create(c =>
+        {
+            c.Page(p =>
+            {
+                p.Size(PageSizes.A4);
+                p.Margin(24);
+                p.DefaultTextStyle(t => t.FontFamily("Arial").FontSize(8.2f).FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextDark));
+                p.Header().Element(h =>
+                    KasirApiService.Core.Reports.PdfDocumentStyles.ComposeHeader(
+                        h, company, title, $"No. {no} · Tgl {tglStr}", $"Pemasok: {supDisplay} · Petugas: {petugas}"));
+
+                p.Content().Column(col =>
+                {
+                    col.Item().Table(t =>
+                    {
+                        t.ColumnsDefinition(cd =>
+                        {
+                            cd.ConstantColumn(24);
+                            cd.ConstantColumn(80);
+                            cd.RelativeColumn();
+                            cd.ConstantColumn(40);
+                            cd.ConstantColumn(46);
+                            cd.ConstantColumn(76);
+                            if (!isReturn) cd.ConstantColumn(76);
+                            cd.ConstantColumn(86);
+                        });
+
+                        t.Header(h =>
+                        {
+                            static IContainer HdrCell(IContainer c) =>
+                                c.Background(KasirApiService.Core.Reports.PdfDocumentStyles.PrimaryColor)
+                                 .PaddingVertical(5).PaddingHorizontal(4);
+
+                            h.Cell().Element(HdrCell).AlignCenter().Text("#").FontColor(Colors.White).Bold().FontSize(7.5f);
+                            h.Cell().Element(HdrCell).Text("Kode").FontColor(Colors.White).Bold().FontSize(7.5f);
+                            h.Cell().Element(HdrCell).Text("Nama Barang").FontColor(Colors.White).Bold().FontSize(7.5f);
+                            h.Cell().Element(HdrCell).AlignCenter().Text("Sat").FontColor(Colors.White).Bold().FontSize(7.5f);
+                            h.Cell().Element(HdrCell).AlignRight().Text(isReturn ? "Qty Retur" : "Qty").FontColor(Colors.White).Bold().FontSize(7.5f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Hrg Titip").FontColor(Colors.White).Bold().FontSize(7.5f);
+                            if (!isReturn)
+                                h.Cell().Element(HdrCell).AlignRight().Text("Hrg Jual").FontColor(Colors.White).Bold().FontSize(7.5f);
+                            h.Cell().Element(HdrCell).AlignRight().Text(isReturn ? "Nilai Retur" : "Nilai Titipan").FontColor(Colors.White).Bold().FontSize(7.5f);
+                        });
+
+                        for (int i = 0; i < items.Count; i++)
+                        {
+                            var it = items[i];
+                            var bg = i % 2 == 1 ? KasirApiService.Core.Reports.PdfDocumentStyles.ZebraBg : KasirApiService.Core.Reports.PdfDocumentStyles.White;
+                            IContainer BodyCell(IContainer cc) =>
+                                cc.Background(bg).BorderBottom(0.4f).BorderColor(KasirApiService.Core.Reports.PdfDocumentStyles.BorderLight)
+                                  .PaddingVertical(4).PaddingHorizontal(4);
+
+                            string rowKode = Convert.ToString(it.KODE_BARANG)?.Trim() ?? "-";
+                            string rowNama = Convert.ToString(it.NAMA_BARANG)?.Trim() ?? "-";
+                            string rowSat = Convert.ToString(it.SATUAN)?.Trim() ?? "PCS";
+                            decimal qty = isReturn ? Convert.ToDecimal(it.STOK_KELUAR ?? 0m) : Convert.ToDecimal(it.STOK_MASUK ?? 0m);
+                            decimal hpp = Convert.ToDecimal(it.HPP ?? 0m);
+                            decimal hj = Convert.ToDecimal(it.HRG_JUAL ?? 0m);
+                            decimal sub = qty * hpp;
+
+                            t.Cell().Element(BodyCell).AlignCenter().Text((i + 1).ToString());
+                            t.Cell().Element(BodyCell).Text(rowKode);
+                            t.Cell().Element(BodyCell).Text(rowNama);
+                            t.Cell().Element(BodyCell).AlignCenter().Text(rowSat);
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatQty(qty));
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(hpp));
+                            if (!isReturn)
+                                t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(hj));
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(sub)).SemiBold();
+                        }
+                    });
+
+                    col.Item().PaddingTop(10).Row(row =>
+                    {
+                        row.RelativeItem().Column(left =>
+                        {
+                            left.Item().Text("Keterangan / Catatan").FontSize(7.5f).Bold().FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextMuted);
+                            left.Item().PaddingTop(2).Text(string.IsNullOrWhiteSpace(ket) ? "-" : ket).FontSize(8f);
+                            left.Item().PaddingTop(4).Text(isReturn
+                                ? "Barang di atas telah dikembalikan / diambil kembali oleh pihak penitip dalam keadaan baik."
+                                : "Barang di atas diterima sebagai titip jual (konsinyasi). Pembayaran/settlement dilakukan berdasarkan barang terjual.")
+                                .FontSize(7f).Italic().FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextMuted);
+                        });
+                        row.ConstantItem(18);
+                        row.ConstantItem(210).Border(0.75f).BorderColor(KasirApiService.Core.Reports.PdfDocumentStyles.BorderColor)
+                            .Background(KasirApiService.Core.Reports.PdfDocumentStyles.KpiBg).Padding(8).Column(sum =>
+                            {
+                                sum.Item().Row(r =>
+                                {
+                                    r.RelativeItem().Text("Jumlah Item").FontSize(7.8f);
+                                    r.ConstantItem(90).AlignRight().Text($"{items.Count} item").Bold().FontSize(7.8f);
+                                });
+                                sum.Item().PaddingTop(2).Row(r =>
+                                {
+                                    r.RelativeItem().Text("Total Qty").FontSize(7.8f);
+                                    r.ConstantItem(90).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatQty(totalQty)).Bold().FontSize(7.8f);
+                                });
+                                sum.Item().PaddingTop(4).LineHorizontal(0.6f).LineColor(KasirApiService.Core.Reports.PdfDocumentStyles.BorderColor);
+                                sum.Item().PaddingTop(4).Row(r =>
+                                {
+                                    r.RelativeItem().Text(isReturn ? "Total Nilai Retur" : "Total Nilai Titipan").FontSize(8.5f).Bold();
+                                    r.ConstantItem(100).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(totalNilai))
+                                        .Bold().FontSize(9f).FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.PrimaryColor);
+                                });
+                            });
+                    });
+
+                    // Signature Block
+                    col.Item().PaddingTop(28).Row(sig =>
+                    {
+                        sig.RelativeItem().AlignCenter().Column(s =>
+                        {
+                            s.Item().AlignCenter().Text(isReturn ? "Diserahkan Oleh (Toko)," : "Diterima Oleh (Toko),").FontSize(8f);
+                            s.Item().Height(42);
+                            s.Item().AlignCenter().Text($"( {petugas} )").FontSize(8f).SemiBold();
+                        });
+                        sig.ConstantItem(40);
+                        sig.RelativeItem().AlignCenter().Column(s =>
+                        {
+                            s.Item().AlignCenter().Text(isReturn ? "Diterima Oleh (Penitip / Pemasok)," : "Diserahkan Oleh (Penitip / Pemasok),").FontSize(8f);
+                            s.Item().Height(42);
+                            s.Item().AlignCenter().Text($"( {supDisplay} )").FontSize(8f).SemiBold();
+                        });
+                    });
+                });
+
+                p.Footer().Element(f => KasirApiService.Core.Reports.PdfDocumentStyles.ComposeFooter(f, printedBy, DateTime.Now));
+            });
+        });
+
+        var bytes = doc.GeneratePdf();
+        var prefix = isReturn ? "retur_konsinyasi" : "terima_konsinyasi";
+        return File(bytes, "application/pdf", $"{prefix}_{no}.pdf");
     }
 
     [HttpPost("purchasing/consignments/settle")]
@@ -1042,7 +1606,8 @@ public sealed class PurchasingInventoryController : ControllerBase
 
         var notrans = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            var prefik = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_PETTY) FROM SETING", transaction: tx) ?? "PC";
+            var prefikRaw = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_PETTY) FROM SETING", transaction: tx);
+            var prefik = string.IsNullOrWhiteSpace(prefikRaw) ? "PC" : prefikRaw.Trim();
             var tid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_PETTY_CASH_ID, 1) FROM RDB$DATABASE", transaction: tx);
             string no = $"{prefik}KN{tid:D6}";
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
@@ -1061,12 +1626,72 @@ public sealed class PurchasingInventoryController : ControllerBase
     // ==================== INVENTORI, MUTASI GUDANG/CABANG, PROMO, VOUCHER ====================
     [HttpGet("inventory/adjustments")]
     [RequireMenu("MN0064")]
-    public async Task<IActionResult> GetAdjustments([FromQuery] int limit = 100)
+    public async Task<IActionResult> GetAdjustments(
+        [FromQuery] int limit = 200,
+        [FromQuery] string? jenis = "opname",
+        [FromQuery] string? q = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         limit = Math.Clamp(limit, 1, 500);
-        return Ok(ApiResponse<object>.Ok(await conn.QueryAsync($"SELECT FIRST {limit} * FROM PENYESUAIAN_STOK ORDER BY TGL_TRANS DESC, NOTRANS DESC")));
+
+        string j = (jenis ?? "opname").Trim().ToLowerInvariant();
+        string jenisClause = j switch
+        {
+            "consignment" => "UPPER(TRIM(COALESCE(ps.KODE, ''))) IN ('KN', 'KR')",
+            "all" => "1 = 1",
+            _ => "UPPER(TRIM(COALESCE(ps.KODE, ''))) NOT IN ('KN', 'KR')"
+        };
+
+        string qTrim = (q ?? string.Empty).Trim();
+        string searchClause = string.IsNullOrEmpty(qTrim)
+            ? ""
+            : " AND (UPPER(TRIM(COALESCE(ps.NOTRANS, ''))) CONTAINING UPPER(@Q) OR UPPER(TRIM(COALESCE(ps.KETERANGAN, ''))) CONTAINING UPPER(@Q) OR UPPER(TRIM(COALESCE(ps.NAMA_KARYAWAN, ''))) CONTAINING UPPER(@Q))";
+
+        var sql = $"""
+            SELECT FIRST {limit}
+                TRIM(ps.NOTRANS) AS NOTRANS,
+                TRIM(COALESCE(ps.KODE, '')) AS KODE,
+                ps.TGL_TRANS,
+                TRIM(COALESCE(ps.KODE_KARYAWAN, '')) AS KODE_KARYAWAN,
+                TRIM(COALESCE(ps.NAMA_KARYAWAN, '')) AS NAMA_KARYAWAN,
+                TRIM(COALESCE(ps.KETERANGAN, '')) AS KETERANGAN,
+                (SELECT COUNT(*) FROM PENYESUAIAN_STOK_DETIL d WHERE UPPER(TRIM(d.NOTRANS)) = UPPER(TRIM(ps.NOTRANS))) AS ITEM_COUNT,
+                (SELECT COALESCE(SUM(COALESCE(d.STOK_MASUK, 0)), 0) FROM PENYESUAIAN_STOK_DETIL d WHERE UPPER(TRIM(d.NOTRANS)) = UPPER(TRIM(ps.NOTRANS))) AS TOTAL_MASUK,
+                (SELECT COALESCE(SUM(COALESCE(d.STOK_KELUAR, 0)), 0) FROM PENYESUAIAN_STOK_DETIL d WHERE UPPER(TRIM(d.NOTRANS)) = UPPER(TRIM(ps.NOTRANS))) AS TOTAL_KELUAR,
+                (SELECT COALESCE(SUM(COALESCE(d.STOK_MASUK, 0) * COALESCE(d.HPP, 0)), 0) FROM PENYESUAIAN_STOK_DETIL d WHERE UPPER(TRIM(d.NOTRANS)) = UPPER(TRIM(ps.NOTRANS))) AS NILAI_SURPLUS,
+                (SELECT COALESCE(SUM(COALESCE(d.STOK_KELUAR, 0) * COALESCE(d.HPP, 0)), 0) FROM PENYESUAIAN_STOK_DETIL d WHERE UPPER(TRIM(d.NOTRANS)) = UPPER(TRIM(ps.NOTRANS))) AS NILAI_SUSUT
+            FROM PENYESUAIAN_STOK ps
+            WHERE {jenisClause}{searchClause}
+            ORDER BY ps.TGL_TRANS DESC, ps.NOTRANS DESC
+            """;
+
+        var rows = await conn.QueryAsync<dynamic>(sql, new { Q = qTrim });
+        var result = rows.Select(r =>
+        {
+            decimal masuk = Convert.ToDecimal(r.TOTAL_MASUK ?? 0m);
+            decimal keluar = Convert.ToDecimal(r.TOTAL_KELUAR ?? 0m);
+            decimal surplus = Convert.ToDecimal(r.NILAI_SURPLUS ?? 0m);
+            decimal susut = Convert.ToDecimal(r.NILAI_SUSUT ?? 0m);
+            return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["NOTRANS"] = Convert.ToString(r.NOTRANS)?.Trim() ?? "",
+                ["KODE"] = Convert.ToString(r.KODE)?.Trim() ?? "",
+                ["TGL_TRANS"] = r.TGL_TRANS,
+                ["KODE_KARYAWAN"] = Convert.ToString(r.KODE_KARYAWAN)?.Trim() ?? "",
+                ["NAMA_KARYAWAN"] = Convert.ToString(r.NAMA_KARYAWAN)?.Trim() ?? "",
+                ["KETERANGAN"] = Convert.ToString(r.KETERANGAN)?.Trim() ?? "",
+                ["ITEM_COUNT"] = Convert.ToInt32(r.ITEM_COUNT ?? 0),
+                ["TOTAL_MASUK"] = masuk,
+                ["TOTAL_KELUAR"] = keluar,
+                ["SELISIH_QTY"] = masuk - keluar,
+                ["NILAI_SURPLUS"] = surplus,
+                ["NILAI_SUSUT"] = susut,
+                ["DAMPAK_NILAI"] = surplus - susut
+            };
+        }).ToList();
+
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpGet("inventory/adjustments/{notrans}")]
@@ -1076,10 +1701,270 @@ public sealed class PurchasingInventoryController : ControllerBase
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         var no = notrans.Trim();
-        var header = await conn.QueryFirstOrDefaultAsync<dynamic>("SELECT FIRST 1 * FROM PENYESUAIAN_STOK WHERE TRIM(NOTRANS) = @No", new { No = no });
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 * FROM PENYESUAIAN_STOK WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)", new { No = no });
         if (header is null) return NotFound(ApiResponse<object>.Fail($"Penyesuaian '{no}' tidak ditemukan."));
-        var items = await conn.QueryAsync("SELECT * FROM PENYESUAIAN_STOK_DETIL WHERE TRIM(NOTRANS) = @No ORDER BY URUTAN", new { No = no });
-        return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items }));
+
+        var rawItems = (await conn.QueryAsync<dynamic>("""
+            SELECT d.URUTAN,
+                   TRIM(d.KODE_BARANG) AS KODE_BARANG,
+                   TRIM(COALESCE(d.NAMA_BARANG, b.NAMA_BARANG)) AS NAMA_BARANG,
+                   TRIM(COALESCE(b.SATUAN, 'PCS')) AS SATUAN,
+                   COALESCE(d.STOK_ASLI, 0) AS STOK_ASLI,
+                   COALESCE(d.STOK_MASUK, 0) AS STOK_MASUK,
+                   COALESCE(d.STOK_KELUAR, 0) AS STOK_KELUAR,
+                   COALESCE(d.HPP, 0) AS HPP
+            FROM PENYESUAIAN_STOK_DETIL d
+            LEFT JOIN BARANG b ON UPPER(TRIM(b.KODE_BARANG)) = UPPER(TRIM(d.KODE_BARANG))
+            WHERE UPPER(TRIM(d.NOTRANS)) = UPPER(@No)
+            ORDER BY d.URUTAN
+            """, new { No = no })).ToList();
+
+        int changedSku = 0;
+        decimal totalMasuk = 0m, totalKeluar = 0m, nilaiSurplus = 0m, nilaiSusut = 0m;
+        var items = new List<Dictionary<string, object?>>(rawItems.Count);
+        foreach (var it in rawItems)
+        {
+            decimal asli = Convert.ToDecimal(it.STOK_ASLI ?? 0m);
+            decimal masuk = Convert.ToDecimal(it.STOK_MASUK ?? 0m);
+            decimal keluar = Convert.ToDecimal(it.STOK_KELUAR ?? 0m);
+            decimal hpp = Convert.ToDecimal(it.HPP ?? 0m);
+            decimal selisih = masuk - keluar;
+            decimal fisik = asli + selisih;
+            decimal nilaiSelisih = selisih * hpp;
+
+            if (selisih != 0m) changedSku++;
+            totalMasuk += masuk;
+            totalKeluar += keluar;
+            nilaiSurplus += masuk * hpp;
+            nilaiSusut += keluar * hpp;
+
+            items.Add(new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["URUTAN"] = Convert.ToInt32(it.URUTAN ?? 0),
+                ["KODE_BARANG"] = Convert.ToString(it.KODE_BARANG)?.Trim() ?? "",
+                ["NAMA_BARANG"] = Convert.ToString(it.NAMA_BARANG)?.Trim() ?? "",
+                ["SATUAN"] = Convert.ToString(it.SATUAN)?.Trim() ?? "PCS",
+                ["STOK_ASLI"] = asli,
+                ["STOK_MASUK"] = masuk,
+                ["STOK_KELUAR"] = keluar,
+                ["STOK_FISIK"] = fisik,
+                ["SELISIH"] = selisih,
+                ["HPP"] = hpp,
+                ["NILAI_SELISIH"] = nilaiSelisih
+            });
+        }
+
+        var summary = new
+        {
+            totalSku = items.Count,
+            changedSku,
+            totalMasuk,
+            totalKeluar,
+            selisihQty = totalMasuk - totalKeluar,
+            nilaiSurplus,
+            nilaiSusut,
+            dampakNilai = nilaiSurplus - nilaiSusut
+        };
+
+        return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items, Summary = summary }));
+    }
+
+    [HttpGet("inventory/adjustments/{notrans}/pdf")]
+    [RequireMenu("MN0064")]
+    public async Task<IActionResult> GetAdjustmentDetailPdf(
+        string notrans,
+        [FromServices] CompanyProfileService profileSvc)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var company = await profileSvc.LoadCompanyProfileAsync(conn);
+        var noTrim = notrans.Trim();
+
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 * FROM PENYESUAIAN_STOK WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",
+            new { N = noTrim });
+        if (header is null)
+            return NotFound(ApiResponse<object>.Fail($"Dokumen opname '{noTrim}' tidak ditemukan."));
+
+        object headerObj = (object)header;
+        string no = DynStr(headerObj, "NOTRANS");
+        if (string.IsNullOrEmpty(no)) no = noTrim;
+        DateTime? tglDt = DynDate(headerObj, "TGL_TRANS");
+        string tglStr = tglDt.HasValue ? KasirApiService.Core.Reports.PdfDocumentStyles.FormatDateLong(tglDt.Value) : "-";
+        string petugas = DynStr(headerObj, "NAMA_KARYAWAN");
+        if (string.IsNullOrEmpty(petugas)) petugas = User.FindFirstValue(ClaimTypes.Name) ?? "Admin";
+        string ket = DynStr(headerObj, "KETERANGAN");
+
+        var rawItems = (await conn.QueryAsync<dynamic>("""
+            SELECT d.URUTAN,
+                   TRIM(d.KODE_BARANG) AS KODE_BARANG,
+                   TRIM(COALESCE(d.NAMA_BARANG, b.NAMA_BARANG)) AS NAMA_BARANG,
+                   TRIM(COALESCE(b.SATUAN, 'PCS')) AS SATUAN,
+                   COALESCE(d.STOK_ASLI, 0) AS STOK_ASLI,
+                   COALESCE(d.STOK_MASUK, 0) AS STOK_MASUK,
+                   COALESCE(d.STOK_KELUAR, 0) AS STOK_KELUAR,
+                   COALESCE(d.HPP, 0) AS HPP
+            FROM PENYESUAIAN_STOK_DETIL d
+            LEFT JOIN BARANG b ON UPPER(TRIM(b.KODE_BARANG)) = UPPER(TRIM(d.KODE_BARANG))
+            WHERE UPPER(TRIM(d.NOTRANS)) = UPPER(@N)
+            ORDER BY d.URUTAN
+            """, new { N = no })).ToList();
+
+        decimal totalSurplus = 0m, totalSusut = 0m, totalSelisihQty = 0m;
+        int changedCount = 0;
+        foreach (var it in rawItems)
+        {
+            decimal m = Convert.ToDecimal(it.STOK_MASUK ?? 0m);
+            decimal k = Convert.ToDecimal(it.STOK_KELUAR ?? 0m);
+            decimal h = Convert.ToDecimal(it.HPP ?? 0m);
+            decimal s = m - k;
+            if (s != 0m) changedCount++;
+            totalSelisihQty += s;
+            totalSurplus += m * h;
+            totalSusut += k * h;
+        }
+        decimal netoNilai = totalSurplus - totalSusut;
+
+        string printedBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "Admin";
+        KasirApiService.Core.Reports.PdfDocumentStyles.EnsureLicenseConfigured();
+
+        var doc = Document.Create(c =>
+        {
+            c.Page(p =>
+            {
+                p.Size(PageSizes.A4);
+                p.Margin(24);
+                p.DefaultTextStyle(t => t.FontFamily("Arial").FontSize(8f).FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextDark));
+                p.Header().Element(h =>
+                    KasirApiService.Core.Reports.PdfDocumentStyles.ComposeHeader(
+                        h, company, "BERITA ACARA PENYESUAIAN / STOCK OPNAME",
+                        $"No. {no} · Tgl {tglStr}",
+                        $"Petugas: {petugas} · Keterangan: {(string.IsNullOrWhiteSpace(ket) ? "-" : ket)}"));
+
+                p.Content().Column(col =>
+                {
+                    col.Item().Table(t =>
+                    {
+                        t.ColumnsDefinition(cd =>
+                        {
+                            cd.ConstantColumn(22);
+                            cd.ConstantColumn(72);
+                            cd.RelativeColumn();
+                            cd.ConstantColumn(44);
+                            cd.ConstantColumn(44);
+                            cd.ConstantColumn(44);
+                            cd.ConstantColumn(68);
+                            cd.ConstantColumn(78);
+                        });
+
+                        t.Header(h =>
+                        {
+                            static IContainer HdrCell(IContainer cc) =>
+                                cc.Background(KasirApiService.Core.Reports.PdfDocumentStyles.PrimaryColor)
+                                  .PaddingVertical(5).PaddingHorizontal(3.5f);
+
+                            h.Cell().Element(HdrCell).AlignCenter().Text("#").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).Text("Kode").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).Text("Nama Barang").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Sistem").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Fisik").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Selisih").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("HPP").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Dampak (Rp)").FontColor(Colors.White).Bold().FontSize(7.3f);
+                        });
+
+                        for (int i = 0; i < rawItems.Count; i++)
+                        {
+                            var it = rawItems[i];
+                            var bg = i % 2 == 1 ? KasirApiService.Core.Reports.PdfDocumentStyles.ZebraBg : KasirApiService.Core.Reports.PdfDocumentStyles.White;
+                            IContainer BodyCell(IContainer cc) =>
+                                cc.Background(bg).BorderBottom(0.4f).BorderColor(KasirApiService.Core.Reports.PdfDocumentStyles.BorderLight)
+                                  .PaddingVertical(3.5f).PaddingHorizontal(3.5f);
+
+                            string kd = Convert.ToString(it.KODE_BARANG)?.Trim() ?? "-";
+                            string nm = Convert.ToString(it.NAMA_BARANG)?.Trim() ?? "-";
+                            decimal asli = Convert.ToDecimal(it.STOK_ASLI ?? 0m);
+                            decimal m = Convert.ToDecimal(it.STOK_MASUK ?? 0m);
+                            decimal k = Convert.ToDecimal(it.STOK_KELUAR ?? 0m);
+                            decimal hpp = Convert.ToDecimal(it.HPP ?? 0m);
+                            decimal sel = m - k;
+                            decimal fisik = asli + sel;
+                            decimal nilai = sel * hpp;
+
+                            string selStr = sel > 0 ? $"+{KasirApiService.Core.Reports.PdfDocumentStyles.FormatQty(sel)}" : KasirApiService.Core.Reports.PdfDocumentStyles.FormatQty(sel);
+                            string valColor = nilai > 0 ? "#107C10" : (nilai < 0 ? "#D13438" : KasirApiService.Core.Reports.PdfDocumentStyles.TextDark);
+                            string valStr = nilai > 0 ? $"+{KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(nilai)}" : KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(nilai);
+
+                            t.Cell().Element(BodyCell).AlignCenter().Text((i + 1).ToString());
+                            t.Cell().Element(BodyCell).Text(kd);
+                            t.Cell().Element(BodyCell).Text(nm);
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatQty(asli));
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatQty(fisik));
+                            t.Cell().Element(BodyCell).AlignRight().Text(selStr).SemiBold().FontColor(valColor);
+                            t.Cell().Element(BodyCell).AlignRight().Text(KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(hpp));
+                            t.Cell().Element(BodyCell).AlignRight().Text(valStr).SemiBold().FontColor(valColor);
+                        }
+                    });
+
+                    col.Item().PaddingTop(10).Row(row =>
+                    {
+                        row.RelativeItem().Column(left =>
+                        {
+                            left.Item().Text("Ringkasan Pemeriksaan").FontSize(7.5f).Bold().FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextMuted);
+                            left.Item().PaddingTop(2).Text($"Total SKU diperiksa: {rawItems.Count} item ({changedCount} SKU berselisih).").FontSize(7.8f);
+                            left.Item().PaddingTop(2).Text($"Total Selisih Qty: {(totalSelisihQty > 0 ? "+" : "")}{KasirApiService.Core.Reports.PdfDocumentStyles.FormatQty(totalSelisihQty)}").FontSize(7.8f);
+                            left.Item().PaddingTop(4).Text("Catatan: Berita acara ini dibuat sebagai bukti resmi penyesuaian stok fisik terhadap saldo sistem.")
+                                .FontSize(7f).Italic().FontColor(KasirApiService.Core.Reports.PdfDocumentStyles.TextMuted);
+                        });
+                        row.ConstantItem(18);
+                        row.ConstantItem(220).Border(0.75f).BorderColor(KasirApiService.Core.Reports.PdfDocumentStyles.BorderColor)
+                            .Background(KasirApiService.Core.Reports.PdfDocumentStyles.KpiBg).Padding(8).Column(sum =>
+                            {
+                                sum.Item().Row(r =>
+                                {
+                                    r.RelativeItem().Text("Total Surplus (+)").FontSize(7.8f);
+                                    r.ConstantItem(100).AlignRight().Text($"+{KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(totalSurplus)}").Bold().FontSize(7.8f).FontColor("#107C10");
+                                });
+                                sum.Item().PaddingTop(2).Row(r =>
+                                {
+                                    r.RelativeItem().Text("Total Susut (-)").FontSize(7.8f);
+                                    r.ConstantItem(100).AlignRight().Text($"-{KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(totalSusut)}").Bold().FontSize(7.8f).FontColor("#D13438");
+                                });
+                                sum.Item().PaddingTop(4).LineHorizontal(0.6f).LineColor(KasirApiService.Core.Reports.PdfDocumentStyles.BorderColor);
+                                sum.Item().PaddingTop(4).Row(r =>
+                                {
+                                    r.RelativeItem().Text("Dampak Neto HPP").FontSize(8.5f).Bold();
+                                    string netColor = netoNilai > 0 ? "#107C10" : (netoNilai < 0 ? "#D13438" : KasirApiService.Core.Reports.PdfDocumentStyles.PrimaryColor);
+                                    string netText = netoNilai > 0 ? $"+{KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(netoNilai)}" : KasirApiService.Core.Reports.PdfDocumentStyles.FormatRupiah(netoNilai);
+                                    r.ConstantItem(110).AlignRight().Text(netText).Bold().FontSize(9f).FontColor(netColor);
+                                });
+                            });
+                    });
+
+                    col.Item().PaddingTop(28).Row(sig =>
+                    {
+                        sig.RelativeItem().AlignCenter().Column(s =>
+                        {
+                            s.Item().AlignCenter().Text("Petugas Opname,").FontSize(8f);
+                            s.Item().Height(42);
+                            s.Item().AlignCenter().Text($"( {petugas} )").FontSize(8f).SemiBold();
+                        });
+                        sig.ConstantItem(40);
+                        sig.RelativeItem().AlignCenter().Column(s =>
+                        {
+                            s.Item().AlignCenter().Text("Pemeriksa / Manajer,").FontSize(8f);
+                            s.Item().Height(42);
+                            s.Item().AlignCenter().Text("( .............................. )").FontSize(8f).SemiBold();
+                        });
+                    });
+                });
+
+                p.Footer().Element(f => KasirApiService.Core.Reports.PdfDocumentStyles.ComposeFooter(f, printedBy, DateTime.Now));
+            });
+        });
+
+        return File(doc.GeneratePdf(), "application/pdf", $"berita_acara_opname_{no}.pdf");
     }
 
     [HttpPost("inventory/adjustments")]
@@ -1088,7 +1973,9 @@ public sealed class PurchasingInventoryController : ControllerBase
     {
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        return Ok(ApiResponse<object>.Ok(await _svc.CreateStockAdjustmentAsync(req, kdKar, nmKar)));
+        var result = await _svc.CreateStockAdjustmentAsync(req, kdKar, nmKar);
+        MasterCatalogService.InvalidateGlobal();
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpGet("inventory/warehouse-mutations")]
@@ -1119,7 +2006,9 @@ public sealed class PurchasingInventoryController : ControllerBase
     public async Task<IActionResult> MutateWarehouse([FromBody] WarehouseMutationRequest req)
     {
         var usrId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "admin";
-        return Ok(ApiResponse<object>.Ok(await _svc.MutateWarehouseAsync(req, usrId)));
+        var result = await _svc.MutateWarehouseAsync(req, usrId);
+        MasterCatalogService.InvalidateGlobal();
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpGet("inventory/kartu-stok/{kodeBarang}")]
@@ -1129,15 +2018,28 @@ public sealed class PurchasingInventoryController : ControllerBase
         [FromQuery] int page = 1,
         [FromQuery] int limit = 25,
         [FromQuery] string? sortBy = null,
-        [FromQuery] string? sortDir = null)
+        [FromQuery] string? sortDir = null,
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
         limit = Math.Clamp(limit, 1, 200);
         page = Math.Max(1, page);
         int skip = (page - 1) * limit;
-        var param = new { K = kodeBarang.Trim() };
-        int total = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM KARTU_STOK WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)", param);
+
+        var clauses = new List<string> { "UPPER(TRIM(KODE_BARANG)) = UPPER(@K)" };
+        if (from.HasValue) clauses.Add("CAST(TGL_TRANS AS DATE) >= @FromDate");
+        if (to.HasValue) clauses.Add("CAST(TGL_TRANS AS DATE) <= @ToDate");
+        var where = string.Join(" AND ", clauses);
+
+        var param = new
+        {
+            K = kodeBarang.Trim(),
+            FromDate = from?.Date,
+            ToDate = to?.Date
+        };
+        int total = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM KARTU_STOK WHERE {where}", param);
 
         string kDir = string.Equals(sortDir, "asc", StringComparison.OrdinalIgnoreCase) ? "ASC" : "DESC";
         string kOrderBy = sortBy?.ToLowerInvariant() switch
@@ -1152,100 +2054,173 @@ public sealed class PurchasingInventoryController : ControllerBase
 
         var rows = await conn.QueryAsync($"""
             SELECT FIRST {limit} SKIP {skip} * FROM KARTU_STOK
-            WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K) ORDER BY {kOrderBy}
+            WHERE {where} ORDER BY {kOrderBy}
             """, param);
         return Ok(ApiResponse<object>.Ok(rows, PagedMeta.Create(total, page, limit)));
+    }
+
+    [HttpGet("inventory/item-warehouses/{kodeBarang}")]
+    public async Task<IActionResult> GetItemWarehouses(string kodeBarang)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var k = kodeBarang.Trim();
+        var rows = (await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(s.KODE_GUDANG) AS KODE_GUDANG,
+                   COALESCE(NULLIF(TRIM(g.NAMA_GUDANG), ''), TRIM(s.KODE_GUDANG)) AS NAMA_GUDANG,
+                   COALESCE(s.STOK_AKHIR, 0) AS STOK_AKHIR
+            FROM STOK_BARANG_GUDANG s
+            LEFT JOIN GUDANG g ON TRIM(g.KODE_GUDANG) = TRIM(s.KODE_GUDANG)
+            WHERE UPPER(TRIM(s.KODE_BARANG)) = UPPER(@K)
+            ORDER BY s.KODE_GUDANG
+            """, new { K = k })).ToList();
+
+        if (rows.Count == 0)
+        {
+            var fallback = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+                SELECT 'UTAMA' AS KODE_GUDANG,
+                       'Gudang Utama' AS NAMA_GUDANG,
+                       COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR
+                FROM BARANG
+                WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)
+                """, new { K = k });
+            if (fallback is not null)
+                rows.Add(fallback);
+        }
+
+        return Ok(ApiResponse<object>.Ok(rows));
+    }
+
+    [HttpGet("inventory/gudang-summary")]
+    public async Task<IActionResult> GetGudangStockSummary(
+        [FromQuery] string? gudang = null,
+        [FromQuery] string? q = null,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
+        [FromQuery] string? stockStatus = null)
+    {
+        var catalog = HttpContext.RequestServices.GetRequiredService<MasterCatalogService>();
+        return Ok(ApiResponse<object>.Ok(await catalog.GetInventorySummaryAsync(gudang, q, divisi, kelompok, stockStatus)));
     }
 
     [HttpGet("inventory/gudang-stock")]
     public async Task<IActionResult> GetGudangStock(
         [FromQuery] string? gudang = null,
         [FromQuery] string? q = null,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
+        [FromQuery] string? stockStatus = null,
         [FromQuery] int page = 1,
-        [FromQuery] int limit = 25,
+        [FromQuery] int limit = 60,
         [FromQuery] string? sortBy = null,
         [FromQuery] string? sortDir = null)
     {
+        var catalog = HttpContext.RequestServices.GetRequiredService<MasterCatalogService>();
+        var (rows, meta) = await catalog.GetInventoryStockAsync(gudang, q, divisi, kelompok, stockStatus, page, limit, sortBy, sortDir);
+        return Ok(ApiResponse<object>.Ok(rows, meta));
+    }
+
+    [HttpGet("inventory/gudang-stock/all")]
+    public async Task<IActionResult> GetAllFilteredGudangStock(
+        [FromQuery] string? gudang = null,
+        [FromQuery] string? q = null,
+        [FromQuery] string? divisi = null,
+        [FromQuery] string? kelompok = null,
+        [FromQuery] string? stockStatus = null,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
+    {
+        var catalog = HttpContext.RequestServices.GetRequiredService<MasterCatalogService>();
+        var rows = await catalog.GetAllFilteredInventoryStockAsync(gudang, q, divisi, kelompok, stockStatus, sortBy, sortDir);
+        return Ok(ApiResponse<object>.Ok(rows));
+    }
+
+    [HttpPost("inventory/bulk-stock-thresholds")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> BulkUpdateStockThresholds([FromBody] BulkStockThresholdsRequest req)
+    {
+        var kodes = (req.KodeBarangs ?? [])
+            .Where(k => !string.IsNullOrWhiteSpace(k))
+            .Select(k => k.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (kodes.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 barang."));
+
+        var sets = new List<string>();
+        if (req.StokMin.HasValue)
+        {
+            if (req.StokMin.Value < 0) return BadRequest(ApiResponse<object>.Fail("Stok minimum tidak boleh negatif."));
+            sets.Add("STOK_MIN = @StokMin");
+        }
+        if (req.StokMaks.HasValue)
+        {
+            if (req.StokMaks.Value < 0) return BadRequest(ApiResponse<object>.Fail("Stok maksimum tidak boleh negatif."));
+            sets.Add("STOK_MAKS = @StokMaks");
+        }
+        if (req.JmlReorder.HasValue)
+        {
+            if (req.JmlReorder.Value < 0) return BadRequest(ApiResponse<object>.Fail("Jumlah reorder tidak boleh negatif."));
+            sets.Add("JML_REORDER = @JmlReorder");
+        }
+        if (sets.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Centang minimal 1 kolom (Stok Min, Stok Maks, atau Jml Reorder)."));
+
+        var sql = $"UPDATE BARANG SET {string.Join(", ", sets)} WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@Kode)";
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        limit = Math.Clamp(limit, 1, 200);
-        page = Math.Max(1, page);
-        int skip = (page - 1) * limit;
+        await using var tx = await conn.BeginTransactionAsync();
 
-        string gDir = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase) ? "DESC" : "ASC";
-        string bOrderBy = sortBy?.ToLowerInvariant() switch
+        int updated = 0, skipped = 0;
+        foreach (var kode in kodes)
         {
-            "col1" => $"KODE_BARANG {gDir}",
-            "col2" => $"NAMA_BARANG {gDir}",
-            "col3" => $"KODE_BARANG {gDir}",
-            "col4" => $"COALESCE(STOK_AKHIR, 0) {gDir}",
-            "col5" => $"COALESCE(SATUAN, '') {gDir}",
-            _ => "NAMA_BARANG ASC"
-        };
-        string sOrderBy = sortBy?.ToLowerInvariant() switch
-        {
-            "col1" => $"s.KODE_BARANG {gDir}",
-            "col2" => $"b.NAMA_BARANG {gDir}",
-            "col3" => $"COALESCE(s.KODE_GUDANG, '') {gDir}",
-            "col4" => $"COALESCE(s.STOK_AKHIR, 0) {gDir}",
-            "col5" => $"COALESCE(b.SATUAN, '') {gDir}",
-            _ => "b.NAMA_BARANG ASC"
-        };
-
-        var whereClauses = new List<string> { "1=1" };
-        if (!string.IsNullOrWhiteSpace(gudang))
-            whereClauses.Add("TRIM(s.KODE_GUDANG) = @G");
-        if (!string.IsNullOrWhiteSpace(q))
-            whereClauses.Add("(UPPER(b.NAMA_BARANG) CONTAINING @Q OR UPPER(s.KODE_BARANG) CONTAINING @Q)");
-
-        var where = string.Join(" AND ", whereClauses);
-        var param = new
-        {
-            G = string.IsNullOrWhiteSpace(gudang) ? null : gudang.Trim(),
-            Q = string.IsNullOrWhiteSpace(q) ? null : q.Trim().ToUpperInvariant()
-        };
-
-        int total = await conn.ExecuteScalarAsync<int>($"""
-            SELECT COUNT(*) FROM STOK_BARANG_GUDANG s
-            LEFT JOIN BARANG b ON TRIM(b.KODE_BARANG) = TRIM(s.KODE_BARANG)
-            WHERE {where}
-            """, param);
-
-        if (total == 0)
-        {
-            // Fallback ke BARANG.STOK_AKHIR jika tabel STOK_BARANG_GUDANG tidak aktif/kosong di database legacy
-            var bClauses = new List<string> { "COALESCE(AKTIF, 1) = 1" };
-            if (!string.IsNullOrWhiteSpace(q))
-                bClauses.Add("(UPPER(NAMA_BARANG) CONTAINING @Q OR UPPER(KODE_BARANG) CONTAINING @Q)");
-            var bWhere = string.Join(" AND ", bClauses);
-            int bTotal = await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM BARANG WHERE {bWhere}", new { Q = param.Q });
-            var bRows = await conn.QueryAsync($"""
-                SELECT FIRST {limit} SKIP {skip}
-                    TRIM(KODE_BARANG) AS KODE_BARANG,
-                    TRIM(NAMA_BARANG) AS NAMA_BARANG,
-                    'UTAMA' AS KODE_GUDANG,
-                    COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
-                    TRIM(SATUAN) AS SATUAN
-                FROM BARANG
-                WHERE {bWhere}
-                ORDER BY {bOrderBy}
-                """, new { Q = param.Q });
-            return Ok(ApiResponse<object>.Ok(bRows, PagedMeta.Create(bTotal, page, limit)));
+            int aff = await conn.ExecuteAsync(sql, new
+            {
+                Kode = kode,
+                req.StokMin,
+                req.StokMaks,
+                req.JmlReorder
+            }, tx);
+            if (aff > 0) updated++; else skipped++;
         }
 
-        var rows = await conn.QueryAsync($"""
-            SELECT FIRST {limit} SKIP {skip}
-                TRIM(s.KODE_BARANG) AS KODE_BARANG,
-                TRIM(b.NAMA_BARANG) AS NAMA_BARANG,
-                TRIM(s.KODE_GUDANG) AS KODE_GUDANG,
-                COALESCE(s.STOK_AKHIR, 0) AS STOK_AKHIR,
-                TRIM(b.SATUAN) AS SATUAN
-            FROM STOK_BARANG_GUDANG s
-            LEFT JOIN BARANG b ON TRIM(b.KODE_BARANG) = TRIM(s.KODE_BARANG)
-            WHERE {where}
-            ORDER BY {sOrderBy}
-            """, param);
-        return Ok(ApiResponse<object>.Ok(rows, PagedMeta.Create(total, page, limit)));
+        await tx.CommitAsync();
+        MasterCatalogService.InvalidateGlobal();
+        return Ok(ApiResponse<object>.Ok(new { updatedCount = updated, skippedCount = skipped }));
+    }
+
+    [HttpPost("inventory/bulk-expiry")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> BulkUpdateItemExpiry([FromBody] BulkItemExpiryRequest req)
+    {
+        var kodes = (req.KodeBarangs ?? [])
+            .Where(k => !string.IsNullOrWhiteSpace(k))
+            .Select(k => k.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (kodes.Count == 0)
+            return BadRequest(ApiResponse<object>.Fail("Pilih minimal 1 barang."));
+        if (!req.ClearExpiry && !req.ExpDate.HasValue)
+            return BadRequest(ApiResponse<object>.Fail("Pilih tanggal expired atau centang kosongkan tanggal expired."));
+
+        DateTime? expVal = req.ClearExpiry ? null : req.ExpDate!.Value.Date;
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await using var tx = await conn.BeginTransactionAsync();
+
+        int updated = 0, skipped = 0;
+        foreach (var kode in kodes)
+        {
+            int aff = await conn.ExecuteAsync(
+                "UPDATE BARANG SET \"EXP\" = @Exp WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@Kode)",
+                new { Kode = kode, Exp = expVal },
+                tx);
+            if (aff > 0) updated++; else skipped++;
+        }
+
+        await tx.CommitAsync();
+        MasterCatalogService.InvalidateGlobal();
+        return Ok(ApiResponse<object>.Ok(new { updatedCount = updated, skippedCount = skipped }));
     }
 
     [HttpGet("inventory/branch-mutations")]
@@ -1356,16 +2331,26 @@ public sealed class PurchasingInventoryController : ControllerBase
         return aff == 0 ? NotFound(ApiResponse<object>.Fail($"Promo qty '{kodeBarang}' tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(new { Deleted = true }));
     }
 
+    [HttpGet("inventory/promos/next-code")]
+    [RequireMenu("MN0048")]
+    public async Task<IActionResult> GetNextPromoCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        return Ok(ApiResponse<object>.Ok(new { NextCode = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextPromoCodeAsync(conn) }));
+    }
+
     [HttpPost("inventory/promos/promo")]
     [HttpPut("inventory/promos/promo/{kodePromo?}")]
     [RequireMenu("MN0048")]
     public async Task<IActionResult> UpsertPeriodPromo(string? kodePromo, [FromBody] PromoPeriodRequest req)
     {
-        string kd = string.IsNullOrWhiteSpace(kodePromo) ? req.KodePromo.Trim() : kodePromo.Trim();
-        if (string.IsNullOrWhiteSpace(kd)) return BadRequest(ApiResponse<object>.Fail("Kode promo wajib diisi."));
+        string kd = string.IsNullOrWhiteSpace(kodePromo) ? (req.KodePromo?.Trim() ?? "") : kodePromo.Trim();
 
         await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
+            if (string.IsNullOrWhiteSpace(kd))
+                kd = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextPromoCodeAsync(conn, tx);
             await conn.ExecuteAsync("""
                 UPDATE OR INSERT INTO BARANG_DISKON_PROMO (KODE_PROMO, JENIS_PERIODE, DARI_TGL, SAMPAI_TGL, DARI_JAM, SAMPAI_JAM, STATUS)
                 VALUES (@Kd, @Jp, @Dt, @St, @Dj, @Sj, @Status)
@@ -1402,11 +2387,12 @@ public sealed class PurchasingInventoryController : ControllerBase
     [RequireMenu("MN0048")]
     public async Task<IActionResult> UpsertTotalPromo(string? kodePromo, [FromBody] PromoTotalRequest req)
     {
-        string kd = string.IsNullOrWhiteSpace(kodePromo) ? req.KodePromo.Trim() : kodePromo.Trim();
-        if (string.IsNullOrWhiteSpace(kd)) return BadRequest(ApiResponse<object>.Fail("Kode promo wajib diisi."));
+        string kd = string.IsNullOrWhiteSpace(kodePromo) ? (req.KodePromo?.Trim() ?? "") : kodePromo.Trim();
 
         await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
+            if (string.IsNullOrWhiteSpace(kd))
+                kd = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextPromoCodeAsync(conn, tx);
             await conn.ExecuteAsync("""
                 UPDATE OR INSERT INTO BARANG_DISKON_TOTAL (KODE_PROMO, OPERATOR, NOMINAL, JENIS_PERIODE, DARI_TGL, SAMPAI_TGL, DARI_JAM, SAMPAI_JAM, STATUS)
                 VALUES (@Kd, @Op, @Nom, @Jp, @Dt, @St, @Dj, @Sj, @Status)
@@ -1476,14 +2462,25 @@ public sealed class PurchasingInventoryController : ControllerBase
         return Ok(ApiResponse<object>.Ok(await conn.QueryAsync("SELECT * FROM VOUCHER ORDER BY TGL_MULAI DESC")));
     }
 
+    [HttpGet("inventory/vouchers/next-code")]
+    [RequireMenu("MN0049")]
+    public async Task<IActionResult> GetNextVoucherCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        return Ok(ApiResponse<object>.Ok(new { NextCode = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextVoucherCodeAsync(conn) }));
+    }
+
     [HttpPost("inventory/vouchers")]
     [HttpPut("inventory/vouchers/{kodeVoucher?}")]
     [RequireMenu("MN0049")]
     public async Task<IActionResult> UpsertVoucher(string? kodeVoucher, [FromBody] VoucherRequest req)
     {
-        string kv = string.IsNullOrWhiteSpace(kodeVoucher) ? req.KodeVoucher.Trim() : kodeVoucher.Trim();
+        string kv = string.IsNullOrWhiteSpace(kodeVoucher) ? (req.KodeVoucher?.Trim() ?? "") : kodeVoucher.Trim();
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
+        if (string.IsNullOrWhiteSpace(kv))
+            kv = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextVoucherCodeAsync(conn);
         await conn.ExecuteAsync("""
             UPDATE OR INSERT INTO VOUCHER (KODE_VOUCHER, NILAI, TGL_MULAI, TGL_AKHIR, JML, DITERBITKAN, PENUKARAN, STATUS)
             VALUES (@K, @N, @M, @A, @J, @J, 0, @S)

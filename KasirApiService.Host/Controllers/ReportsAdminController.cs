@@ -126,6 +126,7 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] string? q = null,
         [FromQuery] bool includeZeroSales = false,
         [FromQuery] int days = 30,
+        [FromQuery] string? subMode = null,
         [FromQuery] string? sortBy = null,
         [FromQuery] string? sortDir = null,
         [FromQuery] bool refresh = false,
@@ -139,12 +140,25 @@ public sealed class ReportsAdminController : ControllerBase
         if (!await HasMenuPermissionAsync(requiredMenu))
             return StatusCode(StatusCodes.Status403Forbidden, ApiResponse<object>.Fail($"Akses ditolak untuk menu {requiredMenu}."));
 
-        var dataset = await LoadReportDatasetForPdfAsync(key, from, to, divisi, kelompok, q, includeZeroSales, days, refresh);
+        var printedBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "Admin";
+        if (key == "purchasing-summary" && !string.Equals(subMode, "by-supplier", StringComparison.OrdinalIgnoreCase))
+        {
+            var (pBytes, pFileName) = await _pdf.BuildPurchasingDetailPdfAsync(from, to, subMode, q, printedBy);
+            Response.Headers.ContentDisposition = $"{(download ? "attachment" : "inline")}; filename=\"{pFileName}\"";
+            return File(pBytes, "application/pdf");
+        }
+        if (key == "sales-detail")
+        {
+            var (sBytes, sFileName) = await _pdf.BuildSalesDetailPdfAsync(from, to, divisi, kelompok, q, printedBy);
+            Response.Headers.ContentDisposition = $"{(download ? "attachment" : "inline")}; filename=\"{sFileName}\"";
+            return File(sBytes, "application/pdf");
+        }
+
+        var dataset = await LoadReportDatasetForPdfAsync(key, from, to, divisi, kelompok, q, includeZeroSales, days, refresh, subMode);
         var orderedRows = string.IsNullOrWhiteSpace(sortBy)
             ? dataset.Rows
             : SortReportRows(dataset.Rows, key, sortBy, sortDir);
 
-        var printedBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "Admin";
         var (bytes, fileName) = await _pdf.BuildGenericReportPdfAsync(key, dataset, orderedRows, printedBy);
         Response.Headers.ContentDisposition = $"{(download ? "attachment" : "inline")}; filename=\"{fileName}\"";
         return File(bytes, "application/pdf");
@@ -174,6 +188,8 @@ public sealed class ReportsAdminController : ControllerBase
         "expiring" => "MN0126",
         "forecast" => "MN0126",
         "consignment-sales" => "MN0036",
+        "purchasing-summary" => "MN0057",
+        "sales-detail" => "MN0052",
         _ => null
     };
 
@@ -198,10 +214,13 @@ public sealed class ReportsAdminController : ControllerBase
         string? q,
         bool includeZeroSales,
         int days,
-        bool refresh) => key switch
+        bool refresh,
+        string? subMode = null) => key switch
     {
         "posisi-stok" => _reports.GetCachedOrComputeAsync($"posisi-stok|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetPosisiStokReportAsync(divisi, kelompok)),
-        "profit-loss" => _reports.GetCachedOrComputeAsync($"profit-loss|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetProfitLossReportAsync(from, to, divisi, kelompok)),
+        "profit-loss" => string.Equals(subMode, "monthly", StringComparison.OrdinalIgnoreCase)
+            ? _reports.GetProfitLossMonthlyReportAsync(from, to, divisi, kelompok)
+            : _reports.GetCachedOrComputeAsync($"profit-loss|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetProfitLossReportAsync(from, to, divisi, kelompok)),
         "sales-by-hour" => _reports.GetCachedOrComputeAsync($"sales-by-hour|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByHourReportAsync(from, to)),
         "sales-by-division" => _reports.GetCachedOrComputeAsync($"sales-by-division|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByDivisionReportAsync(from, to)),
         "sales-by-payment" => _reports.GetCachedOrComputeAsync($"sales-by-payment|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByPaymentReportAsync(from, to)),
@@ -220,10 +239,83 @@ public sealed class ReportsAdminController : ControllerBase
         "item-history" => _reports.GetItemHistoryDatasetAsync(from, to, q),
         "service-orders" => _reports.GetServiceOrdersDatasetAsync(from, to, q),
         "expiring" => _reports.GetExpiringDatasetAsync(days, divisi, kelompok, q),
-        "forecast" => _reports.GetForecastDatasetAsync(30, 7, divisi, kelompok, q),
-        "consignment-sales" => _reports.GetConsignmentSalesDatasetAsync(from, to, divisi, q),
+        "forecast" => _reports.GetForecastDatasetAsync(days, 7, divisi, kelompok, q),
+        "consignment-sales" => _reports.GetConsignmentSalesDatasetAsync(from, to, null, q),
+        "purchasing-summary" => _reports.GetPurchasingAnalyticsDatasetAsync(from, to, subMode ?? "transactions", null, q),
+        "sales-detail" => _reports.GetSalesTransactionsDatasetAsync(from, to, q),
         _ => throw new ArgumentException($"Unknown report key: {key}")
     };
+
+    // ==================== STANDARDIZED ANALYTICS HUB ENDPOINTS (ReportSummaryMeta + CSV + Pagination) ====================
+    [HttpGet("reports/analytics/profit-loss-monthly")]
+    [RequireMenu("MN0139")]
+    public async Task<IActionResult> GetAnalyticsProfitLossMonthly(
+        [FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null,
+        [FromQuery] string? divisi = null, [FromQuery] string? kelompok = null,
+        [FromQuery] int page = 1, [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetProfitLossMonthlyReportAsync(from, to, divisi, kelompok), "profit-loss", page, limit, sortBy, sortDir, format, "laba_rugi_bulanan.csv");
+
+    [HttpGet("reports/analytics/sales-by-group")]
+    [RequireMenu("MN0085")]
+    public async Task<IActionResult> GetAnalyticsSalesByGroup(
+        [FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null,
+        [FromQuery] int page = 1, [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetSalesByGroupDatasetAsync(from, to), "sales-by-group", page, limit, sortBy, sortDir, format, "penjualan_per_kelompok.csv");
+
+    [HttpGet("reports/analytics/sales-detail")]
+    [RequireMenu("MN0052")]
+    public async Task<IActionResult> GetAnalyticsSalesDetail(
+        [FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null, [FromQuery] string? q = null,
+        [FromQuery] int page = 1, [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetSalesTransactionsDatasetAsync(from, to, q), "sales-detail", page, limit, sortBy, sortDir, format, "detail_transaksi_penjualan.csv");
+
+    [HttpGet("reports/analytics/purchasing")]
+    [RequireMenu("MN0057")]
+    public async Task<IActionResult> GetAnalyticsPurchasing(
+        [FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null,
+        [FromQuery] string? subMode = "transactions", [FromQuery] string? supplier = null, [FromQuery] string? q = null,
+        [FromQuery] int page = 1, [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null)
+    {
+        var sortKey = string.Equals(subMode, "by-supplier", StringComparison.OrdinalIgnoreCase) ? "purchasing-by-supplier" : "purchasing-summary";
+        return RespondReport(await _reports.GetPurchasingAnalyticsDatasetAsync(from, to, subMode, supplier, q), sortKey, page, limit, sortBy, sortDir, format, $"pembelian_{subMode}.csv");
+    }
+
+    [HttpGet("reports/analytics/consignment-sales")]
+    [RequireMenu("MN0036")]
+    public async Task<IActionResult> GetAnalyticsConsignmentSales(
+        [FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null,
+        [FromQuery] string? supplier = null, [FromQuery] string? q = null,
+        [FromQuery] int page = 1, [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetConsignmentSalesDatasetAsync(from, to, supplier, q), "consignment-sales", page, limit, sortBy, sortDir, format, "konsinyasi.csv");
+
+    [HttpGet("reports/analytics/salesman-commission")]
+    [RequireMenu("MN0100")]
+    public async Task<IActionResult> GetAnalyticsSalesmanCommission(
+        [FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null,
+        [FromQuery] int page = 1, [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetSalesmanCommissionDatasetAsync(from, to), "salesman-commission", page, limit, sortBy, sortDir, format, "komisi_salesman.csv");
+
+    [HttpGet("reports/analytics/expiring")]
+    [RequireMenu("MN0126")]
+    public async Task<IActionResult> GetAnalyticsExpiring(
+        [FromQuery] int days = 30, [FromQuery] string? divisi = null, [FromQuery] string? kelompok = null, [FromQuery] string? q = null,
+        [FromQuery] int page = 1, [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetExpiringDatasetAsync(days, divisi, kelompok, q), "expiring", page, limit, sortBy, sortDir, format, "akan_expired.csv");
+
+    [HttpGet("reports/analytics/forecast")]
+    [RequireMenu("MN0126")]
+    public async Task<IActionResult> GetAnalyticsForecast(
+        [FromQuery] int days = 30, [FromQuery] string? divisi = null, [FromQuery] string? kelompok = null, [FromQuery] string? q = null,
+        [FromQuery] int page = 1, [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetForecastDatasetAsync(days, 7, divisi, kelompok, q), "forecast", page, limit, sortBy, sortDir, format, "forecast_reorder.csv");
 
     private static bool IsCsv(string? format) =>
         string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase);
@@ -622,35 +714,74 @@ public sealed class ReportsAdminController : ControllerBase
     [RequireMenu("MN0146")]
     public async Task<IActionResult> UpsertUser([FromBody] UserCreateUpdateRequest req)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        await conn.ExecuteAsync("""
-            UPDATE OR INSERT INTO USR_DATA (KODE_KARYAWAN, USR_ID, NAMA_KARYAWAN, PSW, USR_LEVEL, AKTIF)
-            VALUES (@Kd, @Id, @Nm, 'API_MANAGED_USER_0000000000000', @Lvl, @Aktif)
-            MATCHING (KODE_KARYAWAN, USR_ID)
-            """, new { Kd = req.KodeKaryawan.Trim(), Id = req.UsrId.Trim(), Nm = req.NamaKaryawan.Trim(), Lvl = req.UsrLevel.Trim(), req.Aktif });
+        var usrId = req.UsrId.Trim();
+        var kdKar = string.IsNullOrWhiteSpace(req.KodeKaryawan) ? usrId : req.KodeKaryawan.Trim();
+        var nama = req.NamaKaryawan.Trim();
+        var level = string.IsNullOrWhiteSpace(req.UsrLevel) ? "Kasir" : req.UsrLevel.Trim();
+        var actor = User.Identity?.Name ?? "API";
+        if (string.IsNullOrWhiteSpace(usrId))
+            return BadRequest(ApiResponse<object>.Fail("ID User wajib diisi."));
+
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            var exists = await conn.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM USR_DATA WHERE UPPER(TRIM(USR_ID)) = UPPER(@Id)",
+                new { Id = usrId }, tx);
+
+            if (exists > 0)
+            {
+                await conn.ExecuteAsync("""
+                    UPDATE USR_DATA
+                    SET KODE_KARYAWAN = @Kd,
+                        NAMA_KARYAWAN = @Nm,
+                        USR_LEVEL = @Lvl,
+                        AKTIF = @Aktif,
+                        TGLUPDATE = CURRENT_DATE,
+                        JAMUPDATE = CURRENT_TIME
+                    WHERE UPPER(TRIM(USR_ID)) = UPPER(@Id)
+                    """, new { Kd = kdKar, Id = usrId, Nm = nama, Lvl = level, Aktif = req.Aktif != 0 ? 1 : 0 }, tx);
+            }
+            else
+            {
+                await conn.ExecuteAsync("""
+                    INSERT INTO USR_DATA (KODE_KARYAWAN, USR_ID, NAMA_KARYAWAN, PSW, USR_LEVEL, AKTIF, TGLUPDATE, JAMUPDATE)
+                    VALUES (@Kd, @Id, @Nm, 'API_MANAGED_USER_0000000000000', @Lvl, @Aktif, CURRENT_DATE, CURRENT_TIME)
+                    """, new { Kd = kdKar, Id = usrId, Nm = nama, Lvl = level, Aktif = req.Aktif != 0 ? 1 : 0 }, tx);
+            }
+
+            await UserLogService.WriteAsync(conn, tx, actor, usrId, $"Simpan User {usrId} ({level}, aktif={(req.Aktif != 0 ? 1 : 0)})", exists > 0 ? "Update" : "Insert");
+        });
 
         if (!string.IsNullOrWhiteSpace(req.ApiPassword))
-            await _auth.SetApiPasswordAsync(req.UsrId, req.ApiPassword);
+            await _auth.SetApiPasswordAsync(usrId, req.ApiPassword);
 
-        return Ok(ApiResponse<object>.Ok(new { req.UsrId, Saved = true }));
+        return Ok(ApiResponse<object>.Ok(new { UsrId = usrId, Saved = true }));
     }
 
     [HttpDelete("admin/users/{usrId}")]
     [RequireMenu("MN0146")]
     public async Task<IActionResult> DeactivateUser(string usrId)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        await conn.ExecuteAsync("UPDATE USR_DATA SET AKTIF = 0 WHERE UPPER(TRIM(USR_ID)) = UPPER(@U)", new { U = usrId.Trim() });
-        return Ok(ApiResponse<object>.Ok(new { UsrId = usrId.Trim(), SoftDeleted = true }));
+        var u = usrId.Trim();
+        var actor = User.Identity?.Name ?? "API";
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await conn.ExecuteAsync("UPDATE USR_DATA SET AKTIF = 0, TGLUPDATE = CURRENT_DATE, JAMUPDATE = CURRENT_TIME WHERE UPPER(TRIM(USR_ID)) = UPPER(@U)", new { U = u }, tx);
+            await UserLogService.WriteAsync(conn, tx, actor, u, $"Nonaktifkan User {u}", "Update");
+        });
+        return Ok(ApiResponse<object>.Ok(new { UsrId = u, SoftDeleted = true }));
     }
 
     [HttpGet("admin/users/{usrId}/menus")]
     [RequireMenu("MN0146")]
     public async Task<IActionResult> GetUserMenusAdmin(string usrId)
     {
-        var menus = await _auth.GetUserMenusAsync(usrId, "Kasir");
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var level = await conn.ExecuteScalarAsync<string?>(
+            "SELECT FIRST 1 TRIM(USR_LEVEL) FROM USR_DATA WHERE UPPER(TRIM(USR_ID)) = UPPER(@U)",
+            new { U = usrId.Trim() });
+        var menus = await _auth.GetUserMenusAsync(usrId, string.IsNullOrWhiteSpace(level) ? "Kasir" : level);
         return Ok(ApiResponse<object>.Ok(menus));
     }
 
@@ -775,6 +906,8 @@ public sealed class ReportsAdminController : ControllerBase
             if (!normalized.ContainsKey("gudangPenjualan")) normalized["gudangPenjualan"] = gd;
         }
 
+        var userId = User.Identity?.Name ?? "API";
+        int updatedCols = 0;
         await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
             var appliedCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -797,10 +930,13 @@ public sealed class ReportsAdminController : ControllerBase
                     await conn.ExecuteAsync($"UPDATE SETING SET {col} = @V", new { V = dVal }, tx);
                 }
             }
+            updatedCols = appliedCols.Count;
+            if (updatedCols > 0)
+                await UserLogService.WriteAsync(conn, tx, userId, "SETING", $"Update Pengaturan Toko ({updatedCols} kolom DB)", "Update");
         });
 
         extStore.MergeUpdate(normalized);
-        return Ok(ApiResponse<object>.Ok(new { Updated = true }));
+        return Ok(ApiResponse<object>.Ok(new { Updated = true, UpdatedDbColumns = updatedCols, SettingIniSynced = extStore.SettingIniSynced }));
     }
 
     [HttpGet("reports/salesman-commission")]
@@ -909,6 +1045,29 @@ public sealed class ReportsAdminController : ControllerBase
         return Ok(ApiResponse<object>.Ok(rows, PagedMeta.Create(total, page, limit)));
     }
 
+    [HttpGet("admin/periods")]
+    [RequireMenu("MN0149")]
+    public async Task<IActionResult> GetPeriods()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var rows = (await conn.QueryAsync("""
+            SELECT FIRST 24
+                TRIM(KODE_PERIODE) AS KODE_PERIODE,
+                COALESCE(BULAN, 0) AS BULAN,
+                TRIM(COALESCE(TAHUN, '')) AS TAHUN,
+                COALESCE(AKTIF, 0) AS AKTIF
+            FROM PERIODE
+            ORDER BY KODE_PERIODE DESC
+            """)).ToList();
+        var active = rows.FirstOrDefault(r => Convert.ToInt32(r.AKTIF ?? 0) == 1);
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            ActivePeriod = active is null ? null : Convert.ToString(active.KODE_PERIODE)?.Trim(),
+            Periods = rows
+        }));
+    }
+
     [HttpPost("admin/close-period")]
     [RequireMenu("MN0149")]
     public async Task<IActionResult> ClosePeriod([FromQuery] string kodePeriode)
@@ -969,7 +1128,9 @@ public sealed class ReportsAdminController : ControllerBase
                             UPDATE BARANG
                             SET LEVELHRG1 = CASE WHEN COALESCE(LEVELHRG1, 0) <= 0 THEN COALESCE(HRG_JUAL, 0) ELSE LEVELHRG1 END,
                                 LEVELHRG2 = CASE WHEN COALESCE(LEVELHRG2, 0) <= 0 THEN COALESCE(HRG_JUAL, 0) ELSE LEVELHRG2 END,
-                                LEVELHRG3 = CASE WHEN COALESCE(LEVELHRG3, 0) <= 0 THEN COALESCE(HRG_JUAL, 0) ELSE LEVELHRG3 END
+                                LEVELHRG3 = CASE WHEN COALESCE(LEVELHRG3, 0) <= 0 THEN COALESCE(HRG_JUAL, 0) ELSE LEVELHRG3 END,
+                                LEVELHRG4 = CASE WHEN COALESCE(LEVELHRG4, 0) <= 0 THEN COALESCE(HRG_JUAL, 0) ELSE LEVELHRG4 END,
+                                LEVELHRG5 = CASE WHEN COALESCE(LEVELHRG5, 0) <= 0 THEN COALESCE(HRG_JUAL, 0) ELSE LEVELHRG5 END
                             """, transaction: tx);
                         summary.Add($"Update Level Harga Member ({n} barang)");
                         break;
@@ -992,7 +1153,7 @@ public sealed class ReportsAdminController : ControllerBase
                             UPDATE BARANG b
                             SET STOK_AKHIR = COALESCE((
                                 SELECT SUM(COALESCE(gs.STOK_AKHIR, 0))
-                                FROM GUDANG_STOK gs
+                                FROM STOK_BARANG_GUDANG gs
                                 WHERE TRIM(gs.KODE_BARANG) = TRIM(b.KODE_BARANG)
                             ), COALESCE(b.STOK_AWAL, 0) + COALESCE(b.STOK_MASUK, 0) - COALESCE(b.STOK_KELUAR, 0))
                             """, transaction: tx);
@@ -1008,38 +1169,115 @@ public sealed class ReportsAdminController : ControllerBase
             }
         });
 
+        MasterCatalogService.InvalidateGlobal();
         return Ok(ApiResponse<object>.Ok(new { Processed = summary.Count, Summary = summary }));
+    }
+
+    private string ResolveBackupDirectory(bool forWrite = false)
+    {
+        if (!forWrite)
+        {
+            if (!string.IsNullOrWhiteSpace(_db.Settings.BackUpDataLoc) && Directory.Exists(_db.Settings.BackUpDataLoc))
+                return _db.Settings.BackUpDataLoc;
+            var installBackup = Path.Combine(_db.Settings.ResolvedInstallRoot, "_backup");
+            if (Directory.Exists(installBackup))
+                return installBackup;
+            var progDataBackup = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "KasirApiService",
+                "_backup");
+            if (Directory.Exists(progDataBackup))
+                return progDataBackup;
+        }
+        return KasirApiService.Core.Config.SettingIniReader.ResolveWritableDirectory(
+            _db.Settings.BackUpDataLoc,
+            _db.Settings.ResolvedInstallRoot,
+            "_backup");
+    }
+
+    private static string FormatBytesHuman(long bytes)
+    {
+        var id = System.Globalization.CultureInfo.GetCultureInfo("id-ID");
+        if (bytes >= 1024L * 1024L * 1024L) return $"{(bytes / (1024d * 1024d * 1024d)).ToString("N2", id)} GB";
+        if (bytes >= 1024L * 1024L) return $"{(bytes / (1024d * 1024d)).ToString("N2", id)} MB";
+        if (bytes >= 1024L) return $"{(bytes / 1024d).ToString("N1", id)} KB";
+        return $"{bytes} B";
+    }
+
+    private string? ResolveSafeBackupFile(string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) return null;
+        var clean = Path.GetFileName(fileName.Trim());
+        if (!string.Equals(clean, fileName.Trim(), StringComparison.Ordinal)) return null;
+        if (!clean.EndsWith(".fdk", StringComparison.OrdinalIgnoreCase)) return null;
+        var dir = Path.GetFullPath(ResolveBackupDirectory());
+        var full = Path.GetFullPath(Path.Combine(dir, clean));
+        if (!full.StartsWith(dir, StringComparison.OrdinalIgnoreCase)) return null;
+        return full;
     }
 
     [HttpGet("admin/backups")]
     [RequireMenu("MN0009")]
     public IActionResult ListBackups()
     {
-        string dir = Directory.Exists(_db.Settings.BackUpDataLoc)
-            ? _db.Settings.BackUpDataLoc
-            : Path.Combine(AppContext.BaseDirectory, "_backup");
+        string dir = ResolveBackupDirectory();
         if (!Directory.Exists(dir)) return Ok(ApiResponse<object>.Ok(Array.Empty<object>()));
 
+        var id = System.Globalization.CultureInfo.GetCultureInfo("id-ID");
         var files = Directory.GetFiles(dir, "*.fdk")
             .Select(f => new FileInfo(f))
             .OrderByDescending(fi => fi.CreationTime)
-            .Select(fi => new { fi.Name, fi.Length, fi.CreationTime });
+            .Select(fi => new
+            {
+                fileName = fi.Name,
+                name = fi.Name,
+                length = fi.Length,
+                sizeFormatted = FormatBytesHuman(fi.Length),
+                createdAt = fi.CreationTime.ToString("dd MMM yyyy, HH:mm", id),
+                createdAtIso = fi.CreationTime.ToString("O"),
+                creationTime = fi.CreationTime,
+                folder = dir
+            });
         return Ok(ApiResponse<object>.Ok(files));
+    }
+
+    [HttpGet("admin/backups/{fileName}/download")]
+    [RequireMenu("MN0009")]
+    public IActionResult DownloadBackup(string fileName)
+    {
+        var fullPath = ResolveSafeBackupFile(fileName);
+        if (fullPath is null || !System.IO.File.Exists(fullPath))
+            return NotFound(ApiResponse<object>.Fail("File backup tidak ditemukan atau nama tidak valid."));
+        return PhysicalFile(fullPath, "application/octet-stream", Path.GetFileName(fullPath));
+    }
+
+    [HttpDelete("admin/backups/{fileName}")]
+    [RequireMenu("MN0009")]
+    public async Task<IActionResult> DeleteBackup(string fileName)
+    {
+        var fullPath = ResolveSafeBackupFile(fileName);
+        if (fullPath is null || !System.IO.File.Exists(fullPath))
+            return NotFound(ApiResponse<object>.Fail("File backup tidak ditemukan atau nama tidak valid."));
+
+        var cleanName = Path.GetFileName(fullPath);
+        System.IO.File.Delete(fullPath);
+
+        var actor = User.Identity?.Name ?? "API";
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+            await UserLogService.WriteAsync(conn, tx, actor, cleanName, $"Hapus Backup DB: {cleanName}", "Delete"));
+
+        return Ok(ApiResponse<object>.Ok(new { FileName = cleanName, Deleted = true }));
     }
 
     [HttpPost("admin/backup")]
     [RequireMenu("MN0009")]
     public async Task<IActionResult> BackupDatabase()
     {
-        string gbak = Path.Combine(_db.Settings.ServerFirebird, "bin", "gbak.exe");
-        if (!System.IO.File.Exists(gbak))
-            gbak = @"C:\Program Files (x86)\Firebird\Firebird_2_5\bin\gbak.exe";
-        if (!System.IO.File.Exists(gbak))
-            return StatusCode(500, ApiResponse<object>.Fail("gbak.exe tidak ditemukan."));
+        string? gbak = KasirApiService.Core.Config.SettingIniReader.ResolveGbakPath(_db.Settings);
+        if (string.IsNullOrEmpty(gbak))
+            return StatusCode(500, ApiResponse<object>.Fail("gbak.exe tidak ditemukan (pastikan Firebird terpasang atau atur ServerFirebird di Setting.ini)."));
 
-        string dir = Directory.Exists(_db.Settings.BackUpDataLoc)
-            ? _db.Settings.BackUpDataLoc
-            : Path.Combine(AppContext.BaseDirectory, "_backup");
+        string dir = ResolveBackupDirectory(forWrite: true);
         Directory.CreateDirectory(dir);
         string fileName = $"BACKUP_{DateTime.Now:yyyyMMdd_HHmmss}.fdk";
         string outPath = Path.Combine(dir, fileName);
@@ -1260,6 +1498,60 @@ public sealed class ReportsAdminController : ControllerBase
         ("stock-valuation", "col4") => "STOK_AKHIR",
         ("stock-valuation", "col5") => "HRG_BELI",
         ("stock-valuation", "col6") => "NILAI_PERSEDIAAN",
+
+        ("sales-by-group", "col1") => "KODE_KELOMPOK",
+        ("sales-by-group", "col2") => "NAMA_KELOMPOK",
+        ("sales-by-group", "col3") => "QTY_TERJUAL",
+        ("sales-by-group", "col4") => "OMZET_BERSIH",
+        ("sales-by-group", "col5") => "LABA_KOTOR",
+        ("sales-by-group", "col6") => "KONTRIBUSI",
+
+        ("sales-detail", "col1") => "NOTRANS",
+        ("sales-detail", "col2") => "TGL_TRANS",
+        ("sales-detail", "col3") => "NAMA_PELANGGAN",
+        ("sales-detail", "col4") => "CARA_BAYAR",
+        ("sales-detail", "col5") => "JML_ITEM",
+        ("sales-detail", "col6") => "TOTAL_TRANS",
+
+        ("purchasing-summary", "col1") => "NOTRANS",
+        ("purchasing-summary", "col2") => "TGL_TRANS",
+        ("purchasing-summary", "col3") => "NAMA_PEMASOK",
+        ("purchasing-summary", "col4") => "CARA_BAYAR",
+        ("purchasing-summary", "col5") => "JML_ITEM",
+        ("purchasing-summary", "col6") => "TOTAL_TRANS",
+
+        ("purchasing-by-supplier", "col1") => "KODE_PEMASOK",
+        ("purchasing-by-supplier", "col2") => "NAMA_PEMASOK",
+        ("purchasing-by-supplier", "col3") => "JML_TRANS",
+        ("purchasing-by-supplier", "col4") => "TOTAL_BELANJA",
+        ("purchasing-by-supplier", "col5") => "TOTAL_HUTANG",
+        ("purchasing-by-supplier", "col6") => "PORSI_PERSEN",
+
+        ("consignment-sales", "col1") => "KODE_BARANG",
+        ("consignment-sales", "col2") => "NAMA_BARANG",
+        ("consignment-sales", "col3") => "NAMA_PEMASOK",
+        ("consignment-sales", "col4") => "STOK_AKHIR",
+        ("consignment-sales", "col5") => "QTY_TERJUAL",
+        ("consignment-sales", "col6") => "HAK_PEMASOK",
+
+        ("salesman-commission", "col1") => "KODE_KARYAWAN",
+        ("salesman-commission", "col2") => "NAMA_KARYAWAN",
+        ("salesman-commission", "col3") => "JML_KOMISI",
+        ("salesman-commission", "col4") => "TOTAL_KOMISI",
+        ("salesman-commission", "col5") => "PORSI",
+
+        ("expiring", "col1") => "KODE_BARANG",
+        ("expiring", "col2") => "NAMA_BARANG",
+        ("expiring", "col3") => "TGL_EXP",
+        ("expiring", "col4") => "STOK_AKHIR",
+        ("expiring", "col5") => "NILAI_RISIKO",
+
+        ("forecast", "col1") => "KODE_BARANG",
+        ("forecast", "col2") => "NAMA_BARANG",
+        ("forecast", "col3") => "AVG_DAILY_SALES",
+        ("forecast", "col4") => "STOK_AKHIR",
+        ("forecast", "col5") => "SUGGESTED_ORDER_QTY",
+        ("forecast", "col6") => "EST_BIAYA",
 
         _ => null
     };

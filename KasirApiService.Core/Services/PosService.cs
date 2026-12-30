@@ -1,5 +1,6 @@
 using Dapper;
 using FirebirdSql.Data.FirebirdClient;
+using KasirApiService.Core.Config;
 using KasirApiService.Core.Data;
 using KasirApiService.Core.Models;
 
@@ -9,11 +10,20 @@ public sealed class PosService
 {
     private readonly IFirebirdDbFactory _db;
     private readonly PricingPromoService _pricing;
+    private readonly IExtendedSettingsProvider? _extSettings;
 
-    public PosService(IFirebirdDbFactory db, PricingPromoService pricing)
+    public PosService(IFirebirdDbFactory db, PricingPromoService pricing, IExtendedSettingsProvider? extSettings = null)
     {
         _db = db;
         _pricing = pricing;
+        _extSettings = extSettings;
+    }
+
+    private static string PickNonEmpty(string fallback, params string?[] candidates)
+    {
+        foreach (var c in candidates)
+            if (!string.IsNullOrWhiteSpace(c)) return c.Trim();
+        return fallback;
     }
 
     public async Task<object> CreateSaleAsync(CreateSaleRequest req, string kodeKaryawan, string namaKaryawan)
@@ -67,14 +77,13 @@ public sealed class PosService
                     COALESCE(PROMOVCR_MASA, 30) AS PROMOVCR_MASA
                 FROM SETING
                 """, transaction: tx);
-            string prefik = Convert.ToString(seting.PREFIK_JUAL) ?? "TS";
+            string prefik = PickNonEmpty("TS", Convert.ToString(seting.PREFIK_JUAL));
             decimal nilaiSatuPoin = Convert.ToDecimal(seting.NILAI_POIN ?? 0m);
             int ijinStokMin = Convert.ToInt32(seting.IJIN_STOKMIN ?? 1);
             decimal pembulatan = Convert.ToDecimal(seting.PEMBULATAN ?? 0m);
             decimal minBeliVoucher = Convert.ToDecimal(seting.MIN_BELI_VOUCHER ?? 0m);
-            string gudang = string.IsNullOrWhiteSpace(req.KodeGudang)
-                ? (Convert.ToString(seting.GUDANG_PENJUALAN) ?? "GD01")
-                : req.KodeGudang.Trim();
+            string gudang = PickNonEmpty("GD01", req.KodeGudang, Convert.ToString(seting.GUDANG_PENJUALAN));
+            bool blockBelowCost = req.BlockBelowCost || (_extSettings?.GetBool("blockBelowCost") ?? false);
 
             var kdPelClean = string.IsNullOrWhiteSpace(req.KodePelanggan) ? "Tunai" : req.KodePelanggan.Trim();
 
@@ -86,7 +95,7 @@ public sealed class PosService
                 decimal hrgJualDasar = q.JmlKonversi > 1m ? Math.Round(q.HargaSatuan / q.JmlKonversi, 2) : q.HargaSatuan;
                 if (ijinStokMin == 0 && q.StokAkhir < qtyDasar)
                     throw new InvalidOperationException($"Maaf Stok Barang '{q.NamaBarang}' tidak mencukupi. Stok tersedia: {q.StokAkhir:0.##}.");
-                if (req.BlockBelowCost && hrgJualDasar < q.HargaBeli)
+                if (blockBelowCost && hrgJualDasar < q.HargaBeli)
                     throw new InvalidOperationException($"Harga jual '{q.NamaBarang}' ({hrgJualDasar:N0}) lebih rendah dari harga beli ({q.HargaBeli:N0}).");
 
                 var comps = (await conn.QueryAsync<dynamic>("""
@@ -128,7 +137,15 @@ public sealed class PosService
             decimal diskonFaktur = effectiveDiskonPersen > 0m ? Math.Round(subtotalItems * (effectiveDiskonPersen / 100m), 2) : 0m;
             decimal totalJual = Math.Max(0m, subtotalItems - diskonFaktur - req.Potongan + req.BiayaLain + req.AdminKartuNilai + req.BiayaAdmin);
             if (pembulatan > 1m)
-                totalJual = Math.Round(totalJual / pembulatan, 0, MidpointRounding.AwayFromZero) * pembulatan;
+            {
+                var mode = (_extSettings?.GetString("modePembulatan", "TERDEKAT") ?? "TERDEKAT").Trim().ToUpperInvariant();
+                totalJual = mode switch
+                {
+                    "KEATAS" => Math.Ceiling(totalJual / pembulatan) * pembulatan,
+                    "KEBAWAH" => Math.Floor(totalJual / pembulatan) * pembulatan,
+                    _ => Math.Round(totalJual / pembulatan, 0, MidpointRounding.AwayFromZero) * pembulatan
+                };
+            }
 
             // Gabungkan single KodeVoucher + multi KodeVouchers (FrmBayarPenjualanMultiVcr)
             var voucherCodes = new List<string>();
@@ -254,7 +271,7 @@ public sealed class PosService
                 {
                     int masaHari = Math.Max(1, Convert.ToInt32(seting.PROMOVCR_MASA ?? 30));
                     getVoucher = 1;
-                    getVoucherKode = $"VCR{DateTime.Now:yyMMdd}{nextTid % 100000:D5}";
+                    getVoucherKode = await MasterCodeGenerator.ComputeNextVoucherCodeAsync(conn, tx);
                     await conn.ExecuteAsync("""
                         INSERT INTO VOUCHER (KODE_VOUCHER, NILAI, TGL_MULAI, TGL_AKHIR, JML, DITERBITKAN, PENUKARAN, STATUS)
                         VALUES (@Kv, @Nilai, CURRENT_DATE, @Akhir, 1, 1, 0, 1)
@@ -670,8 +687,8 @@ public sealed class PosService
 
             var seting = await conn.QueryFirstAsync<dynamic>(
                 "SELECT FIRST 1 TRIM(PREFIK_RETUR_JUAL) AS PREFIK, TRIM(GUDANG_PENJUALAN) AS GUDANG FROM SETING", transaction: tx);
-            string prefik = Convert.ToString(seting.PREFIK) ?? "TR";
-            string gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? (Convert.ToString(seting.GUDANG) ?? "GD01") : req.KodeGudang.Trim();
+            string prefik = PickNonEmpty("TR", Convert.ToString(seting.PREFIK));
+            string gudang = PickNonEmpty("GD01", req.KodeGudang, Convert.ToString(seting.GUDANG));
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx)
                 ?? DateTime.Now.ToString("yyyyMM");
 
@@ -958,7 +975,7 @@ public sealed class PosService
 
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
             var gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? defaultGudang : req.KodeGudang.Trim();
-            string notrans = $"TP{DateTime.Now:yyMMddHHmmss}";
+            string notrans = await MasterCodeGenerator.ComputeNextPointRedeemCodeAsync(conn, tx);
             decimal totalNilai = req.Items.Sum(x => x.Nilai * x.Jml);
 
             await conn.ExecuteAsync("""
@@ -1010,7 +1027,7 @@ public sealed class PosService
 
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
             var gudang = string.IsNullOrWhiteSpace(req.KodeGudang) ? defaultGudang : req.KodeGudang.Trim();
-            string notrans = $"HD{DateTime.Now:yyMMddHHmmss}";
+            string notrans = await MasterCodeGenerator.ComputeNextMemberGiftCodeAsync(conn, tx);
             decimal total = req.Items.Sum(x => x.Nilai * x.Jml);
 
             await conn.ExecuteAsync("""

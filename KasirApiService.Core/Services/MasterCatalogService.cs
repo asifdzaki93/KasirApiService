@@ -131,6 +131,7 @@ public sealed class MasterCatalogService
         public required Dictionary<string, CatalogItem> ByBarcode { get; init; }
         public required Dictionary<string, CatalogItem> ByBarcode2 { get; init; }
         public required Dictionary<string, (CatalogItem Item, UnitConversionDto Unit)> ByUnitBarcode { get; init; }
+        public required Dictionary<string, List<(string Gudang, decimal Stok)>> WarehouseStocksByItem { get; init; }
         public required MasterLookupsResponse Lookups { get; init; }
         public string NamaPerusahaan { get; init; } = string.Empty;
     }
@@ -429,6 +430,36 @@ public sealed class MasterCatalogService
         var now = DateTime.UtcNow;
         var lookups = new MasterLookupsResponse(divisions, groups, units, racks, suppliers, barcodeSameAsCode, now, enums);
 
+        // Load STOK_BARANG_GUDANG once per snapshot for fast cached per-warehouse inventory queries
+        var whStocksByItem = new Dictionary<string, List<(string Gudang, decimal Stok)>>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var rawWh = await conn.QueryAsync<dynamic>("""
+                SELECT TRIM(KODE_BARANG) AS KODE_BARANG,
+                       COALESCE(NULLIF(TRIM(KODE_GUDANG), ''), 'UTAMA') AS KODE_GUDANG,
+                       COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR
+                FROM STOK_BARANG_GUDANG
+                """);
+            foreach (var r in rawWh)
+            {
+                var kb = Str(r.KODE_BARANG);
+                if (string.IsNullOrEmpty(kb)) continue;
+                var gd = Str(r.KODE_GUDANG);
+                if (string.IsNullOrEmpty(gd)) gd = "UTAMA";
+                var stVal = Dec(r.STOK_AKHIR);
+
+                if (!whStocksByItem.TryGetValue(kb, out List<(string Gudang, decimal Stok)>? list))
+                    whStocksByItem[kb] = list = [];
+
+                var existingIdx = list.FindIndex(x => string.Equals(x.Gudang, gd, StringComparison.OrdinalIgnoreCase));
+                if (existingIdx >= 0)
+                    list[existingIdx] = (gd, list[existingIdx].Stok + stVal);
+                else
+                    list.Add((gd, stVal));
+            }
+        }
+        catch { /* ignore if STOK_BARANG_GUDANG missing in legacy DB */ }
+
         return new CatalogSnapshot
         {
             Epoch = epoch,
@@ -438,6 +469,7 @@ public sealed class MasterCatalogService
             ByBarcode = byBarcode,
             ByBarcode2 = byBarcode2,
             ByUnitBarcode = byUnitBarcode,
+            WarehouseStocksByItem = whStocksByItem,
             Lookups = lookups,
             NamaPerusahaan = namaPerusahaan
         };
@@ -616,7 +648,9 @@ public sealed class MasterCatalogService
         Gambar: item.Gambar,
         Levels: item.Levels,
         Tiers: item.Tiers,
-        Units: item.Units);
+        Units: item.Units,
+        Konsinyasi: item.Konsinyasi,
+        Pemasok: item.Pemasok);
 
     public async Task<(List<LabelRenderItem> Items, string CompanyName)> GetLabelItemsAsync(IEnumerable<BarcodePdfItem> requests, bool forceRefresh = false)
     {
@@ -762,6 +796,256 @@ public sealed class MasterCatalogService
 
             yield return item;
         }
+    }
+
+    public async Task<object> GetInventorySummaryAsync(
+        string? gudang = null,
+        string? q = null,
+        string? divisi = null,
+        string? kelompok = null,
+        string? stockStatus = null,
+        CancellationToken ct = default)
+    {
+        var snap = await GetSnapshotAsync(false);
+        var g = string.IsNullOrWhiteSpace(gudang) ? null : gudang.Trim();
+        var query = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        var div = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim();
+        var kel = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim();
+        var st = string.IsNullOrWhiteSpace(stockStatus) ? null : stockStatus.Trim().ToLowerInvariant();
+        var cutoff30 = DateTime.Today.AddDays(30);
+
+        int totalSku = 0, lowStock = 0, emptyOrMinus = 0, expiring30 = 0;
+        decimal totalValue = 0m, totalValuePositive = 0m;
+
+        foreach (var item in snap.Items)
+        {
+            if (item.Aktif != 1) continue;
+            if (div is not null && !string.Equals(item.Divisi, div, StringComparison.OrdinalIgnoreCase)) continue;
+            if (kel is not null && !string.Equals(item.Kelompok, kel, StringComparison.OrdinalIgnoreCase)) continue;
+
+            if (query is not null &&
+                !item.NamaBarang.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.KodeBarang.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.Barcode.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.Barcode2.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.KodeCari.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            decimal stok;
+            if (g is not null)
+            {
+                if (!snap.WarehouseStocksByItem.TryGetValue(item.KodeBarang, out var whList)) continue;
+                var match = whList.FirstOrDefault(w => string.Equals(w.Gudang, g, StringComparison.OrdinalIgnoreCase));
+                if (string.IsNullOrEmpty(match.Gudang)) continue;
+                stok = match.Stok;
+            }
+            else
+            {
+                stok = item.StokAkhir;
+            }
+
+            switch (st)
+            {
+                case "low":
+                    if (!(stok > 0m && item.StokMin > 0m && stok <= item.StokMin)) continue;
+                    break;
+                case "empty":
+                    if (stok > 0m) continue;
+                    break;
+                case "over":
+                    if (!(item.StokMaks > 0m && stok > item.StokMaks)) continue;
+                    break;
+                case "normal":
+                    if (stok <= 0m || (item.StokMin > 0m && stok <= item.StokMin) || (item.StokMaks > 0m && stok > item.StokMaks)) continue;
+                    break;
+                case "expiring":
+                    if (!item.ExpDate.HasValue || item.ExpDate.Value.Date > cutoff30) continue;
+                    break;
+            }
+
+            totalSku++;
+            if (stok <= 0m) emptyOrMinus++;
+            else if (item.StokMin > 0m && stok <= item.StokMin) lowStock++;
+            if (item.ExpDate.HasValue && item.ExpDate.Value.Date <= cutoff30) expiring30++;
+
+            decimal unitCost = item.Hpp > 0m ? item.Hpp : item.HrgBeli;
+            totalValue += stok * unitCost;
+            if (stok > 0m) totalValuePositive += stok * unitCost;
+        }
+
+        return new
+        {
+            totalSku,
+            lowStock,
+            emptyOrMinusStock = emptyOrMinus,
+            expiring30Days = expiring30,
+            totalStockValue = totalValue,
+            totalStockValuePositive = totalValuePositive
+        };
+    }
+
+    private static List<(CatalogItem Item, string Gudang, decimal Stok, decimal Nilai, string Status)> FilterAndSortInventoryStock(
+        CatalogSnapshot snap,
+        string? gudang,
+        string? q,
+        string? divisi,
+        string? kelompok,
+        string? stockStatus,
+        string? sortBy,
+        string? sortDir)
+    {
+        var g = string.IsNullOrWhiteSpace(gudang) ? null : gudang.Trim();
+        var query = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        var div = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim();
+        var kel = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim();
+        var st = string.IsNullOrWhiteSpace(stockStatus) ? null : stockStatus.Trim().ToLowerInvariant();
+        var cutoff30 = DateTime.Today.AddDays(30);
+
+        var candidates = new List<(CatalogItem Item, string Gudang, decimal Stok, decimal Nilai, string Status)>(snap.Items.Count);
+        foreach (var item in snap.Items)
+        {
+            if (item.Aktif != 1) continue;
+            if (div is not null && !string.Equals(item.Divisi, div, StringComparison.OrdinalIgnoreCase)) continue;
+            if (kel is not null && !string.Equals(item.Kelompok, kel, StringComparison.OrdinalIgnoreCase)) continue;
+
+            if (query is not null &&
+                !item.NamaBarang.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.KodeBarang.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.Barcode.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.Barcode2.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.KodeCari.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string whLabel;
+            decimal stok;
+            if (g is not null)
+            {
+                if (!snap.WarehouseStocksByItem.TryGetValue(item.KodeBarang, out var whList)) continue;
+                var match = whList.FirstOrDefault(w => string.Equals(w.Gudang, g, StringComparison.OrdinalIgnoreCase));
+                if (string.IsNullOrEmpty(match.Gudang)) continue;
+                whLabel = match.Gudang;
+                stok = match.Stok;
+            }
+            else
+            {
+                // Always show ALL active items from BARANG using authoritative STOK_AKHIR
+                stok = item.StokAkhir;
+                whLabel = snap.WarehouseStocksByItem.TryGetValue(item.KodeBarang, out var whList) && whList.Count > 0
+                    ? string.Join(", ", whList.Select(w => w.Gudang).Distinct(StringComparer.OrdinalIgnoreCase))
+                    : "UTAMA";
+            }
+
+            switch (st)
+            {
+                case "low":
+                    if (!(stok > 0m && item.StokMin > 0m && stok <= item.StokMin)) continue;
+                    break;
+                case "empty":
+                    if (stok > 0m) continue;
+                    break;
+                case "over":
+                    if (!(item.StokMaks > 0m && stok > item.StokMaks)) continue;
+                    break;
+                case "normal":
+                    if (stok <= 0m || (item.StokMin > 0m && stok <= item.StokMin) || (item.StokMaks > 0m && stok > item.StokMaks)) continue;
+                    break;
+                case "expiring":
+                    if (!item.ExpDate.HasValue || item.ExpDate.Value.Date > cutoff30) continue;
+                    break;
+            }
+
+            var status = stok <= 0m ? "Habis"
+                : (item.StokMin > 0m && stok <= item.StokMin ? "Kritis"
+                : (item.StokMaks > 0m && stok > item.StokMaks ? "Over" : "Aman"));
+            decimal unitCost = item.Hpp > 0m ? item.Hpp : item.HrgBeli;
+            var nilai = stok * unitCost;
+            candidates.Add((item, whLabel, stok, nilai, status));
+        }
+
+        bool desc = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase);
+        IEnumerable<(CatalogItem Item, string Gudang, decimal Stok, decimal Nilai, string Status)> sorted = sortBy?.ToLowerInvariant() switch
+        {
+            "col1" => desc ? candidates.OrderByDescending(x => x.Item.KodeBarang, StringComparer.OrdinalIgnoreCase) : candidates.OrderBy(x => x.Item.KodeBarang, StringComparer.OrdinalIgnoreCase),
+            "col3" => desc ? candidates.OrderByDescending(x => x.Gudang, StringComparer.OrdinalIgnoreCase) : candidates.OrderBy(x => x.Gudang, StringComparer.OrdinalIgnoreCase),
+            "col4" => desc ? candidates.OrderByDescending(x => x.Stok) : candidates.OrderBy(x => x.Stok),
+            "col5" => desc ? candidates.OrderByDescending(x => x.Item.StokMin) : candidates.OrderBy(x => x.Item.StokMin),
+            "col6" => desc ? candidates.OrderByDescending(x => x.Nilai) : candidates.OrderBy(x => x.Nilai),
+            "col7" => desc ? candidates.OrderByDescending(x => x.Item.ExpDate ?? DateTime.MinValue) : candidates.OrderBy(x => x.Item.ExpDate ?? DateTime.MaxValue),
+            "status" => desc ? candidates.OrderByDescending(x => x.Status, StringComparer.OrdinalIgnoreCase) : candidates.OrderBy(x => x.Status, StringComparer.OrdinalIgnoreCase),
+            _ => desc ? candidates.OrderByDescending(x => x.Item.NamaBarang, StringComparer.OrdinalIgnoreCase) : candidates.OrderBy(x => x.Item.NamaBarang, StringComparer.OrdinalIgnoreCase),
+        };
+
+        return sorted.ToList();
+    }
+
+    private static Dictionary<string, object?> MapInventoryStockRow(CatalogItem item, string whLabel, decimal stok, decimal nilai, string status) =>
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["KODE_BARANG"] = item.KodeBarang,
+            ["NAMA_BARANG"] = item.NamaBarang,
+            ["KODE_GUDANG"] = whLabel,
+            ["STOK_AKHIR"] = stok,
+            ["SATUAN"] = item.Satuan,
+            ["STOK_MIN"] = item.StokMin,
+            ["STOK_MAKS"] = item.StokMaks,
+            ["JML_REORDER"] = item.JmlReorder,
+            ["HRG_BELI"] = item.HrgBeli,
+            ["HPP"] = item.Hpp,
+            ["UNIT_COST"] = item.Hpp > 0m ? item.Hpp : item.HrgBeli,
+            ["NILAI_STOK"] = nilai,
+            ["EXP_DATE"] = item.ExpDate,
+            ["KODE_DIVISI"] = item.Divisi,
+            ["KODE_KELOMPOK"] = item.Kelompok,
+            ["STATUS_STOK"] = status
+        };
+
+    public async Task<List<Dictionary<string, object?>>> GetAllFilteredInventoryStockAsync(
+        string? gudang = null,
+        string? q = null,
+        string? divisi = null,
+        string? kelompok = null,
+        string? stockStatus = null,
+        string? sortBy = null,
+        string? sortDir = null,
+        CancellationToken ct = default)
+    {
+        var snap = await GetSnapshotAsync(false);
+        var ordered = FilterAndSortInventoryStock(snap, gudang, q, divisi, kelompok, stockStatus, sortBy, sortDir);
+        var rows = new List<Dictionary<string, object?>>(ordered.Count);
+        foreach (var (item, whLabel, stok, nilai, status) in ordered)
+            rows.Add(MapInventoryStockRow(item, whLabel, stok, nilai, status));
+        return rows;
+    }
+
+    public async Task<(List<Dictionary<string, object?>> Rows, PagedMeta Meta)> GetInventoryStockAsync(
+        string? gudang = null,
+        string? q = null,
+        string? divisi = null,
+        string? kelompok = null,
+        string? stockStatus = null,
+        int page = 1,
+        int limit = 60,
+        string? sortBy = null,
+        string? sortDir = null,
+        CancellationToken ct = default)
+    {
+        var snap = await GetSnapshotAsync(false);
+        limit = Math.Clamp(limit, 1, 500);
+        page = Math.Max(1, page);
+
+        var ordered = FilterAndSortInventoryStock(snap, gudang, q, divisi, kelompok, stockStatus, sortBy, sortDir);
+        int total = ordered.Count;
+        var pageItems = ordered.Skip((page - 1) * limit).Take(limit);
+
+        var rows = new List<Dictionary<string, object?>>(limit);
+        foreach (var (item, whLabel, stok, nilai, status) in pageItems)
+            rows.Add(MapInventoryStockRow(item, whLabel, stok, nilai, status));
+
+        return (rows, PagedMeta.Create(total, page, limit));
     }
 
     private static string Str(object? v) => v is null or DBNull ? string.Empty : Convert.ToString(v)?.Trim() ?? string.Empty;

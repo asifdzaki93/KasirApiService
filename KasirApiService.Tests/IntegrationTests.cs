@@ -1096,4 +1096,375 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         // Cleanup rack (soft-deleted item remains for POS history)
         Assert.Equal(HttpStatusCode.OK, (await _fx.Client.DeleteAsync($"/api/master/items/{code}")).StatusCode);
     }
+
+    [Fact]
+    public async Task AiAnalystChat_EndToEnd_FirebirdQueries_Work()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        async Task<JsonElement> AskAsync(string message)
+        {
+            var resp = await _fx.Client.PostAsJsonAsync("/api/ai/analyst/chat", new
+            {
+                message,
+                periodDays = 30,
+                leadTimeDays = 5
+            });
+            var body = await resp.Content.ReadAsStringAsync();
+            Assert.True(resp.IsSuccessStatusCode, $"Prompt '{message}' failed ({(int)resp.StatusCode}): {body}");
+            using var doc = JsonDocument.Parse(body);
+            Assert.True(doc.RootElement.GetProperty("success").GetBoolean(), $"Prompt '{message}' returned success=false: {body}");
+            return doc.RootElement.GetProperty("data").Clone();
+        }
+
+        // 1. Date query
+        var dateData = await AskAsync("Sekarang tanggal berapa?");
+        var dateCard = dateData.GetProperty("card");
+        Assert.False(string.IsNullOrWhiteSpace(dateCard.GetProperty("verifiedFacts").GetString()));
+        Assert.Equal(0, dateCard.GetProperty("kpis").GetArrayLength());
+
+        // 2. Mutation refusal guard
+        var refuseData = await AskAsync("Ubah stok barang A jadi 0 sekarang");
+        var refuseCard = refuseData.GetProperty("card");
+        Assert.True(refuseCard.GetProperty("isMutationRefused").GetBoolean());
+
+        // 3. Reorder & low stock suggestions
+        var reorderData = await AskAsync("Cek barang yang stoknya menipis dan buatkan saran belanja PO");
+        var reorderCard = reorderData.GetProperty("card");
+        Assert.False(string.IsNullOrWhiteSpace(reorderCard.GetProperty("verifiedFacts").GetString()));
+
+        // 4. Sales & profit summary
+        var salesData = await AskAsync("Bagaimana penjualan dan untung hari ini?");
+        var salesCard = salesData.GetProperty("card");
+        Assert.False(string.IsNullOrWhiteSpace(salesCard.GetProperty("verifiedFacts").GetString()));
+
+        // 5. Receivables & payables (must exclude Bilyet Giro)
+        var rpData = await AskAsync("Cek piutang pelanggan dan hutang pemasok yang jatuh tempo");
+        var rpCard = rpData.GetProperty("card");
+        var rpFacts = rpCard.GetProperty("verifiedFacts").GetString() ?? "";
+        Assert.False(string.IsNullOrWhiteSpace(rpFacts));
+        Assert.DoesNotContain("giro", rpFacts, StringComparison.OrdinalIgnoreCase);
+
+        // 6. Stock opname progress
+        var opData = await AskAsync("Cek hasil stok opname terbaru");
+        var opCard = opData.GetProperty("card");
+        Assert.True(opCard.GetProperty("showOpnameAction").GetBoolean());
+
+        // 7. Data health audit
+        var healthData = await AskAsync("Cek barang yang stoknya minus atau harga modalnya masih kosong");
+        var healthCard = healthData.GetProperty("card");
+        Assert.False(string.IsNullOrWhiteSpace(healthCard.GetProperty("verifiedFacts").GetString()));
+    }
+
+    [Fact]
+    public async Task EnsureReceiptMasters_UsesOfficialPlu_SupplierPrefixS_AndCreatesGroupOnce()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var grpName = $"Furnitur AI {Guid.NewGuid():N}"[..22];
+        var resp = await _fx.Client.PostAsJsonAsync("/api/ai/receipt/ensure-masters", new
+        {
+            createSupplier = true,
+            supplierName = "Toko Furnitur Test",
+            supplierAddress = "Jl. Test",
+            supplierPhone = "024123456",
+            newItems = new[]
+            {
+                new { tempId = "t1", namaBarang = "Kursi Kantor AI 1", satuan = "PCS", hrgBeli = 150000m, createGroup = true, newGroupName = grpName },
+                new { tempId = "t2", namaBarang = "Meja Kerja AI 2", satuan = "PCS", hrgBeli = 500000m, createGroup = true, newGroupName = grpName }
+            }
+        });
+
+        var body = await resp.Content.ReadAsStringAsync();
+        Assert.True(resp.IsSuccessStatusCode, body);
+        using var doc = JsonDocument.Parse(body);
+        var data = doc.RootElement.GetProperty("data");
+
+        // Supplier code follows Master Barang S0001+ convention
+        var supKode = data.GetProperty("kodePemasok").GetString() ?? "";
+        Assert.StartsWith("S", supKode, StringComparison.OrdinalIgnoreCase);
+
+        // Exactly ONE new KELOMPOK created for both items sharing NewGroupName
+        var createdGroups = data.GetProperty("createdGroups");
+        Assert.Equal(1, createdGroups.GetArrayLength());
+        var grpKode = createdGroups[0].GetProperty("kodeKelompok").GetString() ?? "";
+
+        // Both items share the official group and follow sequential numeric PLU (DDKKKSSSSS)
+        var items = data.GetProperty("createdItems");
+        Assert.Equal(2, items.GetArrayLength());
+        var plu1 = items[0].GetProperty("kodeBarang").GetString() ?? "";
+        var plu2 = items[1].GetProperty("kodeBarang").GetString() ?? "";
+        Assert.Equal(grpKode, items[0].GetProperty("kodeKelompok").GetString());
+        Assert.Equal(grpKode, items[1].GetProperty("kodeKelompok").GetString());
+        Assert.True(plu1.All(char.IsDigit) && plu1.Length >= 10, $"PLU1 invalid: {plu1}");
+        Assert.True(plu2.All(char.IsDigit) && plu2.Length >= 10, $"PLU2 invalid: {plu2}");
+        Assert.Equal(long.Parse(plu1) + 1, long.Parse(plu2));
+    }
+
+    [Fact]
+    public async Task PosTopItems_FiltersByKonsinyasiAndPemasok()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var supCode = $"SK{tag}"[..10];
+        var konsiCode = $"KN-{tag}";
+        var regularCode = $"RG-{tag}";
+
+        (await _fx.Client.PostAsJsonAsync("/api/master/suppliers", new
+        {
+            kodePemasok = supCode,
+            namaPemasok = $"Supplier Konsi {tag}"
+        })).EnsureSuccessStatusCode();
+
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = konsiCode,
+            namaBarang = $"Produk Konsinyasi Uji {tag}",
+            barcode = $"899{Random.Shared.Next(100000000, 999999999)}",
+            satuan = "PCS",
+            pemasok = supCode,
+            hrgBeli = 5000m,
+            hrgJual = 7500m,
+            konsinyasi = 1,
+            aktif = 1
+        })).EnsureSuccessStatusCode();
+
+        (await _fx.Client.PostAsJsonAsync("/api/master/items", new
+        {
+            kodeBarang = regularCode,
+            namaBarang = $"Produk Reguler Uji {tag}",
+            barcode = $"899{Random.Shared.Next(100000000, 999999999)}",
+            satuan = "PCS",
+            pemasok = supCode,
+            hrgBeli = 4000m,
+            hrgJual = 6000m,
+            konsinyasi = 0,
+            aktif = 1
+        })).EnsureSuccessStatusCode();
+
+        // Filter konsinyasi=1 must return ONLY KONSINYASI=1 items
+        var konsiResp = await _fx.Client.GetAsync("/api/pos/top-items?limit=100&days=30&konsinyasi=1");
+        konsiResp.EnsureSuccessStatusCode();
+        using var konsiDoc = JsonDocument.Parse(await konsiResp.Content.ReadAsStringAsync());
+        var konsiArr = konsiDoc.RootElement.GetProperty("data");
+        Assert.True(konsiArr.GetArrayLength() >= 1);
+        foreach (var el in konsiArr.EnumerateArray())
+        {
+            Assert.Equal(1, el.GetProperty("KONSINYASI").GetInt32());
+            Assert.NotEqual(regularCode, el.GetProperty("KODE_BARANG").GetString());
+        }
+
+        // Filter konsinyasi=1 & pemasok=supCode must return only our consignment item
+        var supResp = await _fx.Client.GetAsync($"/api/pos/top-items?limit=50&days=30&konsinyasi=1&pemasok={Uri.EscapeDataString(supCode)}");
+        supResp.EnsureSuccessStatusCode();
+        using var supDoc = JsonDocument.Parse(await supResp.Content.ReadAsStringAsync());
+        var supArr = supDoc.RootElement.GetProperty("data");
+        Assert.Equal(1, supArr.GetArrayLength());
+        Assert.Equal(konsiCode, supArr[0].GetProperty("KODE_BARANG").GetString());
+        Assert.Equal(1, supArr[0].GetProperty("KONSINYASI").GetInt32());
+    }
+
+    [Fact]
+    public async Task Consignment_EnsureMasters_Receive_Documents_And_Pdf_Work()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var ensureResp = await _fx.Client.PostAsJsonAsync("/api/ai/receipt/ensure-masters", new
+        {
+            createSupplier = true,
+            supplierName = $"Penitip PDF {tag}",
+            newItems = new[]
+            {
+                new { tempId = "c1", namaBarang = $"Kue Konsi {tag}", satuan = "BOX", hrgBeli = 10000m, hrgJual = 15000m, konsinyasi = 1 }
+            }
+        });
+        ensureResp.EnsureSuccessStatusCode();
+        using var ensureDoc = JsonDocument.Parse(await ensureResp.Content.ReadAsStringAsync());
+        var ensureData = ensureDoc.RootElement.GetProperty("data");
+        var supKode = ensureData.GetProperty("kodePemasok").GetString()!;
+        var itemKode = ensureData.GetProperty("createdItems")[0].GetProperty("kodeBarang").GetString()!;
+
+        // Scan must report konsinyasi == 1
+        var scanResp = await _fx.Client.GetAsync($"/api/master/items/scan/{Uri.EscapeDataString(itemKode)}");
+        scanResp.EnsureSuccessStatusCode();
+        using var scanDoc = JsonDocument.Parse(await scanResp.Content.ReadAsStringAsync());
+        Assert.Equal(1, scanDoc.RootElement.GetProperty("data").GetProperty("konsinyasi").GetInt32());
+
+        // Receive consignment with updated sell price
+        var recResp = await _fx.Client.PostAsJsonAsync("/api/purchasing/consignments/receive", new
+        {
+            kodePemasok = supKode,
+            kodeGudang = "GD01",
+            keterangan = $"Titipan Uji {tag}",
+            updateHarga = true,
+            items = new[]
+            {
+                new { kodeBarang = itemKode, qty = 5m, hargaBeli = 11000m, hargaJual = 17500m }
+            }
+        });
+        recResp.EnsureSuccessStatusCode();
+        using var recDoc = JsonDocument.Parse(await recResp.Content.ReadAsStringAsync());
+        var notrans = recDoc.RootElement.GetProperty("data").GetProperty("notrans").GetString()!;
+        Assert.StartsWith("KN", notrans);
+
+        // Verify sell price updated in scan
+        var scanAfter = await _fx.Client.GetAsync($"/api/master/items/scan/{Uri.EscapeDataString(itemKode)}?refresh=true");
+        scanAfter.EnsureSuccessStatusCode();
+        using var scanAfterDoc = JsonDocument.Parse(await scanAfter.Content.ReadAsStringAsync());
+        Assert.Equal(17500m, scanAfterDoc.RootElement.GetProperty("data").GetProperty("hrgJualDasar").GetDecimal());
+
+        // Verify documents list contains KN document
+        var today = DateTime.Today.ToString("yyyy-MM-dd");
+        var listResp = await _fx.Client.GetAsync($"/api/purchasing/consignments/documents?from={today}&to={today}");
+        listResp.EnsureSuccessStatusCode();
+        using var listDoc = JsonDocument.Parse(await listResp.Content.ReadAsStringAsync());
+        Assert.Contains(listDoc.RootElement.GetProperty("data").EnumerateArray(),
+            x => string.Equals(x.GetProperty("NOTRANS").GetString(), notrans, StringComparison.OrdinalIgnoreCase));
+
+        // Verify PDF endpoint returns valid %PDF- bytes
+        var pdfResp = await _fx.Client.GetAsync($"/api/purchasing/consignments/documents/{Uri.EscapeDataString(notrans)}/pdf");
+        pdfResp.EnsureSuccessStatusCode();
+        Assert.Equal("application/pdf", pdfResp.Content.Headers.ContentType?.MediaType);
+        var bytes = await pdfResp.Content.ReadAsByteArrayAsync();
+        Assert.True(bytes.Length > 500);
+        Assert.Equal("%PDF-", System.Text.Encoding.ASCII.GetString(bytes, 0, 5));
+    }
+
+    [Fact]
+    public async Task UtilityEndpoints_PreserveUserPassword_SyncStockTable_Periods_Counts_And_RejectTraversal()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        await using var conn = new FbConnection(new FirebirdSettings { DatabaseLoc = _fx.TempDbPath }.BuildConnectionString());
+        await conn.OpenAsync();
+
+        // 1. Seed a user with a distinctive KASIR.exe PSW and update via POST /api/admin/users
+        await conn.ExecuteAsync("""
+            UPDATE OR INSERT INTO USR_DATA (KODE_KARYAWAN, USR_ID, NAMA_KARYAWAN, PSW, USR_LEVEL, AKTIF)
+            VALUES ('E999', 'TSTUSR', 'User Uji Lama', 'KASIR_EXE_ORIGINAL_PSW', 'Kasir', 1)
+            MATCHING (KODE_KARYAWAN, USR_ID)
+            """);
+
+        var updResp = await _fx.Client.PostAsJsonAsync("/api/admin/users", new
+        {
+            kodeKaryawan = "E999",
+            usrId = "TSTUSR",
+            namaKaryawan = "User Uji Baru",
+            usrLevel = "Supervisor",
+            aktif = 1
+        });
+        updResp.EnsureSuccessStatusCode();
+
+        var pswAfter = await conn.ExecuteScalarAsync<string>("SELECT TRIM(PSW) FROM USR_DATA WHERE UPPER(TRIM(USR_ID)) = 'TSTUSR'");
+        var lvlAfter = await conn.ExecuteScalarAsync<string>("SELECT TRIM(USR_LEVEL) FROM USR_DATA WHERE UPPER(TRIM(USR_ID)) = 'TSTUSR'");
+        Assert.Equal("KASIR_EXE_ORIGINAL_PSW", pswAfter);
+        Assert.Equal("Supervisor", lvlAfter);
+
+        // 2. sync-final-stock must use STOK_BARANG_GUDANG (not nonexistent GUDANG_STOK)
+        var utilResp = await _fx.Client.PostAsJsonAsync("/api/admin/utility/inventory", new
+        {
+            actions = new[] { "sync-final-stock" }
+        });
+        utilResp.EnsureSuccessStatusCode();
+
+        // 3. Periods & Excel sheet counts return 200 OK
+        (await _fx.Client.GetAsync("/api/admin/periods")).EnsureSuccessStatusCode();
+        var cntResp = await _fx.Client.GetAsync("/api/admin/excel/counts");
+        cntResp.EnsureSuccessStatusCode();
+        using var cntDoc = JsonDocument.Parse(await cntResp.Content.ReadAsStringAsync());
+        Assert.True(cntDoc.RootElement.GetProperty("data").TryGetProperty("barang", out _));
+        Assert.True(cntDoc.RootElement.GetProperty("data").TryGetProperty("satuan", out _));
+
+        // 4. Backups list + path traversal rejection
+        (await _fx.Client.GetAsync("/api/admin/backups")).EnsureSuccessStatusCode();
+        var trav = await _fx.Client.GetAsync("/api/admin/backups/..%5Cappsettings.json/download");
+        Assert.Equal(HttpStatusCode.NotFound, trav.StatusCode);
+        var travDel = await _fx.Client.DeleteAsync("/api/admin/backups/..%5Cappsettings.json");
+        Assert.Equal(HttpStatusCode.NotFound, travDel.StatusCode);
+    }
+
+    [Fact]
+    public async Task AutoNumbering_AllEntities_MatchKasirExePatterns_And_AutoGenerateOnBlankCode()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        async Task<string> GetNextAsync(string path)
+        {
+            var r = await _fx.Client.GetAsync(path);
+            r.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync());
+            return doc.RootElement.GetProperty("data").GetProperty("nextCode").GetString()!;
+        }
+
+        var supNext = await GetNextAsync("/api/master/suppliers/next-code");
+        var custNext = await GetNextAsync("/api/master/customers/next-code");
+        var empNext = await GetNextAsync("/api/master/employees/next-code");
+        var divNext = await GetNextAsync("/api/master/divisions/next-code");
+        var grpNext = await GetNextAsync("/api/master/groups/next-code");
+        var rakNext = await GetNextAsync("/api/master/racks/next-code");
+        var cabNext = await GetNextAsync("/api/master/branches/next-code");
+        var gdNext = await GetNextAsync("/api/master/warehouses/next-code");
+        var svNext = await GetNextAsync("/api/master/services/next-code");
+        var prNext = await GetNextAsync("/api/inventory/promos/next-code");
+        var vrNext = await GetNextAsync("/api/inventory/vouchers/next-code");
+
+        var ym = DateTime.Today.ToString("yyyyMM");
+        Assert.Matches(@"^S\d{4,}$", supNext);
+        Assert.Matches(@"^C\d{4,}$", custNext);
+        Assert.Matches(@"^E\d{4,}$", empNext);
+        Assert.Matches(@"^\d{2,}$", divNext);
+        Assert.Matches(@"^\d{3,}$", grpNext);
+        Assert.Matches(@"^\d{3,}$", rakNext);
+        Assert.Matches(@"^\d{3,}$", cabNext);
+        Assert.Matches(@"^GD\d{2,}$", gdNext);
+        Assert.Matches(@"^SV\d{4,}$", svNext);
+        Assert.Matches($@"^PR{ym}\d{{5}}$", prNext);
+        Assert.Matches($@"^VR{ym}\d{{5}}$", vrNext);
+
+        // Blank-code POST auto-generates matching KASIR.exe pattern & increments sequentially
+        var s1 = await _fx.Client.PostAsJsonAsync("/api/master/suppliers", new { kodePemasok = "", namaPemasok = "Sup Auto 1" });
+        s1.EnsureSuccessStatusCode();
+        var s2 = await _fx.Client.PostAsJsonAsync("/api/master/suppliers", new { kodePemasok = "", namaPemasok = "Sup Auto 2" });
+        s2.EnsureSuccessStatusCode();
+        var supAfter = await GetNextAsync("/api/master/suppliers/next-code");
+        Assert.NotEqual(supNext, supAfter);
+
+        var c1 = await _fx.Client.PostAsJsonAsync("/api/master/customers", new { kodePelanggan = "", namaPelanggan = "Pel Auto 1" });
+        c1.EnsureSuccessStatusCode();
+        Assert.NotEqual(custNext, await GetNextAsync("/api/master/customers/next-code"));
+
+        var e1 = await _fx.Client.PostAsJsonAsync("/api/master/employees", new { kodeKaryawan = "", namaKaryawan = "Kar Auto 1" });
+        e1.EnsureSuccessStatusCode();
+        Assert.NotEqual(empNext, await GetNextAsync("/api/master/employees/next-code"));
+
+        var d1 = await _fx.Client.PostAsJsonAsync("/api/master/divisions", new { kodeDivisi = "", namaDivisi = "Div Auto" });
+        d1.EnsureSuccessStatusCode();
+        Assert.NotEqual(divNext, await GetNextAsync("/api/master/divisions/next-code"));
+
+        var r1 = await _fx.Client.PostAsJsonAsync("/api/master/racks", new { kodeRak = "", namaRak = "Rak Auto" });
+        r1.EnsureSuccessStatusCode();
+        Assert.NotEqual(rakNext, await GetNextAsync("/api/master/racks/next-code"));
+
+        var v1 = await _fx.Client.PostAsJsonAsync("/api/inventory/vouchers", new
+        {
+            kodeVoucher = "",
+            nilai = 10000m,
+            tglMulai = DateTime.Today,
+            tglAkhir = DateTime.Today.AddDays(30),
+            jml = 1,
+            status = 1
+        });
+        v1.EnsureSuccessStatusCode();
+        using var vDoc = JsonDocument.Parse(await v1.Content.ReadAsStringAsync());
+        Assert.Equal(vrNext, vDoc.RootElement.GetProperty("data").GetProperty("kodeVoucher").GetString());
+        Assert.NotEqual(vrNext, await GetNextAsync("/api/inventory/vouchers/next-code"));
+    }
 }

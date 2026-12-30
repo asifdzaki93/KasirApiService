@@ -245,7 +245,9 @@ public sealed record ScannedItemResponse(
     string? Gambar,
     List<PriceLevelDto> Levels,
     List<PriceTierDto> Tiers,
-    List<UnitConversionDto> Units);
+    List<UnitConversionDto> Units,
+    int Konsinyasi = 0,
+    string Pemasok = "");
 
 public sealed class UnitConversionRequest
 {
@@ -462,7 +464,15 @@ public sealed class CreatePurchaseRequest
     public decimal BiayaLain { get; set; }
     public decimal JmlBayar { get; set; }
     public int JmlCicilan { get; set; }
+    public string? JenisCicilan { get; set; } = "Bulanan";
     public DateTime? TglJatuhTempo { get; set; }
+    public string? KodeBank { get; set; }
+    public string? NoRef { get; set; }
+    public decimal BiayaAdminPersen { get; set; }
+    public decimal BiayaAdmin { get; set; }
+    public string? NoBg { get; set; }
+    public decimal JmlBg { get; set; }
+    public DateTime? TglBg { get; set; }
     public bool IsOrderOnly { get; set; }
     public List<PurchaseItemRequest> Items { get; set; } = [];
 }
@@ -474,6 +484,7 @@ public sealed class PurchaseItemRequest
     public decimal HargaBeli { get; set; }
     public decimal? HargaJual { get; set; }
     public decimal Diskon { get; set; }
+    public DateTime? ExpDate { get; set; }
 }
 
 public sealed class ReceiveOrderRequest
@@ -485,7 +496,15 @@ public sealed class ReceiveOrderRequest
     public decimal? BiayaLain { get; set; }
     public decimal? JmlBayar { get; set; }
     public int JmlCicilan { get; set; }
+    public string? JenisCicilan { get; set; } = "Bulanan";
     public DateTime? TglJatuhTempo { get; set; }
+    public string? KodeBank { get; set; }
+    public string? NoRef { get; set; }
+    public decimal BiayaAdminPersen { get; set; }
+    public decimal BiayaAdmin { get; set; }
+    public string? NoBg { get; set; }
+    public decimal JmlBg { get; set; }
+    public DateTime? TglBg { get; set; }
     public string? Catatan { get; set; }
     public List<PurchaseItemRequest>? Items { get; set; }
 }
@@ -518,6 +537,21 @@ public sealed class WarehouseMutationRequest
     public string GudangAsal { get; set; } = string.Empty;
     public string GudangTujuan { get; set; } = string.Empty;
     public List<SaleReturnItem> Items { get; set; } = [];
+}
+
+public sealed class BulkStockThresholdsRequest
+{
+    public List<string> KodeBarangs { get; set; } = [];
+    public decimal? StokMin { get; set; }
+    public decimal? StokMaks { get; set; }
+    public decimal? JmlReorder { get; set; }
+}
+
+public sealed class BulkItemExpiryRequest
+{
+    public List<string> KodeBarangs { get; set; } = [];
+    public DateTime? ExpDate { get; set; }
+    public bool ClearExpiry { get; set; }
 }
 
 public sealed class BranchMutationRequest

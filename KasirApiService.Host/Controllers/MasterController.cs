@@ -975,56 +975,8 @@ public sealed class MasterController : ControllerBase
 
     private static async Task<NextPluResponse> ComputeNextPluAsync(System.Data.Common.DbConnection conn, string? divisi, string? kelompok, System.Data.Common.DbTransaction? tx = null)
     {
-        string divKode = string.IsNullOrWhiteSpace(divisi)
-            ? (await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_DIVISI) FROM DIVISI ORDER BY KODE_DIVISI", transaction: tx) ?? "01")
-            : divisi.Trim();
-        string kelKode = string.IsNullOrWhiteSpace(kelompok)
-            ? (await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_KELOMPOK) FROM KELOMPOK WHERE TRIM(KODE_DIVISI) = @D ORDER BY KODE_KELOMPOK", new { D = divKode }, tx)
-                ?? await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_KELOMPOK) FROM KELOMPOK ORDER BY KODE_KELOMPOK", transaction: tx)
-                ?? "001")
-            : kelompok.Trim();
-
-        string divIdx = (await conn.ExecuteScalarAsync<string?>(
-            "SELECT FIRST 1 COALESCE(NULLIF(TRIM(KODE_INDEX), ''), TRIM(KODE_DIVISI)) FROM DIVISI WHERE TRIM(KODE_DIVISI) = @D",
-            new { D = divKode }, tx)) ?? divKode;
-        string kelIdx = (await conn.ExecuteScalarAsync<string?>(
-            "SELECT FIRST 1 COALESCE(NULLIF(TRIM(KODE_INDEX), ''), TRIM(KODE_KELOMPOK)) FROM KELOMPOK WHERE TRIM(KODE_KELOMPOK) = @K",
-            new { K = kelKode }, tx)) ?? kelKode;
-
-        divIdx = divIdx.Trim().PadLeft(2, '0');
-        if (divIdx.Length > 2) divIdx = divIdx[^2..];
-        kelIdx = kelIdx.Trim().PadLeft(3, '0');
-        if (kelIdx.Length > 3) kelIdx = kelIdx[^3..];
-
-        string prefix = $"{divIdx}{kelIdx}";
-        var existingCodes = await conn.QueryAsync<string>(
-            "SELECT TRIM(KODE_BARANG) FROM BARANG WHERE KODE_BARANG STARTING WITH @P",
-            new { P = prefix }, tx);
-
-        int maxSeq = 0;
-        foreach (var c in existingCodes)
-        {
-            if (c.Length >= prefix.Length + 1 && int.TryParse(c[prefix.Length..], out int seq) && seq > maxSeq)
-                maxSeq = seq;
-        }
-
-        var existingCari = await conn.QueryAsync<string?>(
-            "SELECT TRIM(KODE_CARI) FROM BARANG WHERE TRIM(DIVISI) = @D AND TRIM(KELOMPOK) = @K AND KODE_CARI IS NOT NULL",
-            new { D = divKode, K = kelKode }, tx);
-        foreach (var c in existingCari)
-        {
-            if (!string.IsNullOrWhiteSpace(c) && int.TryParse(c, out int seq) && seq > maxSeq)
-                maxSeq = seq;
-        }
-
-        int nextSeq = maxSeq + 1;
-        string kodeCari = nextSeq.ToString("D5");
-        string kodeBarang = $"{prefix}{kodeCari}";
-
-        int barcodeSameAsCode = await conn.ExecuteScalarAsync<int?>(
-            "SELECT FIRST 1 COALESCE(BARCODE_SM_KODE, 1) FROM SETING", transaction: tx) ?? 1;
-
-        return new NextPluResponse(kodeBarang, kodeCari, barcodeSameAsCode == 1 ? kodeBarang : "", divKode, kelKode);
+        var r = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextPluAsync(conn, divisi, kelompok, tx);
+        return new NextPluResponse(r.KodeBarang, r.KodeCari, r.Barcode, r.Divisi, r.Kelompok);
     }
 
     private static async Task<string?> FindBarcodeConflictAsync(System.Data.Common.DbConnection conn, string selfKode, string barcode, string barcode2, System.Data.Common.DbTransaction? tx = null)
@@ -1482,16 +1434,7 @@ public sealed class MasterController : ControllerBase
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var codes = await conn.QueryAsync<string>("SELECT TRIM(KODE_PEMASOK) FROM PEMASOK");
-        int maxNum = 0;
-        foreach (var c in codes)
-        {
-            if (string.IsNullOrWhiteSpace(c)) continue;
-            var s = c.Trim();
-            if (s.StartsWith("S", StringComparison.OrdinalIgnoreCase) && int.TryParse(s[1..], out int n) && n > maxNum)
-                maxNum = n;
-        }
-        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse($"S{maxNum + 1:D4}")));
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse(await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextSupplierCodeAsync(conn))));
     }
 
     [HttpGet("suppliers/{kode}")]
@@ -1528,12 +1471,13 @@ public sealed class MasterController : ControllerBase
     public async Task<IActionResult> UpsertSupplier([FromBody] UpsertSupplierRequest req)
     {
         string kode = (req.KodePemasok ?? "").Trim();
-        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("Kode pemasok wajib diisi."));
-        string nama = string.IsNullOrWhiteSpace(req.NamaPemasok) ? kode : req.NamaPemasok.Trim();
         var userId = User.Identity?.Name ?? "API";
 
         bool isInsert = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
+            if (string.IsNullOrEmpty(kode))
+                kode = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextSupplierCodeAsync(conn, tx);
+            string nama = string.IsNullOrWhiteSpace(req.NamaPemasok) ? kode : req.NamaPemasok.Trim();
             var exists = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM PEMASOK WHERE UPPER(TRIM(KODE_PEMASOK)) = UPPER(@K)", new { K = kode }, tx) > 0;
             if (exists)
             {
@@ -1837,16 +1781,7 @@ public sealed class MasterController : ControllerBase
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var codes = await conn.QueryAsync<string>("SELECT TRIM(KODE_PELANGGAN) FROM PELANGGAN");
-        int maxNum = 0;
-        foreach (var c in codes)
-        {
-            if (string.IsNullOrWhiteSpace(c)) continue;
-            var s = c.Trim();
-            if (s.StartsWith("C", StringComparison.OrdinalIgnoreCase) && int.TryParse(s[1..], out int n) && n > maxNum)
-                maxNum = n;
-        }
-        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse($"C{maxNum + 1:D4}")));
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse(await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextCustomerCodeAsync(conn))));
     }
 
     [HttpGet("customers/{kode}")]
@@ -1883,12 +1818,13 @@ public sealed class MasterController : ControllerBase
     public async Task<IActionResult> UpsertCustomer([FromBody] UpsertCustomerRequest req)
     {
         string kode = (req.KodePelanggan ?? "").Trim();
-        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("Kode pelanggan wajib diisi."));
-        string nama = string.IsNullOrWhiteSpace(req.NamaPelanggan) ? kode : req.NamaPelanggan.Trim();
         var userId = User.Identity?.Name ?? "API";
 
         bool isInsert = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
+            if (string.IsNullOrEmpty(kode))
+                kode = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextCustomerCodeAsync(conn, tx);
+            string nama = string.IsNullOrWhiteSpace(req.NamaPelanggan) ? kode : req.NamaPelanggan.Trim();
             var exists = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@K)", new { K = kode }, tx) > 0;
             if (exists)
             {
@@ -2225,15 +2161,7 @@ public sealed class MasterController : ControllerBase
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var codes = await conn.QueryAsync<string>("SELECT TRIM(KODE_KARYAWAN) FROM KARYAWAN");
-        int maxNum = 0;
-        foreach (var c in codes)
-        {
-            var s = c?.Trim() ?? "";
-            if (s.StartsWith("E", StringComparison.OrdinalIgnoreCase) && int.TryParse(s[1..], out int n) && n > maxNum)
-                maxNum = n;
-        }
-        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse($"E{maxNum + 1:D4}")));
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse(await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextEmployeeCodeAsync(conn))));
     }
 
     [HttpPost("employees")]
@@ -2241,12 +2169,13 @@ public sealed class MasterController : ControllerBase
     public async Task<IActionResult> UpsertEmployee([FromBody] UpsertEmployeeRequest req)
     {
         string kode = (req.KodeKaryawan ?? "").Trim();
-        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("Kode karyawan wajib diisi."));
-        string nama = string.IsNullOrWhiteSpace(req.NamaKaryawan) ? kode : req.NamaKaryawan.Trim();
         var userId = User.Identity?.Name ?? "API";
 
         await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
+            if (string.IsNullOrEmpty(kode))
+                kode = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextEmployeeCodeAsync(conn, tx);
+            string nama = string.IsNullOrWhiteSpace(req.NamaKaryawan) ? kode : req.NamaKaryawan.Trim();
             var exists = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM KARYAWAN WHERE UPPER(TRIM(KODE_KARYAWAN)) = UPPER(@K)", new { K = kode }, tx) > 0;
             if (exists)
             {
@@ -2652,15 +2581,24 @@ public sealed class MasterController : ControllerBase
     public async Task<IActionResult> GetServices() =>
         await QueryLookupAsync("SELECT TRIM(KODE_SERVICE) AS KODE_SERVICE, TRIM(NAMA_SERVICE) AS NAMA_SERVICE, BIAYA, AKTIF FROM SERVICE ORDER BY NAMA_SERVICE", null);
 
+    [HttpGet("services/next-code")]
+    public async Task<IActionResult> GetNextServiceCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse(await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextServiceCodeAsync(conn))));
+    }
+
     [HttpPost("services")]
     [RequireMenu("MN0070")]
     public async Task<IActionResult> UpsertService([FromBody] Dictionary<string, string?> body)
     {
-        string kode = (body.GetValueOrDefault("kodeService") ?? "").Trim();
-        if (string.IsNullOrEmpty(kode)) return BadRequest(ApiResponse<object>.Fail("kodeService wajib diisi."));
-        decimal.TryParse(body.GetValueOrDefault("biaya") ?? "0", out decimal biaya);
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
+        string kode = (body.GetValueOrDefault("kodeService") ?? "").Trim();
+        if (string.IsNullOrEmpty(kode))
+            kode = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextServiceCodeAsync(conn);
+        decimal.TryParse(body.GetValueOrDefault("biaya") ?? "0", out decimal biaya);
         await conn.ExecuteAsync("""
             UPDATE OR INSERT INTO SERVICE (KODE_SERVICE, NAMA_SERVICE, BIAYA, AKTIF)
             VALUES (@K, @Nm, @Biaya, 1)
@@ -2670,20 +2608,45 @@ public sealed class MasterController : ControllerBase
     }
 
     // ==================== REFERENSI LAINNYA (MN0071–MN0077) ====================
+    [HttpGet("divisions/next-code")]
+    public async Task<IActionResult> GetNextDivisionCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse(await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextDivisionCodeAsync(conn))));
+    }
+
     [HttpGet("divisions")]
     public async Task<IActionResult> GetDivisions() =>
         await QueryLookupAsync("SELECT TRIM(KODE_DIVISI) AS KODE_DIVISI, TRIM(NAMA_DIVISI) AS NAMA_DIVISI FROM DIVISI ORDER BY NAMA_DIVISI", null);
 
     [HttpPost("divisions")]
     [RequireMenu("MN0071")]
-    public async Task<IActionResult> UpsertDivision([FromBody] Dictionary<string, string?> body) =>
-        await ExecUpsertAsync("UPDATE OR INSERT INTO DIVISI (KODE_DIVISI, NAMA_DIVISI, KODE_INDEX) VALUES (@K, @Nm, @K) MATCHING (KODE_DIVISI)",
-            body.GetValueOrDefault("kodeDivisi"), body.GetValueOrDefault("namaDivisi"));
+    public async Task<IActionResult> UpsertDivision([FromBody] Dictionary<string, string?> body)
+    {
+        string? k = body.GetValueOrDefault("kodeDivisi")?.Trim();
+        if (string.IsNullOrEmpty(k))
+        {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync();
+            k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextDivisionCodeAsync(conn);
+        }
+        return await ExecUpsertAsync("UPDATE OR INSERT INTO DIVISI (KODE_DIVISI, NAMA_DIVISI, KODE_INDEX) VALUES (@K, @Nm, @K) MATCHING (KODE_DIVISI)",
+            k, body.GetValueOrDefault("namaDivisi"));
+    }
 
     [HttpDelete("divisions/{kode}")]
     [RequireMenu("MN0071")]
     public async Task<IActionResult> DeleteDivision(string kode) =>
         await DeleteRefWithBarangGuardAsync("DIVISI", "KODE_DIVISI", "DIVISI", "Divisi", kode);
+
+    [HttpGet("groups/next-code")]
+    public async Task<IActionResult> GetNextGroupCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse(await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextGroupCodeAsync(conn))));
+    }
 
     [HttpGet("groups")]
     public async Task<IActionResult> GetGroups() =>
@@ -2693,10 +2656,11 @@ public sealed class MasterController : ControllerBase
     [RequireMenu("MN0072")]
     public async Task<IActionResult> UpsertGroup([FromBody] Dictionary<string, string?> body)
     {
-        string k = (body.GetValueOrDefault("kodeKelompok") ?? "").Trim();
-        if (string.IsNullOrEmpty(k)) return BadRequest(ApiResponse<object>.Fail("kodeKelompok wajib diisi."));
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
+        string k = (body.GetValueOrDefault("kodeKelompok") ?? "").Trim();
+        if (string.IsNullOrEmpty(k))
+            k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextGroupCodeAsync(conn);
         await conn.ExecuteAsync("UPDATE OR INSERT INTO KELOMPOK (KODE_KELOMPOK, NAMA_KELOMPOK, KODE_INDEX, KODE_DIVISI) VALUES (@K, @Nm, @K, @Div) MATCHING (KODE_KELOMPOK)",
             new { K = k, Nm = body.GetValueOrDefault("namaKelompok") ?? k, Div = body.GetValueOrDefault("kodeDivisi") ?? "" });
         _catalog.Invalidate();
@@ -2723,15 +2687,40 @@ public sealed class MasterController : ControllerBase
     public async Task<IActionResult> DeleteUnit(string kode) =>
         await DeleteRefWithBarangGuardAsync("SATUAN", "KODE_SATUAN", "SATUAN", "Satuan", kode);
 
+    [HttpGet("warehouses/next-code")]
+    public async Task<IActionResult> GetNextWarehouseCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse(await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextWarehouseCodeAsync(conn))));
+    }
+
     [HttpGet("warehouses")]
     public async Task<IActionResult> GetWarehouses() =>
         await QueryLookupAsync("SELECT TRIM(KODE_GUDANG) AS KODE_GUDANG, TRIM(NAMA_GUDANG) AS NAMA_GUDANG, GUDANG_JUAL FROM GUDANG ORDER BY NAMA_GUDANG", null);
 
     [HttpPost("warehouses")]
     [RequireMenu("MN0074")]
-    public async Task<IActionResult> UpsertWarehouse([FromBody] Dictionary<string, string?> body) =>
-        await ExecUpsertAsync("UPDATE OR INSERT INTO GUDANG (KODE_GUDANG, NAMA_GUDANG, GUDANG_JUAL) VALUES (@K, @Nm, 1) MATCHING (KODE_GUDANG)",
-            body.GetValueOrDefault("kodeGudang"), body.GetValueOrDefault("namaGudang"));
+    public async Task<IActionResult> UpsertWarehouse([FromBody] Dictionary<string, string?> body)
+    {
+        string? k = body.GetValueOrDefault("kodeGudang")?.Trim();
+        if (string.IsNullOrEmpty(k))
+        {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync();
+            k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextWarehouseCodeAsync(conn);
+        }
+        return await ExecUpsertAsync("UPDATE OR INSERT INTO GUDANG (KODE_GUDANG, NAMA_GUDANG, GUDANG_JUAL) VALUES (@K, @Nm, 1) MATCHING (KODE_GUDANG)",
+            k, body.GetValueOrDefault("namaGudang"));
+    }
+
+    [HttpGet("racks/next-code")]
+    public async Task<IActionResult> GetNextRackCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse(await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextRackCodeAsync(conn))));
+    }
 
     [HttpGet("racks")]
     public async Task<IActionResult> GetRacks() =>
@@ -2739,9 +2728,18 @@ public sealed class MasterController : ControllerBase
 
     [HttpPost("racks")]
     [RequireMenu("MN0075")]
-    public async Task<IActionResult> UpsertRack([FromBody] Dictionary<string, string?> body) =>
-        await ExecUpsertAsync("UPDATE OR INSERT INTO RAK (KODE_RAK, NAMA_RAK) VALUES (@K, @Nm) MATCHING (KODE_RAK)",
-            body.GetValueOrDefault("kodeRak"), body.GetValueOrDefault("namaRak"));
+    public async Task<IActionResult> UpsertRack([FromBody] Dictionary<string, string?> body)
+    {
+        string? k = body.GetValueOrDefault("kodeRak")?.Trim();
+        if (string.IsNullOrEmpty(k))
+        {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync();
+            k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextRackCodeAsync(conn);
+        }
+        return await ExecUpsertAsync("UPDATE OR INSERT INTO RAK (KODE_RAK, NAMA_RAK) VALUES (@K, @Nm) MATCHING (KODE_RAK)",
+            k, body.GetValueOrDefault("namaRak"));
+    }
 
     [HttpDelete("racks/{kode}")]
     [RequireMenu("MN0075")]
@@ -2758,15 +2756,32 @@ public sealed class MasterController : ControllerBase
         await ExecUpsertAsync("UPDATE OR INSERT INTO BANK (KODE_BANK, NAMA_BANK, BIAYA_ADMIN) VALUES (@K, @Nm, 0) MATCHING (KODE_BANK)",
             body.GetValueOrDefault("kodeBank"), body.GetValueOrDefault("namaBank"));
 
+    [HttpGet("branches/next-code")]
+    public async Task<IActionResult> GetNextBranchCode()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        return Ok(ApiResponse<NextCodeResponse>.Ok(new NextCodeResponse(await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextBranchCodeAsync(conn))));
+    }
+
     [HttpGet("branches")]
     public async Task<IActionResult> GetBranches() =>
         await QueryLookupAsync("SELECT TRIM(KODE_CABANG) AS KODE_CABANG, TRIM(NAMA_CABANG) AS NAMA_CABANG, ALAMAT, AKTIF FROM CABANG ORDER BY NAMA_CABANG", null);
 
     [HttpPost("branches")]
     [RequireMenu("MN0077")]
-    public async Task<IActionResult> UpsertBranch([FromBody] Dictionary<string, string?> body) =>
-        await ExecUpsertAsync("UPDATE OR INSERT INTO CABANG (KODE_CABANG, NAMA_CABANG, AKTIF) VALUES (@K, @Nm, 1) MATCHING (KODE_CABANG)",
-            body.GetValueOrDefault("kodeCabang"), body.GetValueOrDefault("namaCabang"));
+    public async Task<IActionResult> UpsertBranch([FromBody] Dictionary<string, string?> body)
+    {
+        string? k = body.GetValueOrDefault("kodeCabang")?.Trim();
+        if (string.IsNullOrEmpty(k))
+        {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync();
+            k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextBranchCodeAsync(conn);
+        }
+        return await ExecUpsertAsync("UPDATE OR INSERT INTO CABANG (KODE_CABANG, NAMA_CABANG, AKTIF) VALUES (@K, @Nm, 1) MATCHING (KODE_CABANG)",
+            k, body.GetValueOrDefault("namaCabang"));
+    }
 
     [HttpDelete("branches/{kode}")]
     [RequireMenu("MN0077")]

@@ -1,4 +1,5 @@
 using Dapper;
+using KasirApiService.Core.Config;
 using KasirApiService.Core.Data;
 
 namespace KasirApiService.Core.Services;
@@ -38,8 +39,13 @@ public sealed class CartTotalPromoResult
 public sealed class PricingPromoService
 {
     private readonly IFirebirdDbFactory _db;
+    private readonly IExtendedSettingsProvider? _extSettings;
 
-    public PricingPromoService(IFirebirdDbFactory db) => _db = db;
+    public PricingPromoService(IFirebirdDbFactory db, IExtendedSettingsProvider? extSettings = null)
+    {
+        _db = db;
+        _extSettings = extSettings;
+    }
 
     public async Task<ItemPriceQuote?> QuoteItemAsync(string kodeOrBarcode, decimal qty = 1, string? kodePelanggan = null, string? satuanJual = null)
     {
@@ -238,7 +244,8 @@ public sealed class PricingPromoService
         }
 
         // 3. Tiered wholesale price (HRGTINGKAT1..5, base unit)
-        if (jmlKonversi == 1m)
+        bool aktifHargaBertingkat = _extSettings is null || _extSettings.GetBool("aktifHargaBertingkat", true);
+        if (aktifHargaBertingkat && jmlKonversi == 1m)
         {
             var tiers = new (decimal min, decimal max, decimal price, int idx)[]
             {

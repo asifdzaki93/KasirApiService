@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using KasirApiService.Core.Config;
 using KasirApiService.Core.Data;
 using KasirApiService.Host.Services;
 using QRCoder;
@@ -16,6 +17,8 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly Func<Task>? _shutdownAction;
     private readonly Func<Task<string>>? _checkUpdateAction;
     private readonly CloudflareTunnelService? _tunnel;
+    private readonly DbOverrideStore? _dbOverrideStore;
+    private readonly IConfiguration? _config;
     private readonly bool _isServiceMonitor;
     private readonly System.Windows.Forms.Timer? _monitorTimer;
     private readonly HttpClient? _monitorHttp;
@@ -28,6 +31,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly SynchronizationContext? _uiCtx;
     private StatusQrForm? _statusForm;
     private TunnelSettingsForm? _tunnelForm;
+    private DatabaseConfigForm? _dbConfigForm;
 
     public TrayApplicationContext(int port)
         : this(port, null, null, null, null, isServiceMonitor: true)
@@ -40,13 +44,17 @@ public sealed class TrayApplicationContext : ApplicationContext
         Func<Task>? shutdownAction,
         Func<Task<string>>? checkUpdateAction = null,
         CloudflareTunnelService? tunnel = null,
-        bool isServiceMonitor = false)
+        bool isServiceMonitor = false,
+        DbOverrideStore? dbOverrideStore = null,
+        IConfiguration? config = null)
     {
         _port = port;
         _db = db;
         _shutdownAction = shutdownAction;
         _checkUpdateAction = checkUpdateAction;
         _tunnel = tunnel;
+        _dbOverrideStore = dbOverrideStore;
+        _config = config;
         _isServiceMonitor = isServiceMonitor;
         _uiCtx = SynchronizationContext.Current;
 
@@ -78,6 +86,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             };
             menu.Items.Add(_toggleTunnelItem);
             menu.Items.Add("Pengaturan Tunnel Cloudflare...", null, (_, _) => ShowTunnelSettings());
+            menu.Items.Add("Pengaturan Database & Setting.ini...", null, (_, _) => ShowDatabaseConfig());
             menu.Items.Add("Restart Tunnel", null, async (_, _) =>
             {
                 if (_tunnel is null) return;
@@ -93,6 +102,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
         else
         {
+            menu.Items.Add("Pengaturan Database & Setting.ini...", null, (_, _) => ShowDatabaseConfig());
             menu.Items.Add("Restart Windows Service", null, (_, _) => RunElevatedCmd("sc.exe stop KasirApiService & timeout /t 2 /nobreak >nul & sc.exe start KasirApiService"));
             menu.Items.Add("Uninstall Windows Service", null, (_, _) =>
             {
@@ -134,6 +144,24 @@ public sealed class TrayApplicationContext : ApplicationContext
                 RefreshTunnelUi();
             }
             _trayIcon.ShowBalloonTip(3000, "Kasir API Service Aktif", $"API berjalan di port {_port}. Klik 2x ikon untuk QR Pairing.", ToolTipIcon.Info);
+
+            // Auto-popup form pengaturan DB & Setting.ini bila koneksi Firebird gagal saat startup
+            if (_db is not null && _dbOverrideStore is not null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(1200);
+                    var (ok, _, err) = await _db.PingAsync();
+                    if (!ok)
+                    {
+                        var warn = $"Koneksi database gagal saat startup:\n{err}\nSilakan pilih lokasi Setting.ini / DATA.FDB yang benar.";
+                        if (_uiCtx is not null)
+                            _uiCtx.Post(_ => ShowDatabaseConfig(warn), null);
+                        else
+                            ShowDatabaseConfig(warn);
+                    }
+                });
+            }
         }
     }
 
@@ -210,7 +238,12 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void ShowStatusWindow()
     {
         if (_statusForm is null || _statusForm.IsDisposed)
-            _statusForm = new StatusQrForm(_port, _db, _tunnel, _isServiceMonitor ? () => (_remotePublicUrl, _remoteTunnelConnected, _remoteTunnelStatus) : null);
+            _statusForm = new StatusQrForm(
+                _port,
+                _db,
+                _tunnel,
+                _isServiceMonitor ? () => (_remotePublicUrl, _remoteTunnelConnected, _remoteTunnelStatus) : null,
+                () => ShowDatabaseConfig());
 
         _statusForm.Show();
         _statusForm.BringToFront();
@@ -224,6 +257,23 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         _tunnelForm.Show();
         _tunnelForm.BringToFront();
+    }
+
+    private void ShowDatabaseConfig(string? initialWarning = null)
+    {
+        if (_dbConfigForm is null || _dbConfigForm.IsDisposed)
+        {
+            _dbConfigForm = (!_isServiceMonitor && _db is not null && _dbOverrideStore is not null)
+                ? new DatabaseConfigForm(_db, _dbOverrideStore, _config, initialWarning)
+                : new DatabaseConfigForm(_port, initialWarning);
+        }
+        else if (!string.IsNullOrWhiteSpace(initialWarning))
+        {
+            _dbConfigForm.SetWarning(initialWarning);
+        }
+
+        _dbConfigForm.Show();
+        _dbConfigForm.BringToFront();
     }
 
     private static void OpenUrl(string url)
@@ -331,6 +381,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             _trayIcon.Dispose();
             _statusForm?.Dispose();
             _tunnelForm?.Dispose();
+            _dbConfigForm?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -372,7 +423,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
 public sealed class StatusQrForm : Form
 {
-    public StatusQrForm(int port, IFirebirdDbFactory? db, CloudflareTunnelService? tunnel, Func<(string publicUrl, bool connected, string status)>? remoteStatusProvider = null)
+    public StatusQrForm(int port, IFirebirdDbFactory? db, CloudflareTunnelService? tunnel, Func<(string publicUrl, bool connected, string status)>? remoteStatusProvider = null, Action? openDbConfig = null)
     {
         Text = "Kasir API Service — Status & QR Pairing";
         Icon = TrayApplicationContext.LoadAppIcon();
@@ -413,9 +464,27 @@ public sealed class StatusQrForm : Form
         {
             Text = "Memeriksa koneksi Firebird...",
             Dock = DockStyle.Top,
-            Height = 32,
+            Height = 28,
             TextAlign = ContentAlignment.MiddleCenter
         };
+
+        var lblPaths = new Label
+        {
+            Text = db is null
+                ? ""
+                : $"DB: {db.Settings.DatabaseLoc}\nINI: {db.Settings.ResolvedSettingIniPath ?? "(tidak ditemukan)"} [{db.Settings.DatabaseResolutionSource}]",
+            Dock = DockStyle.Top,
+            Height = db is null ? 0 : 38,
+            TextAlign = ContentAlignment.MiddleCenter,
+            ForeColor = Color.DimGray,
+            Font = new Font("Segoe UI", 7.5f),
+            AutoEllipsis = true
+        };
+        if (db is not null)
+        {
+            var tip = new ToolTip();
+            tip.SetToolTip(lblPaths, $"Database: {db.Settings.DatabaseLoc}\nSetting.ini: {db.Settings.ResolvedSettingIniPath ?? "(tidak ditemukan)"}\nHost: {db.Settings.ComputerName}:{db.Settings.Port}\nSource: {db.Settings.DatabaseResolutionSource}");
+        }
 
         var btnPanel = new FlowLayoutPanel
         {
@@ -430,13 +499,16 @@ public sealed class StatusQrForm : Form
             try { Clipboard.SetText(qrUrl); MessageBox.Show($"URL disalin:\n{qrUrl}", "Kasir API Service"); }
             catch { }
         };
-        var btnCfg = new Button { Text = "Atur Tunnel", Width = 100, Enabled = tunnel is not null };
+        var btnCfg = new Button { Text = "Atur Tunnel", Width = 96, Enabled = tunnel is not null };
         btnCfg.Click += (_, _) =>
         {
             if (tunnel is not null) new TunnelSettingsForm(tunnel).ShowDialog(this);
         };
+        var btnDbCfg = new Button { Text = "Atur DB & INI", Width = 104, Enabled = openDbConfig is not null };
+        btnDbCfg.Click += (_, _) => openDbConfig?.Invoke();
         btnPanel.Controls.Add(btnCopy);
         btnPanel.Controls.Add(btnCfg);
+        btnPanel.Controls.Add(btnDbCfg);
 
         var picQr = new PictureBox
         {
@@ -455,6 +527,7 @@ public sealed class StatusQrForm : Form
         }
 
         Controls.Add(picQr);
+        Controls.Add(lblPaths);
         Controls.Add(lblDb);
         Controls.Add(lblTunnel);
         Controls.Add(lblUrl);
@@ -582,5 +655,344 @@ public sealed class TunnelSettingsForm : Form
         btnClose.Click += (_, _) => Close();
 
         Controls.AddRange([chkEnabled, lblDevice, lblStatus, txtUrl, btnCopy, btnSave, btnRestart, btnReset, btnClose]);
+    }
+}
+
+public sealed class DatabaseConfigForm : Form
+{
+    private readonly Label _lblStatus;
+
+    public void SetWarning(string message)
+    {
+        _lblStatus.ForeColor = Color.DarkRed;
+        _lblStatus.Text = message;
+    }
+
+    public DatabaseConfigForm(IFirebirdDbFactory db, DbOverrideStore overrideStore, IConfiguration? config, string? initialWarning = null)
+        : this(db, overrideStore, config, servicePort: null, initialWarning)
+    {
+    }
+
+    public DatabaseConfigForm(int servicePort, string? initialWarning = null)
+        : this(null, null, null, servicePort: servicePort, initialWarning)
+    {
+    }
+
+    private DatabaseConfigForm(IFirebirdDbFactory? db, DbOverrideStore? overrideStore, IConfiguration? config, int? servicePort, string? initialWarning)
+    {
+        bool isRemoteLoopback = db is null || overrideStore is null;
+        string baseUrl = $"http://127.0.0.1:{servicePort ?? 5050}/api/admin/db-config";
+
+        Text = isRemoteLoopback
+            ? "Pengaturan Database & Setting.ini (Windows Service)"
+            : "Pengaturan Database & Setting.ini";
+        Icon = TrayApplicationContext.LoadAppIcon();
+        Size = new Size(564, 336);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+
+        var ov = overrideStore?.Load();
+        var lblIni = new Label { Text = "Setting.ini:", Location = new Point(16, 18), Width = 100 };
+        var txtIni = new TextBox { Text = ov?.SettingIniPath ?? db?.Settings.ResolvedSettingIniPath ?? "", Location = new Point(120, 15), Width = 334 };
+        var btnBrowseIni = new Button { Text = "Pilih...", Location = new Point(462, 14), Width = 74 };
+
+        var lblDb = new Label { Text = "File Database:", Location = new Point(16, 54), Width = 100 };
+        var txtDb = new TextBox { Text = ov?.DatabaseLoc ?? db?.Settings.DatabaseLoc ?? "", Location = new Point(120, 51), Width = 334 };
+        var btnBrowseDb = new Button { Text = "Pilih...", Location = new Point(462, 50), Width = 74 };
+
+        var lblHost = new Label { Text = "Host / IP:", Location = new Point(16, 90), Width = 100 };
+        var txtHost = new TextBox { Text = ov?.ComputerName ?? db?.Settings.ComputerName ?? "localhost", Location = new Point(120, 87), Width = 224 };
+        var lblPort = new Label { Text = "Port:", Location = new Point(362, 90), Width = 38 };
+        var initialPort = ov?.Port is > 0 ? ov.Port.Value : (db?.Settings.Port > 0 ? db.Settings.Port : 3050);
+        var numPort = new NumericUpDown { Minimum = 1, Maximum = 65535, Value = Math.Clamp(initialPort, 1, 65535), Location = new Point(404, 87), Width = 80 };
+
+        var chkSyncIni = new CheckBox
+        {
+            Text = "Simpan juga path ini ke [PathLoc] di Setting.ini (sinkron dengan KASIR.exe)",
+            Checked = false,
+            Location = new Point(16, 122),
+            Width = 520,
+            AutoSize = true
+        };
+
+        var lblInfo = new Label
+        {
+            Text = isRemoteLoopback
+                ? "Mode Windows Service — memuat konfigurasi lokal via localhost..."
+                : $"Sumber aktif: {db!.Settings.DatabaseResolutionSource}\nOverride disimpan di: {overrideStore!.FilePath}",
+            Location = new Point(16, 152),
+            Width = 520,
+            Height = 36,
+            ForeColor = Color.DimGray,
+            Font = new Font("Segoe UI", 8f)
+        };
+
+        _lblStatus = new Label
+        {
+            Text = initialWarning ?? "",
+            Location = new Point(16, 194),
+            Width = 520,
+            Height = 46,
+            ForeColor = string.IsNullOrWhiteSpace(initialWarning) ? Color.DimGray : Color.DarkRed
+        };
+
+        btnBrowseIni.Click += (_, _) =>
+        {
+            using var dlg = new OpenFileDialog { Filter = "Setting.ini|Setting.ini|INI files (*.ini)|*.ini|All files|*.*" };
+            if (dlg.ShowDialog(this) == DialogResult.OK)
+            {
+                txtIni.Text = dlg.FileName;
+                var loaded = SettingIniReader.Load(dlg.FileName, allowGlobalFallback: false);
+                txtDb.Text = loaded.DatabaseLoc;
+                txtHost.Text = loaded.ComputerName;
+                if (loaded.Port is > 0 and <= 65535) numPort.Value = loaded.Port;
+                _lblStatus.ForeColor = Color.DarkBlue;
+                _lblStatus.Text = $"Dimuat dari Setting.ini [{loaded.DatabaseResolutionSource}]";
+            }
+        };
+
+        btnBrowseDb.Click += (_, _) =>
+        {
+            using var dlg = new OpenFileDialog { Filter = "Firebird Database (*.fdb)|*.fdb|All files|*.*" };
+            if (dlg.ShowDialog(this) == DialogResult.OK)
+                txtDb.Text = dlg.FileName;
+        };
+
+        FirebirdSettings BuildCandidate()
+        {
+            var s = SettingIniReader.Load(string.IsNullOrWhiteSpace(txtIni.Text) ? null : txtIni.Text.Trim());
+            if (!string.IsNullOrWhiteSpace(txtDb.Text)) s.DatabaseLoc = txtDb.Text.Trim();
+            if (!string.IsNullOrWhiteSpace(txtHost.Text)) s.ComputerName = txtHost.Text.Trim();
+            s.Port = (int)numPort.Value;
+            s.DatabaseResolutionSource = "db_override.json";
+            return s;
+        }
+
+        object BuildPayload() => new
+        {
+            settingIniPath = string.IsNullOrWhiteSpace(txtIni.Text) ? null : txtIni.Text.Trim(),
+            databaseLoc = string.IsNullOrWhiteSpace(txtDb.Text) ? null : txtDb.Text.Trim(),
+            computerName = string.IsNullOrWhiteSpace(txtHost.Text) ? null : txtHost.Text.Trim(),
+            port = (int)numPort.Value,
+            syncToSettingIni = chkSyncIni.Checked
+        };
+
+        static string GetStr(JsonElement el, string prop) =>
+            el.TryGetProperty(prop, out var v) ? v.GetString() ?? "" : "";
+        static bool GetBool(JsonElement el, string prop) =>
+            el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.True;
+
+        if (isRemoteLoopback)
+        {
+            Shown += async (_, _) =>
+            {
+                try
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                    var json = await http.GetStringAsync(baseUrl);
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("data", out var data))
+                    {
+                        txtIni.Text = GetStr(data, "settingIniPath");
+                        txtDb.Text = GetStr(data, "databaseLoc");
+                        var host = GetStr(data, "computerName");
+                        if (!string.IsNullOrWhiteSpace(host)) txtHost.Text = host;
+                        if (data.TryGetProperty("port", out var p) && p.TryGetInt32(out var pv) && pv is >= 1 and <= 65535)
+                            numPort.Value = pv;
+                        lblInfo.Text = $"Sumber aktif: {GetStr(data, "databaseSource")}\nOverride disimpan di: {GetStr(data, "overrideFilePath")}";
+                        if (string.IsNullOrWhiteSpace(initialWarning))
+                        {
+                            bool ok = GetBool(data, "connected");
+                            _lblStatus.ForeColor = ok ? Color.DarkGreen : Color.DarkRed;
+                            _lblStatus.Text = ok
+                                ? $"Terhubung ({GetStr(data, "firebirdVersion")})"
+                                : $"Belum terhubung: {GetStr(data, "error")}";
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _lblStatus.ForeColor = Color.DarkRed;
+                    _lblStatus.Text = $"Gagal memuat konfigurasi dari Windows Service: {ex.Message}";
+                }
+            };
+        }
+
+        var btnAuto = new Button { Text = "Deteksi Otomatis", Location = new Point(16, 250), Width = 118 };
+        btnAuto.Click += async (_, _) =>
+        {
+            btnAuto.Enabled = false;
+            if (!isRemoteLoopback)
+            {
+                overrideStore!.Clear();
+                var detected = config is not null
+                    ? overrideStore.ResolveEffectiveSettings(config)
+                    : SettingIniReader.Load();
+                txtIni.Text = detected.ResolvedSettingIniPath ?? "";
+                txtDb.Text = detected.DatabaseLoc;
+                txtHost.Text = detected.ComputerName;
+                if (detected.Port is > 0 and <= 65535) numPort.Value = detected.Port;
+                db!.UpdateSettings(detected);
+                lblInfo.Text = $"Sumber aktif: {detected.DatabaseResolutionSource}\nOverride dibersihkan.";
+                _lblStatus.ForeColor = Color.DarkGreen;
+                _lblStatus.Text = "Deteksi otomatis selesai & langsung diterapkan.";
+            }
+            else
+            {
+                try
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+                    var resp = await http.PostAsync($"{baseUrl}/auto-detect", null);
+                    var body = await resp.Content.ReadAsStringAsync();
+                    using var doc = JsonDocument.Parse(body);
+                    if (resp.IsSuccessStatusCode && doc.RootElement.TryGetProperty("data", out var data))
+                    {
+                        txtIni.Text = GetStr(data, "settingIniPath");
+                        txtDb.Text = GetStr(data, "databaseLoc");
+                        var host = GetStr(data, "computerName");
+                        if (!string.IsNullOrWhiteSpace(host)) txtHost.Text = host;
+                        if (data.TryGetProperty("port", out var p) && p.TryGetInt32(out var pv) && pv is >= 1 and <= 65535)
+                            numPort.Value = pv;
+                        lblInfo.Text = $"Sumber aktif: {GetStr(data, "databaseSource")}\nOverride dibersihkan.";
+                        bool ok = GetBool(data, "connected");
+                        _lblStatus.ForeColor = ok ? Color.DarkGreen : Color.DarkOrange;
+                        _lblStatus.Text = ok
+                            ? $"Deteksi otomatis OK ({GetStr(data, "firebirdVersion")})"
+                            : $"Deteksi selesai, namun gagal konek: {GetStr(data, "error")}";
+                    }
+                    else
+                    {
+                        _lblStatus.ForeColor = Color.DarkRed;
+                        _lblStatus.Text = $"Gagal deteksi otomatis (HTTP {(int)resp.StatusCode}).";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _lblStatus.ForeColor = Color.DarkRed;
+                    _lblStatus.Text = $"Error deteksi otomatis: {ex.Message}";
+                }
+            }
+            btnAuto.Enabled = true;
+        };
+
+        var btnTest = new Button { Text = "Uji Koneksi", Location = new Point(142, 250), Width = 96 };
+        btnTest.Click += async (_, _) =>
+        {
+            btnTest.Enabled = false;
+            _lblStatus.ForeColor = Color.DimGray;
+            _lblStatus.Text = "Menguji koneksi Firebird...";
+            if (!isRemoteLoopback)
+            {
+                var candidate = BuildCandidate();
+                var factory = new FirebirdDbFactory(candidate);
+                var (ok, ver, err) = await factory.PingAsync();
+                _lblStatus.ForeColor = ok ? Color.DarkGreen : Color.DarkRed;
+                _lblStatus.Text = ok ? $"Berhasil terhubung ({ver})" : $"Gagal: {err}";
+            }
+            else
+            {
+                try
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+                    var content = new StringContent(JsonSerializer.Serialize(BuildPayload()), System.Text.Encoding.UTF8, "application/json");
+                    var resp = await http.PostAsync($"{baseUrl}/test", content);
+                    var body = await resp.Content.ReadAsStringAsync();
+                    using var doc = JsonDocument.Parse(body);
+                    if (resp.IsSuccessStatusCode && doc.RootElement.TryGetProperty("data", out var data))
+                    {
+                        bool ok = GetBool(data, "connected");
+                        _lblStatus.ForeColor = ok ? Color.DarkGreen : Color.DarkRed;
+                        _lblStatus.Text = ok ? $"Berhasil terhubung ({GetStr(data, "firebirdVersion")})" : $"Gagal: {GetStr(data, "error")}";
+                    }
+                    else
+                    {
+                        _lblStatus.ForeColor = Color.DarkRed;
+                        _lblStatus.Text = $"Gagal uji koneksi (HTTP {(int)resp.StatusCode}).";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _lblStatus.ForeColor = Color.DarkRed;
+                    _lblStatus.Text = $"Error uji koneksi: {ex.Message}";
+                }
+            }
+            btnTest.Enabled = true;
+        };
+
+        var btnSave = new Button { Text = "Simpan & Terapkan", Location = new Point(246, 250), Width = 136 };
+        btnSave.Click += async (_, _) =>
+        {
+            btnSave.Enabled = false;
+            if (!isRemoteLoopback)
+            {
+                var candidate = BuildCandidate();
+                var testFactory = new FirebirdDbFactory(candidate);
+                var (ok, ver, err) = await testFactory.PingAsync();
+                if (!ok)
+                {
+                    var cont = MessageBox.Show($"Koneksi gagal:\n{err}\n\nTetap simpan konfigurasi ini?", "Peringatan", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    if (cont != DialogResult.Yes) { btnSave.Enabled = true; return; }
+                }
+                overrideStore!.Save(new DbPathOverride(
+                    string.IsNullOrWhiteSpace(txtIni.Text) ? null : txtIni.Text.Trim(),
+                    string.IsNullOrWhiteSpace(txtDb.Text) ? null : txtDb.Text.Trim(),
+                    string.IsNullOrWhiteSpace(txtHost.Text) ? null : txtHost.Text.Trim(),
+                    (int)numPort.Value));
+                bool iniSynced = false;
+                if (chkSyncIni.Checked)
+                {
+                    iniSynced = SettingIniSyncHelper.WritePathLoc(
+                        candidate.ComputerName,
+                        candidate.Port,
+                        candidate.DatabaseLoc,
+                        string.IsNullOrWhiteSpace(txtIni.Text) ? null : txtIni.Text.Trim());
+                }
+                db!.UpdateSettings(candidate);
+                lblInfo.Text = $"Sumber aktif: {candidate.DatabaseResolutionSource}\nOverride disimpan di: {overrideStore.FilePath}";
+                var syncNote = chkSyncIni.Checked ? (iniSynced ? " · Setting.ini disinkronkan" : " · Gagal tulis Setting.ini") : "";
+                _lblStatus.ForeColor = ok ? Color.DarkGreen : Color.DarkOrange;
+                _lblStatus.Text = ok ? $"Tersimpan & aktif ({ver}){syncNote}" : $"Tersimpan (belum terhubung){syncNote}";
+            }
+            else
+            {
+                try
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+                    var content = new StringContent(JsonSerializer.Serialize(BuildPayload()), System.Text.Encoding.UTF8, "application/json");
+                    var resp = await http.PutAsync(baseUrl, content);
+                    var body = await resp.Content.ReadAsStringAsync();
+                    using var doc = JsonDocument.Parse(body);
+                    if (resp.IsSuccessStatusCode && doc.RootElement.TryGetProperty("data", out var data))
+                    {
+                        bool ok = GetBool(data, "connected");
+                        bool iniSynced = GetBool(data, "settingIniSynced");
+                        var syncNote = chkSyncIni.Checked ? (iniSynced ? " · Setting.ini disinkronkan" : " · Gagal tulis Setting.ini") : "";
+                        lblInfo.Text = $"Sumber aktif: {GetStr(data, "databaseSource")}\nDiterapkan ke Windows Service.";
+                        _lblStatus.ForeColor = ok ? Color.DarkGreen : Color.DarkOrange;
+                        _lblStatus.Text = ok
+                            ? $"Tersimpan & aktif ({GetStr(data, "firebirdVersion")}){syncNote}"
+                            : $"Tersimpan (belum terhubung: {GetStr(data, "error")}){syncNote}";
+                    }
+                    else
+                    {
+                        _lblStatus.ForeColor = Color.DarkRed;
+                        _lblStatus.Text = $"Gagal menyimpan (HTTP {(int)resp.StatusCode}).";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _lblStatus.ForeColor = Color.DarkRed;
+                    _lblStatus.Text = $"Error menyimpan ke service: {ex.Message}";
+                }
+            }
+            btnSave.Enabled = true;
+        };
+
+        var btnClose = new Button { Text = "Tutup", Location = new Point(462, 250), Width = 74 };
+        btnClose.Click += (_, _) => Close();
+
+        Controls.AddRange([lblIni, txtIni, btnBrowseIni, lblDb, txtDb, btnBrowseDb, lblHost, txtHost, lblPort, numPort, chkSyncIni, lblInfo, _lblStatus, btnAuto, btnTest, btnSave, btnClose]);
     }
 }

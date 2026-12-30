@@ -14,7 +14,11 @@ public sealed record SalesItemDto(
     decimal Qty,
     decimal HargaSatuan,
     decimal Diskon,
-    decimal Subtotal);
+    decimal Subtotal,
+    string KodeBarang = "",
+    string NamaBarang = "",
+    string Satuan = "PCS",
+    string CaraBayar = "Tunai");
 
 public sealed record SalesReportDto(
     CompanyProfileDto Company,

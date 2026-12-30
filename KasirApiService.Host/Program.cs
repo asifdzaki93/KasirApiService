@@ -25,7 +25,14 @@ public partial class Program
 
         QuestPDF.Settings.License = LicenseType.Community;
 
-        var builder = WebApplication.CreateBuilder(args);
+        var exeDir = SettingIniReader.GetExecutableDirectory();
+        var builder = SettingIniReader.IsHostRunnerProcess()
+            ? WebApplication.CreateBuilder(args)
+            : WebApplication.CreateBuilder(new WebApplicationOptions
+            {
+                Args = args,
+                ContentRootPath = exeDir
+            });
 
         if (isService)
             builder.Host.UseWindowsService();
@@ -53,17 +60,12 @@ public partial class Program
         }
 
         builder.Services.AddSingleton(apiSettings);
+        builder.Services.AddSingleton<DbOverrideStore>();
         builder.Services.AddSingleton(sp =>
         {
             var cfg = sp.GetRequiredService<IConfiguration>();
-            var fbSettings = SettingIniReader.Load(cfg["Firebird:SettingIniPath"]);
-            if (!string.IsNullOrWhiteSpace(cfg["Firebird:DatabaseLoc"]))
-                fbSettings.DatabaseLoc = cfg["Firebird:DatabaseLoc"]!;
-            if (!string.IsNullOrWhiteSpace(cfg["Firebird:ComputerName"]))
-                fbSettings.ComputerName = cfg["Firebird:ComputerName"]!;
-            if (int.TryParse(cfg["Firebird:Port"], out var cfgPort))
-                fbSettings.Port = cfgPort;
-            return fbSettings;
+            var ovStore = sp.GetRequiredService<DbOverrideStore>();
+            return ovStore.ResolveEffectiveSettings(cfg);
         });
         builder.Services.AddSingleton<IFirebirdDbFactory, FirebirdDbFactory>();
         builder.Services.AddSingleton<MasterCatalogService>();
@@ -72,9 +74,24 @@ public partial class Program
         builder.Services.AddHostedService(sp => sp.GetRequiredService<CloudflareTunnelService>());
         builder.Services.AddSingleton<ApiSelfUpdaterService>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ApiSelfUpdaterService>());
-        builder.Services.AddSingleton<ExtendedSettingsStore>();
+        builder.Services.AddSingleton(sp =>
+        {
+            var cfg = sp.GetRequiredService<IConfiguration>();
+            var fb = sp.GetRequiredService<FirebirdSettings>();
+            var ovStore = sp.GetRequiredService<DbOverrideStore>();
+            var iniPath = cfg["Firebird:SettingIniPath"]
+                ?? ovStore.Load()?.SettingIniPath
+                ?? fb.ResolvedSettingIniPath;
+            return new ExtendedSettingsStore(
+                customPath: null,
+                settingIniPath: iniPath,
+                syncWithSettingIni: true);
+        });
+        builder.Services.AddSingleton<IExtendedSettingsProvider>(sp => sp.GetRequiredService<ExtendedSettingsStore>());
         builder.Services.AddSingleton<CompanyProfileService>();
         builder.Services.AddSingleton<AiConfigService>();
+        builder.Services.AddScoped<AiAnalystReadOnlyTools>();
+        builder.Services.AddScoped<AiAnalystOrchestratorService>();
         builder.Services.AddHttpClient();
         builder.Services.AddScoped<AuthService>();
         builder.Services.AddScoped<PricingPromoService>();
@@ -179,10 +196,11 @@ public partial class Program
         {
             app.StartAsync().GetAwaiter().GetResult();
             var dbFactory = app.Services.GetRequiredService<IFirebirdDbFactory>();
+            var dbOverrideStore = app.Services.GetRequiredService<DbOverrideStore>();
             var updater = app.Services.GetRequiredService<ApiSelfUpdaterService>();
             var tunnel = app.Services.GetRequiredService<CloudflareTunnelService>();
             ApplicationConfiguration.Initialize();
-            Application.Run(new TrayApplicationContext(apiSettings.Port, dbFactory, () => app.StopAsync(), () => updater.CheckAndApplyIfAvailableAsync(), tunnel));
+            Application.Run(new TrayApplicationContext(apiSettings.Port, dbFactory, () => app.StopAsync(), () => updater.CheckAndApplyIfAvailableAsync(), tunnel, isServiceMonitor: false, dbOverrideStore: dbOverrideStore, config: app.Configuration));
         }
         else
         {

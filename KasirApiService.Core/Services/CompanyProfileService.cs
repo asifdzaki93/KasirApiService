@@ -34,20 +34,22 @@ public sealed class CompanyProfileService
         if (!string.IsNullOrWhiteSpace(configured) && Directory.Exists(configured))
             return configured;
 
+        var exeDir = KasirApiService.Core.Config.SettingIniReader.GetExecutableDirectory();
+        var installRoot = !string.IsNullOrWhiteSpace(_db.Settings.ResolvedInstallRoot)
+            ? _db.Settings.ResolvedInstallRoot
+            : exeDir;
+
         string[] candidates =
         [
+            Path.Combine(installRoot, "_image"),
+            Path.Combine(exeDir, "_image"),
             Path.Combine(AppContext.BaseDirectory, "_image"),
-            Path.Combine(Directory.GetCurrentDirectory(), "_image"),
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "_image"))
+            Path.GetFullPath(Path.Combine(exeDir, "..", "_image"))
         ];
-        foreach (var c in candidates)
+        foreach (var c in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
             if (Directory.Exists(c)) return c;
 
-        var fallback = !string.IsNullOrWhiteSpace(configured)
-            ? configured
-            : Path.Combine(AppContext.BaseDirectory, "_image");
-        Directory.CreateDirectory(fallback);
-        return fallback;
+        return KasirApiService.Core.Config.SettingIniReader.ResolveWritableDirectory(configured, installRoot, "_image");
     }
 
     public async Task<CompanyProfileDto> LoadCompanyProfileAsync(FbConnection? existingConn = null)

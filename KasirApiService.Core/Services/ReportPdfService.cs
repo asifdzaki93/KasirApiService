@@ -44,10 +44,11 @@ public sealed class ReportPdfService
         var company = await LoadCompanyProfileAsync(conn);
 
         // Single-pass lookup tables (hindari LEFT JOIN BARANG pada Firebird 2.5 composite PK)
-        var itemMap = new Dictionary<string, (string Nama, string Barcode, string Barcode2, string DivKode, string KelKode)>(StringComparer.OrdinalIgnoreCase);
+        var itemMap = new Dictionary<string, (string Nama, string Satuan, string Barcode, string Barcode2, string DivKode, string KelKode)>(StringComparer.OrdinalIgnoreCase);
         foreach (var b in await conn.QueryAsync<dynamic>("""
             SELECT TRIM(KODE_BARANG) AS KODE,
                    TRIM(NAMA_BARANG) AS NAMA,
+                   TRIM(COALESCE(SATUAN, 'PCS')) AS SATUAN,
                    TRIM(BARCODE) AS BARCODE,
                    TRIM(BARCODE2) AS BARCODE2,
                    TRIM(DIVISI) AS DIVISI,
@@ -57,8 +58,11 @@ public sealed class ReportPdfService
         {
             string k = Convert.ToString(b.KODE)?.Trim() ?? string.Empty;
             if (string.IsNullOrEmpty(k)) continue;
+            string sat = Convert.ToString(b.SATUAN)?.Trim() ?? "PCS";
+            if (string.IsNullOrEmpty(sat)) sat = "PCS";
             itemMap[k] = (
                 Convert.ToString(b.NAMA)?.Trim() ?? k,
+                sat,
                 Convert.ToString(b.BARCODE)?.Trim() ?? string.Empty,
                 Convert.ToString(b.BARCODE2)?.Trim() ?? string.Empty,
                 Convert.ToString(b.DIVISI)?.Trim() ?? string.Empty,
@@ -79,10 +83,11 @@ public sealed class ReportPdfService
             if (!string.IsNullOrEmpty(k)) kelMap[k] = Convert.ToString(g.NAMA)?.Trim() ?? k;
         }
 
-        var headerMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var headerMap = new Dictionary<string, (string Pelanggan, string CaraBayar)>(StringComparer.OrdinalIgnoreCase);
         foreach (var h in await conn.QueryAsync<dynamic>("""
             SELECT TRIM(NOTRANS) AS NOTRANS,
-                   TRIM(NAMA_PELANGGAN) AS PELANGGAN
+                   TRIM(NAMA_PELANGGAN) AS PELANGGAN,
+                   TRIM(COALESCE(CARA_BAYAR, 'Tunai')) AS CARA_BAYAR
             FROM TRANS_JUAL
             WHERE TGL_TRANS >= @From AND TGL_TRANS < @ToNext
             """, new { From = dFrom, ToNext = dToNext }))
@@ -90,7 +95,8 @@ public sealed class ReportPdfService
             string no = Convert.ToString(h.NOTRANS)?.Trim() ?? string.Empty;
             if (string.IsNullOrEmpty(no)) continue;
             string pel = Convert.ToString(h.PELANGGAN)?.Trim() ?? string.Empty;
-            headerMap[no] = string.IsNullOrWhiteSpace(pel) ? "Tunai" : pel;
+            string bayar = Convert.ToString(h.CARA_BAYAR)?.Trim() ?? "Tunai";
+            headerMap[no] = (string.IsNullOrWhiteSpace(pel) ? "Tunai" : pel, string.IsNullOrWhiteSpace(bayar) ? "Tunai" : bayar);
         }
 
         var details = await conn.QueryAsync<dynamic>("""
@@ -131,8 +137,11 @@ public sealed class ReportPdfService
                 if (!match) continue;
             }
 
-            string pelanggan = headerMap.TryGetValue(noInv, out var p) ? p : "Tunai";
+            var hdr = headerMap.TryGetValue(noInv, out var hInfo) ? hInfo : ("Tunai", "Tunai");
+            string pelanggan = hdr.Item1;
+            string caraBayar = hdr.Item2;
             string namaBarang = hasItem ? bm.Nama : kode;
+            string satuan = hasItem ? bm.Satuan : "PCS";
 
             if (qFilter is not null)
             {
@@ -167,7 +176,11 @@ public sealed class ReportPdfService
                 Qty: qty,
                 HargaSatuan: harga,
                 Diskon: diskon,
-                Subtotal: subtotal));
+                Subtotal: subtotal,
+                KodeBarang: kode,
+                NamaBarang: namaBarang,
+                Satuan: satuan,
+                CaraBayar: caraBayar));
         }
 
         int totalTx = distinctInvoices.Count;
@@ -198,6 +211,155 @@ public sealed class ReportPdfService
 
         var bytes = new SalesReportDocument(dto).GeneratePdf();
         var fileName = $"rincian_penjualan_{dFrom:yyyyMMdd}_{dTo:yyyyMMdd}.pdf";
+        return (bytes, fileName);
+    }
+
+    public async Task<(byte[] Bytes, string FileName)> BuildPurchasingDetailPdfAsync(
+        DateTime? from,
+        DateTime? to,
+        string? subMode,
+        string? q,
+        string printedBy)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var dTo = (to ?? DateTime.Today).Date;
+        var dFrom = (from ?? dTo.AddDays(-29)).Date;
+        if (dTo < dFrom) (dFrom, dTo) = (dTo, dFrom);
+        var dToNext = dTo.AddDays(1);
+        var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        bool wantReturns = string.Equals(subMode, "returns", StringComparison.OrdinalIgnoreCase);
+
+        var company = await LoadCompanyProfileAsync(conn);
+
+        var itemMap = new Dictionary<string, (string Nama, string Satuan, string KelKode)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_BARANG) AS KODE, TRIM(NAMA_BARANG) AS NAMA, TRIM(COALESCE(SATUAN, 'PCS')) AS SATUAN, TRIM(KELOMPOK) AS KELOMPOK FROM BARANG"))
+        {
+            string k = Convert.ToString(b.KODE)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(k))
+                itemMap[k] = (Convert.ToString(b.NAMA)?.Trim() ?? k, Convert.ToString(b.SATUAN)?.Trim() ?? "PCS", Convert.ToString(b.KELOMPOK)?.Trim() ?? string.Empty);
+        }
+
+        var kelMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var g in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_KELOMPOK) AS KODE, TRIM(NAMA_KELOMPOK) AS NAMA FROM KELOMPOK"))
+        {
+            string k = Convert.ToString(g.KODE)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(k)) kelMap[k] = Convert.ToString(g.NAMA)?.Trim() ?? k;
+        }
+
+        var supMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var s in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_PEMASOK) AS KODE, TRIM(NAMA_PEMASOK) AS NAMA FROM PEMASOK"))
+        {
+            string k = Convert.ToString(s.KODE)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(k)) supMap[k] = Convert.ToString(s.NAMA)?.Trim() ?? k;
+        }
+
+        var headers = (await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(NOTRANS) AS NOTRANS,
+                   TRIM(COALESCE(NOREF, '')) AS NOREF,
+                   TRIM(COALESCE(KODE, '')) AS KODE_TRX,
+                   TGL_TRANS,
+                   TRIM(COALESCE(KODE_PEMASOK, '')) AS KODE_PEMASOK,
+                   TRIM(COALESCE(NAMA_PEMASOK, '')) AS NAMA_PEMASOK,
+                   TRIM(COALESCE(CARA_BAYAR, 'Tunai')) AS CARA_BAYAR
+            FROM TRANS_BELI
+            WHERE TGL_TRANS >= @From AND TGL_TRANS < @ToNext
+            ORDER BY TGL_TRANS DESC, NOTRANS DESC
+            """, new { From = dFrom, ToNext = dToNext })).ToList();
+
+        var items = new List<SalesItemDto>();
+        var distinctTx = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        decimal totalDiskon = 0m, totalNet = 0m;
+
+        foreach (var h in headers)
+        {
+            string nt = Convert.ToString(h.NOTRANS)?.Trim() ?? string.Empty;
+            string noref = Convert.ToString(h.NOREF)?.Trim() ?? string.Empty;
+            string kt = Convert.ToString(h.KODE_TRX)?.Trim().ToUpperInvariant() ?? string.Empty;
+            bool isRet = kt == "PR" || nt.StartsWith("PR", StringComparison.OrdinalIgnoreCase) || nt.StartsWith("RB", StringComparison.OrdinalIgnoreCase) || !string.IsNullOrEmpty(noref);
+            if (wantReturns != isRet) continue;
+
+            string kdSup = Convert.ToString(h.KODE_PEMASOK)?.Trim() ?? string.Empty;
+            string nmSup = Convert.ToString(h.NAMA_PEMASOK)?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(nmSup) && !string.IsNullOrEmpty(kdSup) && supMap.TryGetValue(kdSup, out var mappedSup))
+                nmSup = mappedSup;
+            if (string.IsNullOrEmpty(nmSup)) nmSup = string.IsNullOrEmpty(kdSup) ? "Pemasok Umum" : kdSup;
+            string pay = Convert.ToString(h.CARA_BAYAR)?.Trim() ?? "Tunai";
+            DateTime tgl = h.TGL_TRANS is DateTime dtv ? dtv.Date : dFrom;
+
+            var detRows = await conn.QueryAsync<dynamic>("SELECT * FROM TRANS_BELI_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN", new { N = nt });
+            foreach (var raw in detRows)
+            {
+                var d = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in (IDictionary<string, object?>)raw) d[kv.Key] = kv.Value;
+
+                string GetS(string k, string fb = "") => d.TryGetValue(k, out var v) && v is not null && v is not DBNull ? (Convert.ToString(v)?.Trim() ?? fb) : fb;
+                decimal GetD(string k) => d.TryGetValue(k, out var v) && v is not null && v is not DBNull ? Convert.ToDecimal(v) : 0m;
+
+                string kode = GetS("KODE_BARANG");
+                bool hasItem = itemMap.TryGetValue(kode, out var bm);
+                string nama = GetS("NAMA_BARANG");
+                if (string.IsNullOrEmpty(nama)) nama = hasItem ? bm.Nama : kode;
+                string sat = GetS("SATUAN");
+                if (string.IsNullOrEmpty(sat)) sat = hasItem ? bm.Satuan : "PCS";
+                string kategori = hasItem && !string.IsNullOrEmpty(bm.KelKode) && kelMap.TryGetValue(bm.KelKode, out var kn) ? kn : "Umum";
+
+                if (qFilter is not null &&
+                    !nt.Contains(qFilter, StringComparison.OrdinalIgnoreCase) &&
+                    !nmSup.Contains(qFilter, StringComparison.OrdinalIgnoreCase) &&
+                    !kode.Contains(qFilter, StringComparison.OrdinalIgnoreCase) &&
+                    !nama.Contains(qFilter, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                decimal qty = GetD("QTY");
+                decimal hrg = GetD("HRG_BELI");
+                decimal disc = GetD("DISKON");
+                if (disc == 0m) disc = GetD("POTONGAN");
+                decimal sub = GetD("SUBTOTAL");
+                if (sub == 0m) sub = (qty * hrg) - disc;
+                if (isRet) { qty = -Math.Abs(qty); sub = -Math.Abs(sub); }
+
+                distinctTx.Add(nt);
+                totalDiskon += disc;
+                totalNet += sub;
+
+                items.Add(new SalesItemDto(
+                    Tanggal: tgl,
+                    NoInvoice: nt,
+                    NamaPelanggan: nmSup,
+                    Kategori: kategori,
+                    Qty: qty,
+                    HargaSatuan: hrg,
+                    Diskon: disc,
+                    Subtotal: sub,
+                    KodeBarang: kode,
+                    NamaBarang: nama,
+                    Satuan: sat,
+                    CaraBayar: pay));
+            }
+        }
+
+        int totalTx = distinctTx.Count;
+        decimal avgTx = totalTx > 0 ? Math.Round(totalNet / totalTx, 0) : 0m;
+        var title = wantReturns ? "Laporan Retur Pembelian" : "Laporan Rincian Pembelian";
+
+        var dto = new SalesReportDto(
+            Company: company,
+            JudulLaporan: title,
+            StartDate: dFrom,
+            EndDate: dTo,
+            ScopeLabel: qFilter is null ? "Semua Pemasok" : $"Cari: \"{qFilter}\"",
+            DicetakOleh: printedBy,
+            WaktuCetak: DateTime.Now,
+            TotalTransaksi: totalTx,
+            TotalDiskon: totalDiskon,
+            TotalPenjualanBersih: totalNet,
+            RataRataTransaksi: avgTx,
+            Items: items);
+
+        var bytes = new SalesReportDocument(dto).GeneratePdf();
+        var fileName = $"{(wantReturns ? "retur_pembelian" : "rincian_pembelian")}_{dFrom:yyyyMMdd}_{dTo:yyyyMMdd}.pdf";
         return (bytes, fileName);
     }
 
@@ -779,6 +941,74 @@ public sealed class ReportPdfService
                     Rp(Dec(r, "HAK_PEMASOK"))
                 ]).ToList();
                 return (cols, rows, ["TOTAL", $"{Num(src.Count)} SKU", "-", Qty(src.Sum(r => Dec(r, "STOK_AKHIR"))), Qty(src.Sum(r => Dec(r, "QTY_TERJUAL"))), Rp(src.Sum(r => Dec(r, "HAK_PEMASOK")))]);
+            }
+
+            case "purchasing-summary":
+            {
+                bool isBySup = src.Count > 0 && src[0].ContainsKey("TOTAL_BELANJA");
+                if (isBySup)
+                {
+                    var cols = new List<ReportPdfColumnDto>
+                    {
+                        new("Pemasok", 1.8f, PdfCellAlign.Left),
+                        new("Transaksi", 56, PdfCellAlign.Right, true),
+                        new("Total Belanja", 1.1f, PdfCellAlign.Right),
+                        new("Sisa Hutang", 1.0f, PdfCellAlign.Right),
+                        new("Porsi", 48, PdfCellAlign.Right, true)
+                    };
+                    var rows = src.Select(r => (IReadOnlyList<string>)
+                    [
+                        Str(r, "NAMA_PEMASOK"),
+                        Num(Int(r, "JML_TRANS")),
+                        Rp(Dec(r, "TOTAL_BELANJA")),
+                        Rp(Dec(r, "TOTAL_HUTANG")),
+                        Pct(Dec(r, "PORSI_PERSEN"))
+                    ]).ToList();
+                    return (cols, rows, ["TOTAL", Num(src.Sum(r => Int(r, "JML_TRANS"))), Rp(src.Sum(r => Dec(r, "TOTAL_BELANJA"))), Rp(src.Sum(r => Dec(r, "TOTAL_HUTANG"))), "100,0%"]);
+                }
+
+                var txCols = new List<ReportPdfColumnDto>
+                {
+                    new("No. Trans", 78, PdfCellAlign.Center, true),
+                    new("Tanggal", 58, PdfCellAlign.Center, true),
+                    new("Pemasok", 1.5f, PdfCellAlign.Left),
+                    new("Item", 36, PdfCellAlign.Right, true),
+                    new("Total", 78, PdfCellAlign.Right, true),
+                    new("Status", 48, PdfCellAlign.Center, true)
+                };
+                var txRows = src.Select(r => (IReadOnlyList<string>)
+                [
+                    Str(r, "NOTRANS"),
+                    Str(r, "TGL_TRANS"),
+                    Str(r, "NAMA_PEMASOK"),
+                    Num(Int(r, "JML_ITEM")),
+                    Rp(Dec(r, "TOTAL_TRANS")),
+                    Str(r, "STATUS")
+                ]).ToList();
+                return (txCols, txRows, ["TOTAL", $"{Num(src.Count)} trx", "-", Num(src.Sum(r => Int(r, "JML_ITEM"))), Rp(src.Sum(r => Dec(r, "TOTAL_TRANS"))), "-"]);
+            }
+
+            case "sales-detail":
+            {
+                var cols = new List<ReportPdfColumnDto>
+                {
+                    new("No. Trans", 78, PdfCellAlign.Center, true),
+                    new("Tanggal", 70, PdfCellAlign.Center, true),
+                    new("Pelanggan", 1.3f, PdfCellAlign.Left),
+                    new("Bayar", 52, PdfCellAlign.Center, true),
+                    new("Item", 34, PdfCellAlign.Right, true),
+                    new("Total", 76, PdfCellAlign.Right, true)
+                };
+                var rows = src.Select(r => (IReadOnlyList<string>)
+                [
+                    Str(r, "NOTRANS"),
+                    Str(r, "TGL_TRANS"),
+                    Str(r, "NAMA_PELANGGAN"),
+                    Str(r, "CARA_BAYAR"),
+                    Num(Int(r, "JML_ITEM")),
+                    Rp(Dec(r, "TOTAL_TRANS"))
+                ]).ToList();
+                return (cols, rows, ["TOTAL", $"{Num(src.Count)} trx", "-", "-", Num(src.Sum(r => Int(r, "JML_ITEM"))), Rp(src.Sum(r => Dec(r, "TOTAL_TRANS")))]);
             }
 
             default:

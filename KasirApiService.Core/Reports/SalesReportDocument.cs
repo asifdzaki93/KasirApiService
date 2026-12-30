@@ -20,7 +20,7 @@ public sealed class SalesReportDocument : IDocument
     {
         Title = Model.JudulLaporan,
         Author = Model.Company.Name,
-        Subject = $"Laporan Penjualan {PdfDocumentStyles.FormatDateLong(Model.StartDate)} - {PdfDocumentStyles.FormatDateLong(Model.EndDate)}",
+        Subject = $"{Model.JudulLaporan} {PdfDocumentStyles.FormatDateLong(Model.StartDate)} - {PdfDocumentStyles.FormatDateLong(Model.EndDate)}",
         Creator = "SIMPOS BackOffice (QuestPDF)"
     };
 
@@ -30,26 +30,27 @@ public sealed class SalesReportDocument : IDocument
             ? $"Tanggal: {PdfDocumentStyles.FormatDateLong(Model.StartDate)}"
             : $"Periode: {PdfDocumentStyles.FormatDateLong(Model.StartDate)} – {PdfDocumentStyles.FormatDateLong(Model.EndDate)}";
 
+        bool isPurchase = Model.JudulLaporan.Contains("Pembelian", StringComparison.OrdinalIgnoreCase);
+
         container.Page(page =>
         {
             page.Size(PageSizes.A4);
             page.MarginHorizontal(24);
             page.MarginVertical(24);
             page.PageColor(PdfDocumentStyles.White);
-            page.DefaultTextStyle(x => x.FontFamily("Arial").FontSize(7.4f).FontColor(PdfDocumentStyles.TextDark));
+            page.DefaultTextStyle(x => x.FontFamily("Arial").FontSize(7.2f).FontColor(PdfDocumentStyles.TextDark));
 
             page.Header().Element(c =>
                 PdfDocumentStyles.ComposeHeader(c, Model.Company, Model.JudulLaporan, periode, Model.ScopeLabel));
 
             page.Content().Column(col =>
             {
-                // Ringkasan KPI hanya di halaman pertama sebelum tabel utama
                 var kpis = new[]
                 {
                     new ReportPdfKpiDto("Total Transaksi", $"{PdfDocumentStyles.FormatInt(Model.TotalTransaksi)} trx", $"{PdfDocumentStyles.FormatInt(Model.Items.Count)} baris item"),
                     new ReportPdfKpiDto("Total Diskon", PdfDocumentStyles.FormatRupiah(Model.TotalDiskon), "Akumulasi diskon baris"),
-                    new ReportPdfKpiDto("Total Penjualan Bersih", PdfDocumentStyles.FormatRupiah(Model.TotalPenjualanBersih), "Bersih setelah retur TR"),
-                    new ReportPdfKpiDto("Rata-rata Transaksi", PdfDocumentStyles.FormatRupiah(Model.RataRataTransaksi), "Nilai rata-rata per invoice")
+                    new ReportPdfKpiDto(isPurchase ? "Total Belanja Bersih" : "Total Penjualan Bersih", PdfDocumentStyles.FormatRupiah(Model.TotalPenjualanBersih), isPurchase ? "Nilai pembelian periode" : "Bersih setelah retur TR"),
+                    new ReportPdfKpiDto("Rata-rata Transaksi", PdfDocumentStyles.FormatRupiah(Model.RataRataTransaksi), "Nilai rata-rata per nota")
                 };
                 col.Item().Element(c => PdfDocumentStyles.ComposeKpiStrip(c, kpis));
 
@@ -64,10 +65,12 @@ public sealed class SalesReportDocument : IDocument
                     return;
                 }
 
-                col.Item().Element(ComposeTable);
+                col.Item().Element(ComposeMasterDetailTable);
 
                 col.Item().PaddingTop(8)
-                    .Text("Catatan: Nilai subtotal bertanda minus (−) menunjukkan baris retur penjualan (TR).")
+                    .Text(isPurchase
+                        ? "Catatan: Setiap blok biru menunjukkan nota induk pembelian, diikuti rincian barang di dalamnya."
+                        : "Catatan: Setiap blok biru menunjukkan nota induk transaksi; nilai subtotal bertanda minus (−) menunjukkan retur penjualan (TR).")
                     .FontSize(6.4f).Italic().FontColor(PdfDocumentStyles.TextMuted);
             });
 
@@ -76,32 +79,35 @@ public sealed class SalesReportDocument : IDocument
         });
     }
 
-    private void ComposeTable(IContainer container)
+    private void ComposeMasterDetailTable(IContainer container)
     {
         decimal grandQty = Model.Items.Sum(i => i.Qty);
         decimal grandDiskon = Model.Items.Sum(i => i.Diskon);
         decimal grandSubtotal = Model.Items.Sum(i => i.Subtotal);
 
+        // Kelompokkan per NoInvoice sambil menjaga urutan terbaru di atas
+        var groups = Model.Items
+            .GroupBy(i => i.NoInvoice, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         container.Table(table =>
         {
             table.ColumnsDefinition(columns =>
             {
-                columns.ConstantColumn(50);   // Tanggal
-                columns.ConstantColumn(70);   // No. Invoice
-                columns.RelativeColumn(1.2f); // Pelanggan
-                columns.RelativeColumn(1.0f); // Kategori
-                columns.ConstantColumn(34);   // Qty
-                columns.ConstantColumn(60);   // Harga Satuan
-                columns.ConstantColumn(54);   // Diskon
-                columns.ConstantColumn(66);   // Subtotal
+                columns.ConstantColumn(62);   // SKU / PLU
+                columns.RelativeColumn(2.1f); // Nama Barang
+                columns.RelativeColumn(0.95f);// Kategori
+                columns.ConstantColumn(48);   // Qty + Satuan
+                columns.ConstantColumn(58);   // Harga Satuan
+                columns.ConstantColumn(48);   // Diskon
+                columns.ConstantColumn(64);   // Subtotal
             });
 
-            // Header berulang otomatis di setiap halaman
+            // Header kolom berulang otomatis di setiap halaman
             table.Header(header =>
             {
-                AddHeaderCell(header.Cell(), "Tanggal", PdfCellAlign.Center);
-                AddHeaderCell(header.Cell(), "No. Invoice", PdfCellAlign.Center);
-                AddHeaderCell(header.Cell(), "Nama Pelanggan", PdfCellAlign.Left);
+                AddHeaderCell(header.Cell(), "SKU", PdfCellAlign.Left);
+                AddHeaderCell(header.Cell(), "Nama Barang", PdfCellAlign.Left);
                 AddHeaderCell(header.Cell(), "Kategori", PdfCellAlign.Left);
                 AddHeaderCell(header.Cell(), "Qty", PdfCellAlign.Right);
                 AddHeaderCell(header.Cell(), "Harga Satuan", PdfCellAlign.Right);
@@ -109,27 +115,75 @@ public sealed class SalesReportDocument : IDocument
                 AddHeaderCell(header.Cell(), "Subtotal", PdfCellAlign.Right);
             });
 
-            for (int i = 0; i < Model.Items.Count; i++)
+            foreach (var grp in groups)
             {
-                var item = Model.Items[i];
-                var bg = i % 2 == 1 ? PdfDocumentStyles.ZebraBg : PdfDocumentStyles.White;
+                var first = grp.First();
+                decimal txTotal = grp.Sum(x => x.Subtotal);
+                int txItems = grp.Count();
+                bool isReturn = txTotal < 0 ||
+                    first.NoInvoice.StartsWith("TR", StringComparison.OrdinalIgnoreCase) ||
+                    first.NoInvoice.StartsWith("PR", StringComparison.OrdinalIgnoreCase) ||
+                    first.NoInvoice.StartsWith("RB", StringComparison.OrdinalIgnoreCase);
 
-                AddDataCell(table.Cell(), bg, PdfDocumentStyles.FormatDate(item.Tanggal), PdfCellAlign.Center);
-                AddDataCell(table.Cell(), bg, item.NoInvoice, PdfCellAlign.Center);
-                AddDataCell(table.Cell(), bg, item.NamaPelanggan, PdfCellAlign.Left);
-                AddDataCell(table.Cell(), bg, item.Kategori, PdfCellAlign.Left);
-                AddDataCell(table.Cell(), bg, PdfDocumentStyles.FormatQty(item.Qty), PdfCellAlign.Right);
-                AddDataCell(table.Cell(), bg, PdfDocumentStyles.FormatRupiah(item.HargaSatuan), PdfCellAlign.Right);
-                AddDataCell(table.Cell(), bg, item.Diskon == 0 ? "-" : PdfDocumentStyles.FormatRupiah(item.Diskon), PdfCellAlign.Right);
-                AddDataCell(table.Cell(), bg, PdfDocumentStyles.FormatRupiah(item.Subtotal), PdfCellAlign.Right, bold: item.Subtotal < 0);
+                string parentBg = isReturn ? "#FDF2F2" : "#EEF4FB";
+                string parentBorder = isReturn ? "#E6B8B8" : "#B8CCE4";
+                string parentAccent = isReturn ? "#B42318" : PdfDocumentStyles.PrimaryColor;
+                string payLabel = string.IsNullOrWhiteSpace(first.CaraBayar) ? "Tunai" : first.CaraBayar;
+
+                // Baris Induk Transaksi
+                table.Cell().ColumnSpan(7).ShowEntire()
+                    .Background(parentBg)
+                    .BorderTop(0.9f).BorderColor(parentBorder)
+                    .BorderBottom(0.5f).BorderColor(parentBorder)
+                    .PaddingVertical(3.6f).PaddingHorizontal(6)
+                    .Row(row =>
+                    {
+                        row.RelativeItem().Text(t =>
+                        {
+                            t.Span(first.NoInvoice).FontSize(7.1f).Bold().FontColor(parentAccent);
+                            t.Span($"  ·  {PdfDocumentStyles.FormatDate(first.Tanggal)}").FontSize(6.7f).FontColor(PdfDocumentStyles.TextMuted);
+                            t.Span($"  ·  {first.NamaPelanggan}").FontSize(6.9f).SemiBold().FontColor(PdfDocumentStyles.TextDark);
+                            t.Span($"  [{payLabel}]").FontSize(6.3f).FontColor(PdfDocumentStyles.TextMuted);
+                            if (isReturn)
+                                t.Span("  RETUR").FontSize(6.0f).Bold().FontColor("#B42318");
+                        });
+
+                        row.AutoItem().AlignRight().Text(t =>
+                        {
+                            t.Span($"{txItems} item  ·  ").FontSize(6.5f).FontColor(PdfDocumentStyles.TextMuted);
+                            t.Span(PdfDocumentStyles.FormatRupiah(txTotal)).FontSize(7.0f).Bold().FontColor(parentAccent);
+                        });
+                    });
+
+                // Anak Tabel: Rincian Barang
+                int idx = 0;
+                foreach (var item in grp)
+                {
+                    var bg = idx % 2 == 1 ? "#FAFBFD" : PdfDocumentStyles.White;
+                    idx++;
+
+                    string skuText = string.IsNullOrWhiteSpace(item.KodeBarang) ? "-" : item.KodeBarang;
+                    string namaText = string.IsNullOrWhiteSpace(item.NamaBarang) ? skuText : item.NamaBarang;
+                    string qtyText = string.IsNullOrWhiteSpace(item.Satuan)
+                        ? PdfDocumentStyles.FormatQty(item.Qty)
+                        : $"{PdfDocumentStyles.FormatQty(item.Qty)} {item.Satuan}";
+
+                    AddChildCell(table.Cell(), bg, skuText, PdfCellAlign.Left, indentLeft: 10, muted: true);
+                    AddChildCell(table.Cell(), bg, namaText, PdfCellAlign.Left);
+                    AddChildCell(table.Cell(), bg, item.Kategori, PdfCellAlign.Left, muted: true);
+                    AddChildCell(table.Cell(), bg, qtyText, PdfCellAlign.Right);
+                    AddChildCell(table.Cell(), bg, PdfDocumentStyles.FormatRupiah(item.HargaSatuan), PdfCellAlign.Right);
+                    AddChildCell(table.Cell(), bg, item.Diskon == 0 ? "-" : PdfDocumentStyles.FormatRupiah(item.Diskon), PdfCellAlign.Right, muted: item.Diskon == 0);
+                    AddChildCell(table.Cell(), bg, PdfDocumentStyles.FormatRupiah(item.Subtotal), PdfCellAlign.Right, bold: item.Subtotal < 0);
+                }
             }
 
-            // Grand Total menonjol di akhir tabel
-            table.Cell().ColumnSpan(4).ShowEntire()
+            // Grand Total di akhir tabel
+            table.Cell().ColumnSpan(3).ShowEntire()
                 .Background(PdfDocumentStyles.TotalBg)
                 .BorderTop(1.2f).BorderColor(PdfDocumentStyles.PrimaryColor)
                 .BorderBottom(1f).BorderColor(PdfDocumentStyles.BorderColor)
-                .PaddingVertical(5).PaddingHorizontal(4)
+                .PaddingVertical(5).PaddingHorizontal(6)
                 .AlignRight()
                 .Text("GRAND TOTAL").FontSize(7.4f).Bold().FontColor(PdfDocumentStyles.PrimaryColor);
 
@@ -146,18 +200,29 @@ public sealed class SalesReportDocument : IDocument
             .Background(PdfDocumentStyles.PrimaryColor)
             .PaddingVertical(5).PaddingHorizontal(4);
         PdfDocumentStyles.AlignCell(styled, align)
-            .Text(text).FontSize(7f).Bold().FontColor(PdfDocumentStyles.White);
+            .Text(text).FontSize(6.9f).Bold().FontColor(PdfDocumentStyles.White);
     }
 
-    private static void AddDataCell(IContainer cell, string bg, string text, PdfCellAlign align, bool bold = false)
+    private static void AddChildCell(
+        IContainer cell,
+        string bg,
+        string text,
+        PdfCellAlign align,
+        float indentLeft = 4,
+        bool bold = false,
+        bool muted = false)
     {
         var styled = cell
             .ShowEntire()
             .Background(bg)
-            .BorderBottom(0.4f).BorderColor(PdfDocumentStyles.BorderLight)
-            .PaddingVertical(3.2f).PaddingHorizontal(4);
+            .BorderBottom(0.35f).BorderColor(PdfDocumentStyles.BorderLight)
+            .PaddingVertical(2.6f)
+            .PaddingLeft(indentLeft)
+            .PaddingRight(4);
         var txt = PdfDocumentStyles.AlignCell(styled, align)
-            .Text(text).FontSize(6.9f).FontColor(PdfDocumentStyles.TextDark);
+            .Text(text)
+            .FontSize(6.6f)
+            .FontColor(muted ? PdfDocumentStyles.TextMuted : PdfDocumentStyles.TextDark);
         if (bold) txt.SemiBold();
     }
 
@@ -169,7 +234,6 @@ public sealed class SalesReportDocument : IDocument
             .BorderBottom(1f).BorderColor(PdfDocumentStyles.BorderColor)
             .PaddingVertical(5).PaddingHorizontal(4)
             .AlignRight()
-            .Text(text).FontSize(7.1f).Bold().FontColor(PdfDocumentStyles.PrimaryColor);
+            .Text(text).FontSize(7.0f).Bold().FontColor(PdfDocumentStyles.PrimaryColor);
     }
 }
-

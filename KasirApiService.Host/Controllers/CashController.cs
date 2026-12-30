@@ -40,7 +40,8 @@ public sealed class CashController : ControllerBase
 
         var notrans = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            var prefik = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_PETTY) FROM SETING", transaction: tx) ?? "PC";
+            var prefikRaw1 = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_PETTY) FROM SETING", transaction: tx);
+            var prefik = string.IsNullOrWhiteSpace(prefikRaw1) ? "PC" : prefikRaw1.Trim();
             var tid = await conn.ExecuteScalarAsync<long>("SELECT GEN_ID(GEN_PETTY_CASH_ID, 1) FROM RDB$DATABASE", transaction: tx);
             var no = $"{prefik}{DateTime.Now:yyMMdd}{tid:D6}";
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
@@ -69,7 +70,8 @@ public sealed class CashController : ControllerBase
 
         await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            var prefik = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_PETTY) FROM SETING", transaction: tx) ?? "PC";
+            var prefikRaw2 = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(PREFIK_PETTY) FROM SETING", transaction: tx);
+            var prefik = string.IsNullOrWhiteSpace(prefikRaw2) ? "PC" : prefikRaw2.Trim();
             var periode = await conn.ExecuteScalarAsync<string?>("SELECT FIRST 1 TRIM(KODE_PERIODE) FROM PERIODE WHERE AKTIF = 1", transaction: tx) ?? DateTime.Now.ToString("yyyyMM");
             var noOut = $"{prefik}M1{DateTime.Now:yyMMddHHmmss}";
             var noIn = $"{prefik}M2{DateTime.Now:yyMMddHHmmss}";

@@ -3353,4 +3353,408 @@ public sealed class ReportService
         };
         return new ReportDataset(rows, meta);
     }
+
+    public async Task<ReportDataset> GetProfitLossMonthlyReportAsync(
+        DateTime? from = null,
+        DateTime? to = null,
+        string? divisi = null,
+        string? kelompok = null)
+    {
+        var daily = await GetProfitLossReportAsync(from, to, divisi, kelompok);
+        var groups = new SortedDictionary<string, (int Tx, int Ret, decimal Omzet, decimal Hpp, decimal Laba)>(StringComparer.Ordinal);
+        foreach (var r in daily.Rows)
+        {
+            string tgl = r.TryGetValue("TGL_TRANS", out var t) ? Convert.ToString(t) ?? "" : "";
+            string monthKey = tgl.Length >= 7 ? tgl[..7] : "Lainnya";
+            groups.TryGetValue(monthKey, out var cur);
+            int tx = r.TryGetValue("JML_TRANSAKSI", out var txv) && txv is not null ? Convert.ToInt32(txv) : 0;
+            int ret = r.TryGetValue("JML_RETUR", out var rtv) && rtv is not null ? Convert.ToInt32(rtv) : 0;
+            decimal omz = r.TryGetValue("OMZET_BERSIH", out var ov) && ov is not null ? Convert.ToDecimal(ov) : 0m;
+            decimal hpp = r.TryGetValue("TOTAL_HPP", out var hv) && hv is not null ? Convert.ToDecimal(hv) : 0m;
+            decimal laba = r.TryGetValue("LABA_KOTOR", out var lv) && lv is not null ? Convert.ToDecimal(lv) : (omz - hpp);
+            groups[monthKey] = (cur.Tx + tx, cur.Ret + ret, cur.Omzet + omz, cur.Hpp + hpp, cur.Laba + laba);
+        }
+
+        var rows = new List<Dictionary<string, object?>>();
+        var chartPoints = new List<ReportChartPointDto>();
+        foreach (var kv in groups)
+        {
+            decimal margin = kv.Value.Omzet > 0 ? Math.Round(kv.Value.Laba / kv.Value.Omzet * 100m, 1) : 0m;
+            string label = DateTime.TryParseExact(kv.Key + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var mdt)
+                ? mdt.ToString("MMM yyyy", IdCulture)
+                : kv.Key;
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["TGL_TRANS"] = label,
+                ["MONTH_KEY"] = kv.Key,
+                ["JML_TRANSAKSI"] = kv.Value.Tx,
+                ["JML_RETUR"] = kv.Value.Ret,
+                ["MARGIN_PERSEN"] = margin,
+                ["OMZET_BERSIH"] = kv.Value.Omzet,
+                ["TOTAL_HPP"] = kv.Value.Hpp,
+                ["LABA_KOTOR"] = kv.Value.Laba
+            });
+            chartPoints.Add(new ReportChartPointDto(label, kv.Value.Omzet, kv.Value.Laba));
+        }
+
+        var dm = daily.Meta;
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Laba / Rugi Bulanan",
+            Subtitle = dm.Subtitle,
+            Kpi1Title = dm.Kpi1Title,
+            Kpi1Value = dm.Kpi1Value,
+            Kpi1Sub = dm.Kpi1Sub,
+            Kpi2Title = dm.Kpi2Title,
+            Kpi2Value = dm.Kpi2Value,
+            Kpi2Sub = dm.Kpi2Sub,
+            Kpi3Title = dm.Kpi3Title,
+            Kpi3Value = dm.Kpi3Value,
+            Kpi3Sub = dm.Kpi3Sub,
+            Kpi3Progress = dm.Kpi3Progress,
+            ShowKpi3Progress = dm.ShowKpi3Progress,
+            Kpi4Title = dm.Kpi4Title,
+            Kpi4Value = dm.Kpi4Value,
+            Kpi4Sub = dm.Kpi4Sub,
+            ChartTitle = "Tren Omzet & Laba Bulanan",
+            ChartSubtitle = dm.ChartSubtitle,
+            PrimarySeriesLabel = dm.PrimarySeriesLabel,
+            SecondarySeriesLabel = dm.SecondarySeriesLabel,
+            ShowLineSeries = dm.ShowLineSeries,
+            IsCurrencyChart = true,
+            ChartPoints = chartPoints,
+            BreakdownTitle = dm.BreakdownTitle,
+            Breakdowns = dm.Breakdowns,
+            CategoryPieTitle = dm.CategoryPieTitle,
+            CategoryPie = dm.CategoryPie,
+            Footnote = dm.Footnote
+        };
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<ReportDataset> GetSalesTransactionsDatasetAsync(
+        DateTime? from = null,
+        DateTime? to = null,
+        string? q = null)
+    {
+        var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 6);
+        var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim().ToUpperInvariant();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var itemCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(NOTRANS) AS NOTRANS, COUNT(*) AS CNT
+            FROM TRANS_JUAL_DETIL
+            WHERE TGL_JUAL >= @From AND TGL_JUAL < @ToNext
+            GROUP BY 1
+            """, new { From = dFrom, ToNext = dToNext }))
+        {
+            string nt = Convert.ToString(c.NOTRANS)?.Trim() ?? "";
+            if (!string.IsNullOrEmpty(nt)) itemCounts[nt] = Convert.ToInt32(c.CNT);
+        }
+
+        var custMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_PELANGGAN) AS KODE, TRIM(NAMA_PELANGGAN) AS NAMA FROM PELANGGAN"))
+        {
+            string k = Convert.ToString(p.KODE)?.Trim() ?? "";
+            if (!string.IsNullOrEmpty(k)) custMap[k] = Convert.ToString(p.NAMA)?.Trim() ?? k;
+        }
+
+        var sql = """
+            SELECT TRIM(j.NOTRANS) AS NOTRANS,
+                   j.TGL_TRANS,
+                   TRIM(COALESCE(j.KODE, 'TS')) AS KODE_TRX,
+                   TRIM(COALESCE(j.KODE_PELANGGAN, '')) AS KODE_PELANGGAN,
+                   TRIM(COALESCE(j.NAMA_PELANGGAN, '')) AS NAMA_PELANGGAN,
+                   TRIM(COALESCE(j.CARA_BAYAR, 'Tunai')) AS CARA_BAYAR,
+                   COALESCE(j.TOTAL_TRANS, 0) AS TOTAL_TRANS,
+                   COALESCE(j.POTONGAN, 0) AS POTONGAN
+            FROM TRANS_JUAL j
+            WHERE j.TGL_TRANS >= @From AND j.TGL_TRANS < @ToNext
+            ORDER BY j.TGL_TRANS DESC, j.NOTRANS DESC
+            """;
+        var raw = (await conn.QueryAsync<dynamic>(sql, new { From = dFrom, ToNext = dToNext })).ToList();
+
+        var rows = new List<Dictionary<string, object?>>();
+        var dailyMap = new SortedDictionary<DateTime, decimal>();
+        var payMap = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        decimal totalNet = 0m, totalRetur = 0m, totalDisc = 0m;
+        int trxCnt = 0, retCnt = 0;
+
+        foreach (var r in raw)
+        {
+            string nt = Convert.ToString(r.NOTRANS)?.Trim() ?? "";
+            string kt = Convert.ToString(r.KODE_TRX)?.Trim().ToUpperInvariant() ?? "TS";
+            bool isRet = kt == "TR" || nt.StartsWith("TR", StringComparison.OrdinalIgnoreCase);
+            string kdPel = Convert.ToString(r.KODE_PELANGGAN)?.Trim() ?? "";
+            string nmPel = Convert.ToString(r.NAMA_PELANGGAN)?.Trim() ?? "";
+            if (string.IsNullOrEmpty(nmPel) && !string.IsNullOrEmpty(kdPel) && custMap.TryGetValue(kdPel, out var mappedPel))
+                nmPel = mappedPel;
+            if (string.IsNullOrEmpty(nmPel)) nmPel = "Umum (Tunai)";
+
+            string pay = Convert.ToString(r.CARA_BAYAR)?.Trim() ?? "Tunai";
+            if (string.IsNullOrEmpty(pay)) pay = "Tunai";
+
+            if (qFilter is not null &&
+                !nt.ToUpperInvariant().Contains(qFilter) &&
+                !nmPel.ToUpperInvariant().Contains(qFilter) &&
+                !pay.ToUpperInvariant().Contains(qFilter))
+                continue;
+
+            decimal tot = Convert.ToDecimal(r.TOTAL_TRANS);
+            decimal disc = Convert.ToDecimal(r.POTONGAN);
+            decimal net = isRet ? -Math.Abs(tot) : tot;
+            DateTime dt = r.TGL_TRANS is DateTime dtv ? dtv : dFrom;
+            itemCounts.TryGetValue(nt, out int cnt);
+
+            if (isRet) { retCnt++; totalRetur += Math.Abs(tot); }
+            else { trxCnt++; totalDisc += disc; }
+            totalNet += net;
+
+            dailyMap[dt.Date] = dailyMap.GetValueOrDefault(dt.Date) + net;
+            payMap[pay] = payMap.GetValueOrDefault(pay) + net;
+
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["NOTRANS"] = nt,
+                ["TGL_TRANS"] = dt.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture),
+                ["NAMA_PELANGGAN"] = nmPel,
+                ["CARA_BAYAR"] = pay,
+                ["JML_ITEM"] = cnt,
+                ["TOTAL_TRANS"] = net,
+                ["POTONGAN"] = disc,
+                ["STATUS"] = isRet ? "Retur" : "Penjualan"
+            });
+        }
+
+        decimal avg = trxCnt > 0 ? (totalNet + totalRetur) / trxCnt : 0m;
+        var chartPoints = dailyMap.Select(kv => new ReportChartPointDto(kv.Key.ToString("dd/MM"), kv.Value, 0m)).ToList();
+        decimal payAbsTotal = payMap.Values.Where(v => v > 0).Sum();
+        var breakdowns = payMap.OrderByDescending(kv => kv.Value).Take(6).Select(kv =>
+        {
+            decimal pct = payAbsTotal > 0 ? Math.Round(Math.Max(0m, kv.Value) / payAbsTotal * 100m, 1) : 0m;
+            return new ReportBreakdownDto(kv.Key, "Metode bayar", kv.Value, Rp(kv.Value), Pct(pct), (double)pct);
+        }).ToList();
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Detail Transaksi Penjualan",
+            Subtitle = $"Periode {FormatRange(dFrom, dTo)} · Klik panah baris untuk rincian barang",
+            Kpi1Title = "Penjualan Bersih",
+            Kpi1Value = Rp(totalNet),
+            Kpi1Sub = "Setelah dikurangi retur",
+            Kpi2Title = "Total Transaksi",
+            Kpi2Value = Num(trxCnt),
+            Kpi2Sub = $"{Num(retCnt)} retur tercatat",
+            Kpi3Title = "Rata-rata Nota",
+            Kpi3Value = Rp(avg),
+            Kpi3Sub = "Per transaksi jual",
+            Kpi4Title = "Total Diskon",
+            Kpi4Value = Rp(totalDisc),
+            Kpi4Sub = "Diskon faktur jual",
+            ChartTitle = "Tren Penjualan Bersih Harian",
+            PrimarySeriesLabel = "Omzet Bersih",
+            ShowLineSeries = false,
+            IsCurrencyChart = true,
+            ChartPoints = chartPoints,
+            BreakdownTitle = "Komposisi Cara Bayar",
+            Breakdowns = breakdowns
+        };
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<ReportDataset> GetPurchasingAnalyticsDatasetAsync(
+        DateTime? from = null,
+        DateTime? to = null,
+        string? subMode = "transactions",
+        string? supplier = null,
+        string? q = null)
+    {
+        var (dFrom, dTo, dToNext) = NormalizeRange(from, to, 29);
+        var mode = (subMode ?? "transactions").Trim().ToLowerInvariant();
+        var supFilter = string.IsNullOrWhiteSpace(supplier) ? null : supplier.Trim().ToUpperInvariant();
+        var qFilter = string.IsNullOrWhiteSpace(q) ? null : q.Trim().ToUpperInvariant();
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+
+        var supMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var s in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_PEMASOK) AS KODE, TRIM(NAMA_PEMASOK) AS NAMA FROM PEMASOK"))
+        {
+            string k = Convert.ToString(s.KODE)?.Trim() ?? "";
+            if (!string.IsNullOrEmpty(k)) supMap[k] = Convert.ToString(s.NAMA)?.Trim() ?? k;
+        }
+
+        var raw = (await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(b.NOTRANS) AS NOTRANS,
+                   TRIM(COALESCE(b.NOREF, '')) AS NOREF,
+                   b.TGL_TRANS,
+                   TRIM(COALESCE(b.KODE, '')) AS KODE_TRX,
+                   TRIM(COALESCE(b.KODE_PEMASOK, '')) AS KODE_PEMASOK,
+                   TRIM(COALESCE(b.NAMA_PEMASOK, '')) AS NAMA_PEMASOK,
+                   TRIM(COALESCE(b.CARA_BAYAR, 'Tunai')) AS CARA_BAYAR,
+                   COALESCE(b.STATUS_TERBAYAR, 1) AS STATUS_TERBAYAR,
+                   (SELECT COUNT(*) FROM TRANS_BELI_DETIL d WHERE d.NOTRANS = b.NOTRANS) AS JML_ITEM,
+                   CASE
+                       WHEN COALESCE(b.JML_BAYAR, 0) > 0 THEN COALESCE(b.JML_BAYAR, 0)
+                       ELSE COALESCE((
+                           SELECT SUM(COALESCE(d.SUBTOTAL, COALESCE(d.QTY, 0) * COALESCE(d.HRG_BELI, 0)))
+                           FROM TRANS_BELI_DETIL d
+                           WHERE d.NOTRANS = b.NOTRANS
+                       ), 0) - COALESCE(b.POTONGAN, 0) + COALESCE(b.BIAYA_LAIN, 0)
+                   END AS TOTAL_TRANS
+            FROM TRANS_BELI b
+            WHERE b.TGL_TRANS >= @From AND b.TGL_TRANS < @ToNext
+            ORDER BY b.TGL_TRANS DESC, b.NOTRANS DESC
+            """, new { From = dFrom, ToNext = dToNext })).ToList();
+
+        decimal totalBelanja = 0m, totalRetur = 0m, totalHutang = 0m;
+        int cntBeli = 0, cntRetur = 0;
+        var dailyMap = new SortedDictionary<DateTime, decimal>();
+        var bySup = new Dictionary<string, (string Nama, int Tx, decimal Total, decimal Hutang)>(StringComparer.OrdinalIgnoreCase);
+        var txRows = new List<Dictionary<string, object?>>();
+        var retRows = new List<Dictionary<string, object?>>();
+
+        foreach (var r in raw)
+        {
+            string nt = Convert.ToString(r.NOTRANS)?.Trim() ?? "";
+            string noref = Convert.ToString(r.NOREF)?.Trim() ?? "";
+            string kt = Convert.ToString(r.KODE_TRX)?.Trim().ToUpperInvariant() ?? "";
+            bool isRet = kt == "PR" || nt.StartsWith("PR", StringComparison.OrdinalIgnoreCase) || nt.StartsWith("RB", StringComparison.OrdinalIgnoreCase) || !string.IsNullOrEmpty(noref);
+
+            string kdSup = Convert.ToString(r.KODE_PEMASOK)?.Trim() ?? "";
+            string nmSup = Convert.ToString(r.NAMA_PEMASOK)?.Trim() ?? "";
+            if (string.IsNullOrEmpty(nmSup) && !string.IsNullOrEmpty(kdSup) && supMap.TryGetValue(kdSup, out var mapped))
+                nmSup = mapped;
+            if (string.IsNullOrEmpty(nmSup)) nmSup = string.IsNullOrEmpty(kdSup) ? "Pemasok Umum" : kdSup;
+
+            if (supFilter is not null && !kdSup.Equals(supFilter, StringComparison.OrdinalIgnoreCase)) continue;
+            if (qFilter is not null &&
+                !nt.ToUpperInvariant().Contains(qFilter) &&
+                !nmSup.ToUpperInvariant().Contains(qFilter) &&
+                !noref.ToUpperInvariant().Contains(qFilter))
+                continue;
+
+            decimal tot = Convert.ToDecimal(r.TOTAL_TRANS);
+            string pay = Convert.ToString(r.CARA_BAYAR)?.Trim() ?? "Tunai";
+            int statusTerbayar = Convert.ToInt32(r.STATUS_TERBAYAR);
+            decimal sisa = (!isRet && statusTerbayar == 0) ? tot : 0m;
+            DateTime dt = r.TGL_TRANS is DateTime dtv ? dtv : dFrom;
+            int cnt = Convert.ToInt32(r.JML_ITEM);
+
+            if (isRet)
+            {
+                cntRetur++;
+                totalRetur += Math.Abs(tot);
+                retRows.Add(new Dictionary<string, object?>
+                {
+                    ["NOTRANS"] = nt,
+                    ["NOREF"] = string.IsNullOrEmpty(noref) ? "-" : noref,
+                    ["TGL_TRANS"] = dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    ["NAMA_PEMASOK"] = nmSup,
+                    ["JML_ITEM"] = cnt,
+                    ["TOTAL_TRANS"] = tot,
+                    ["STATUS"] = "Retur"
+                });
+            }
+            else
+            {
+                cntBeli++;
+                totalBelanja += tot;
+                totalHutang += sisa;
+                dailyMap[dt.Date] = dailyMap.GetValueOrDefault(dt.Date) + tot;
+
+                string supKey = string.IsNullOrEmpty(kdSup) ? nmSup : kdSup;
+                bySup.TryGetValue(supKey, out var sc);
+                bySup[supKey] = (nmSup, sc.Tx + 1, sc.Total + tot, sc.Hutang + sisa);
+
+                txRows.Add(new Dictionary<string, object?>
+                {
+                    ["NOTRANS"] = nt,
+                    ["TGL_TRANS"] = dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    ["KODE_PEMASOK"] = kdSup,
+                    ["NAMA_PEMASOK"] = nmSup,
+                    ["CARA_BAYAR"] = pay,
+                    ["JML_ITEM"] = cnt,
+                    ["TOTAL_TRANS"] = tot,
+                    ["SISA_HUTANG"] = sisa,
+                    ["STATUS"] = sisa > 0 ? "Hutang" : "Lunas"
+                });
+            }
+        }
+
+        var supRows = bySup
+            .OrderByDescending(kv => kv.Value.Total)
+            .Select(kv => new Dictionary<string, object?>
+            {
+                ["KODE_PEMASOK"] = kv.Key,
+                ["NAMA_PEMASOK"] = kv.Value.Nama,
+                ["JML_TRANS"] = kv.Value.Tx,
+                ["TOTAL_BELANJA"] = kv.Value.Total,
+                ["TOTAL_HUTANG"] = kv.Value.Hutang,
+                ["PORSI_PERSEN"] = totalBelanja > 0 ? Math.Round(kv.Value.Total / totalBelanja * 100m, 1) : 0m
+            }).ToList();
+
+        var breakdowns = supRows.Take(6).Select(sr =>
+        {
+            decimal totVal = Convert.ToDecimal(sr["TOTAL_BELANJA"]);
+            decimal pct = Convert.ToDecimal(sr["PORSI_PERSEN"]);
+            return new ReportBreakdownDto(
+                Convert.ToString(sr["NAMA_PEMASOK"]) ?? "-",
+                $"{sr["JML_TRANS"]} transaksi",
+                totVal,
+                Rp(totVal),
+                Pct(pct),
+                (double)pct);
+        }).ToList();
+
+        var chartPoints = dailyMap.Select(kv => new ReportChartPointDto(kv.Key.ToString("dd/MM"), kv.Value, 0m)).ToList();
+
+        var resultRows = mode switch
+        {
+            "by-supplier" or "supplier" => supRows,
+            "returns" or "retur" => retRows,
+            _ => txRows
+        };
+
+        string title = mode switch
+        {
+            "by-supplier" or "supplier" => "Belanja per Pemasok",
+            "returns" or "retur" => "Laporan Retur Pembelian",
+            _ => "Transaksi Pembelian & Belanja"
+        };
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = resultRows.Count,
+            Displayed = resultRows.Count,
+            ReportTitle = title,
+            Subtitle = $"Periode {FormatRange(dFrom, dTo)} · {Num(bySup.Count)} pemasok",
+            Kpi1Title = "Total Belanja",
+            Kpi1Value = Rp(totalBelanja),
+            Kpi1Sub = $"{Num(cntBeli)} transaksi pembelian",
+            Kpi2Title = "Belanja Bersih",
+            Kpi2Value = Rp(totalBelanja - totalRetur),
+            Kpi2Sub = "Setelah dikurangi retur",
+            Kpi3Title = "Retur Pembelian",
+            Kpi3Value = Rp(totalRetur),
+            Kpi3Sub = $"{Num(cntRetur)} nota retur",
+            Kpi4Title = "Sisa Hutang Periode",
+            Kpi4Value = Rp(totalHutang),
+            Kpi4Sub = "Pembelian kredit belum lunas",
+            ChartTitle = "Tren Belanja Harian",
+            PrimarySeriesLabel = "Total Belanja",
+            ShowLineSeries = false,
+            IsCurrencyChart = true,
+            ChartPoints = chartPoints,
+            BreakdownTitle = "Top Pemasok",
+            Breakdowns = breakdowns
+        };
+        return new ReportDataset(resultRows, meta);
+    }
 }

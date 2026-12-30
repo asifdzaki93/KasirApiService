@@ -98,7 +98,8 @@ public sealed class AuthAppController : ControllerBase
     {
         var (connected, ver, err) = await _db.PingAsync();
         if (!connected)
-            return StatusCode(503, ApiResponse<object>.Fail($"Firebird disconnected: {err}"));
+            return StatusCode(503, ApiResponse<object>.Fail(
+                $"Firebird disconnected: {err} | DB={_db.Settings.DatabaseLoc} | Host={_db.Settings.ComputerName}:{_db.Settings.Port} | SettingIni={_db.Settings.ResolvedSettingIniPath ?? "(tidak ditemukan)"} | Source={_db.Settings.DatabaseResolutionSource}"));
 
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -113,6 +114,11 @@ public sealed class AuthAppController : ControllerBase
             PublicUrl = tunnel.PublicUrl,
             FirebirdVersion = ver,
             Database = _db.Settings.DatabaseLoc,
+            ComputerName = _db.Settings.ComputerName,
+            Port = _db.Settings.Port,
+            SettingIniPath = _db.Settings.ResolvedSettingIniPath ?? string.Empty,
+            InstallRoot = _db.Settings.ResolvedInstallRoot,
+            DatabaseSource = _db.Settings.DatabaseResolutionSource,
             ServerDate = serverDate
         }));
     }
@@ -136,13 +142,15 @@ public sealed class AuthAppController : ControllerBase
         if (seting is IDictionary<string, object> dict)
         {
             foreach (var (k, v) in dict)
-                merged[k] = v;
+                merged[k] = v is string s ? s.TrimEnd() : v;
         }
         foreach (var (k, v) in extStore.GetAll())
         {
             if (!merged.ContainsKey(k))
                 merged[k] = v;
         }
+        merged["_settingIniSynced"] = extStore.SettingIniSynced ? "1" : "0";
+        merged["_settingIniPath"] = extStore.SettingIniPath ?? string.Empty;
         return Ok(ApiResponse<object>.Ok(merged));
     }
 
