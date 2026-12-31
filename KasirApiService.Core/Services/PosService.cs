@@ -26,17 +26,53 @@ public sealed class PosService
         return fallback;
     }
 
-    public async Task<object> CreateSaleAsync(CreateSaleRequest req, string kodeKaryawan, string namaKaryawan)
+    public Task<object> CreateSaleAsync(
+        CreateSaleRequest req,
+        string kodeKaryawan,
+        string namaKaryawan,
+        bool callerIsPrivileged = false,
+        string? authorizedSupervisorId = null,
+        string? authorizedSupervisorName = null) =>
+        CreateSaleCoreAsync(req, kodeKaryawan, namaKaryawan, callerIsPrivileged, authorizedSupervisorId, authorizedSupervisorName);
+
+    private static async Task EnsureTransExtTableExistsAsync(FbConnection conn)
+    {
+        var exists = await conn.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'API_TRANS_JUAL_EXT'");
+        if (exists == 0)
+        {
+            await conn.ExecuteAsync("""
+                CREATE TABLE API_TRANS_JUAL_EXT (
+                    NOTRANS VARCHAR(30) NOT NULL PRIMARY KEY,
+                    PPN_PERSEN NUMERIC(15,2) DEFAULT 0,
+                    PPN_NOMINAL NUMERIC(15,2) DEFAULT 0,
+                    PEMBULATAN_NOMINAL NUMERIC(15,2) DEFAULT 0,
+                    BIAYA_LAIN_MURNI NUMERIC(15,2) DEFAULT 0
+                )
+                """);
+        }
+    }
+
+    private async Task<object> CreateSaleCoreAsync(
+        CreateSaleRequest req,
+        string kodeKaryawan,
+        string namaKaryawan,
+        bool callerIsPrivileged,
+        string? authorizedSupervisorId,
+        string? authorizedSupervisorName)
     {
         if (req.Items.Count == 0)
             throw new ArgumentException("Daftar item transaksi tidak boleh kosong.");
 
         // Resolve quotes before opening write transaction
-        var quotes = new List<(SaleItemRequest Req, ItemPriceQuote Quote)>();
+        var quotes = new List<(SaleItemRequest Req, ItemPriceQuote Quote, decimal OrigHarga, decimal OrigDiscPct, decimal OrigDiscNom)>();
         foreach (var item in req.Items)
         {
             var q = await _pricing.QuoteItemAsync(item.KodeBarang, item.Qty, req.KodePelanggan, item.SatuanJual)
                 ?? throw new KeyNotFoundException($"Barang '{item.KodeBarang}' tidak ditemukan.");
+            decimal origHarga = q.HargaSatuan;
+            decimal origDiscPct = q.DiskonPersen;
+            decimal origDiscNom = q.DiskonNominal;
             if (item.HargaJualOverride.HasValue && item.HargaJualOverride.Value > 0)
             {
                 q.HargaSatuan = item.HargaJualOverride.Value;
@@ -54,7 +90,15 @@ public sealed class PosService
                     : Math.Round(q.HargaSatuan * item.Qty * (item.DiskonPersen / 100m), 2);
                 q.Subtotal = Math.Max(0, (q.HargaSatuan * item.Qty) - q.DiskonNominal);
             }
-            quotes.Add((item, q));
+            quotes.Add((item, q, origHarga, origDiscPct, origDiscNom));
+        }
+
+        decimal configuredPpnPersen = Math.Max(0m, _extSettings?.GetDecimal("ppnPersen", 0m) ?? 0m);
+        if (configuredPpnPersen > 0m)
+        {
+            await using var prepConn = _db.CreateConnection();
+            await prepConn.OpenAsync();
+            await EnsureTransExtTableExistsAsync(prepConn);
         }
 
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
@@ -65,6 +109,8 @@ public sealed class PosService
                     TRIM(GUDANG_PENJUALAN) AS GUDANG_PENJUALAN,
                     COALESCE(NILAI_POIN, 0) AS NILAI_POIN,
                     COALESCE(IJIN_STOKMIN, 1) AS IJIN_STOKMIN,
+                    COALESCE(IJIN_USER_UPDATE_JUAL, 0) AS IJIN_USER_UPDATE_JUAL,
+                    COALESCE(IJIN_USER_UPDATE_DISKON, 0) AS IJIN_USER_UPDATE_DISKON,
                     COALESCE(PEMBULATAN, 0) AS PEMBULATAN,
                     COALESCE(MIN_BELI_VOUCHER, 0) AS MIN_BELI_VOUCHER,
                     COALESCE(POIN_DARI_TOTALJUAL, 0) AS POIN_DARI_TOTALJUAL,
@@ -80,23 +126,40 @@ public sealed class PosService
             string prefik = PickNonEmpty("TS", Convert.ToString(seting.PREFIK_JUAL));
             decimal nilaiSatuPoin = Convert.ToDecimal(seting.NILAI_POIN ?? 0m);
             int ijinStokMin = Convert.ToInt32(seting.IJIN_STOKMIN ?? 1);
+            int ijinUpdateJual = Convert.ToInt32(seting.IJIN_USER_UPDATE_JUAL ?? 0);
+            int ijinUpdateDiskon = Convert.ToInt32(seting.IJIN_USER_UPDATE_DISKON ?? 0);
             decimal pembulatan = Convert.ToDecimal(seting.PEMBULATAN ?? 0m);
             decimal minBeliVoucher = Convert.ToDecimal(seting.MIN_BELI_VOUCHER ?? 0m);
             string gudang = PickNonEmpty("GD01", req.KodeGudang, Convert.ToString(seting.GUDANG_PENJUALAN));
-            bool blockBelowCost = req.BlockBelowCost || (_extSettings?.GetBool("blockBelowCost") ?? false);
+            bool blockBelowCost = (_extSettings?.GetBool("blockBelowCost") ?? false) || req.BlockBelowCost;
+            bool hasSupervisorPrivilege = callerIsPrivileged || !string.IsNullOrWhiteSpace(authorizedSupervisorId);
+            string supervisorActor = !string.IsNullOrWhiteSpace(authorizedSupervisorId)
+                ? $"{authorizedSupervisorId} ({authorizedSupervisorName ?? authorizedSupervisorId})"
+                : $"{kodeKaryawan} ({namaKaryawan})";
 
             var kdPelClean = string.IsNullOrWhiteSpace(req.KodePelanggan) ? "Tunai" : req.KodePelanggan.Trim();
 
-            // Validasi stok & harga jual < harga beli (sesuai FrmTransPOS) + stok komponen BARANG_GABUNGAN
+            // Validasi stok, izin edit harga/diskon item, & stok komponen BARANG_GABUNGAN
             var bundleMap = new Dictionary<string, List<(string KodeKomponen, string NamaKomponen, decimal Jml)>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (item, q) in quotes)
+            foreach (var (item, q, origHarga, origDiscPct, origDiscNom) in quotes)
             {
+                if (!hasSupervisorPrivilege && ijinUpdateJual == 0
+                    && item.HargaJualOverride.HasValue && item.HargaJualOverride.Value > 0m
+                    && Math.Abs(item.HargaJualOverride.Value - origHarga) > 0.01m)
+                {
+                    throw new InvalidOperationException($"Kasir tidak diizinkan mengubah harga jual '{q.NamaBarang}'. Diperlukan otorisasi Supervisor.");
+                }
+
+                bool itemManualDisc = (item.DiskonNominal > 0m && Math.Abs(item.DiskonNominal - origDiscNom) > 0.01m)
+                    || (item.DiskonPersen > 0m && Math.Abs(item.DiskonPersen - origDiscPct) > 0.01m);
+                if (!hasSupervisorPrivilege && ijinUpdateDiskon == 0 && itemManualDisc)
+                {
+                    throw new InvalidOperationException($"Kasir tidak diizinkan memberi diskon manual pada '{q.NamaBarang}'. Diperlukan otorisasi Supervisor.");
+                }
+
                 decimal qtyDasar = item.Qty * Math.Max(1m, q.JmlKonversi);
-                decimal hrgJualDasar = q.JmlKonversi > 1m ? Math.Round(q.HargaSatuan / q.JmlKonversi, 2) : q.HargaSatuan;
                 if (ijinStokMin == 0 && q.StokAkhir < qtyDasar)
                     throw new InvalidOperationException($"Maaf Stok Barang '{q.NamaBarang}' tidak mencukupi. Stok tersedia: {q.StokAkhir:0.##}.");
-                if (blockBelowCost && hrgJualDasar < q.HargaBeli)
-                    throw new InvalidOperationException($"Harga jual '{q.NamaBarang}' ({hrgJualDasar:N0}) lebih rendah dari harga beli ({q.HargaBeli:N0}).");
 
                 var comps = (await conn.QueryAsync<dynamic>("""
                     SELECT TRIM(g.KODE_BARANG) AS KODE_KOMPONEN, TRIM(COALESCE(b.NAMA_BARANG, g.KODE_BARANG)) AS NAMA_KOMPONEN,
@@ -124,28 +187,66 @@ public sealed class PosService
 
             decimal subtotalItems = quotes.Sum(x => x.Quote.Subtotal);
             decimal effectiveDiskonPersen = req.DiskonPersen;
-            if (effectiveDiskonPersen <= 0m && req.NilaiVoucher <= 0m && subtotalItems > 0m)
+            CartTotalPromoResult? cartPromo = subtotalItems > 0m ? await _pricing.EvaluateCartTotalPromoAsync(subtotalItems) : null;
+            if (effectiveDiskonPersen <= 0m && req.NilaiVoucher <= 0m && cartPromo is not null && cartPromo.PotonganPersen > 0m)
+                effectiveDiskonPersen = cartPromo.PotonganPersen;
+
+            if (!hasSupervisorPrivilege && ijinUpdateDiskon == 0)
             {
-                var cartPromo = await _pricing.EvaluateCartTotalPromoAsync(subtotalItems);
-                if (cartPromo is not null && cartPromo.PotonganPersen > 0m)
-                    effectiveDiskonPersen = cartPromo.PotonganPersen;
+                decimal autoPct = (req.NilaiVoucher <= 0m && cartPromo is not null) ? cartPromo.PotonganPersen : 0m;
+                bool invoiceManualDisc = req.Potongan > 0m
+                    || (req.DiskonPersen > 0m && Math.Abs(req.DiskonPersen - autoPct) > 0.01m);
+                if (invoiceManualDisc)
+                    throw new InvalidOperationException("Kasir tidak diizinkan memberi diskon atau potongan faktur manual tanpa otorisasi Supervisor.");
             }
 
             if (req.NilaiVoucher > 0m && (effectiveDiskonPersen > 0m || req.Potongan > 0m))
                 throw new InvalidOperationException("Pembayaran memakai voucher tidak dapat digabung dengan diskon faktur.");
 
-            decimal diskonFaktur = effectiveDiskonPersen > 0m ? Math.Round(subtotalItems * (effectiveDiskonPersen / 100m), 2) : 0m;
-            decimal totalJual = Math.Max(0m, subtotalItems - diskonFaktur - req.Potongan + req.BiayaLain + req.AdminKartuNilai + req.BiayaAdmin);
+            decimal diskonFaktur = effectiveDiskonPersen > 0m ? Math.Round(subtotalItems * (effectiveDiskonPersen / 100m), 2, MidpointRounding.AwayFromZero) : 0m;
+
+            // Validasi jual di bawah HPP secara neto (termasuk diskon baris, diskon faktur, potongan, & voucher)
+            var belowCostViolations = new List<string>();
+            if (blockBelowCost)
+            {
+                decimal invoiceKeepRatio = subtotalItems > 0m
+                    ? Math.Max(0m, subtotalItems - diskonFaktur - req.Potongan - req.NilaiVoucher) / subtotalItems
+                    : 1m;
+                foreach (var (item, q, _, _, _) in quotes)
+                {
+                    if (q.HargaBeli <= 0m) continue;
+                    decimal qtyDasar = item.Qty * Math.Max(1m, q.JmlKonversi);
+                    if (qtyDasar <= 0m) continue;
+                    decimal lineNetAfterInvoice = Math.Max(0m, q.Subtotal * invoiceKeepRatio);
+                    decimal effectiveUnitBase = lineNetAfterInvoice / qtyDasar;
+                    if (effectiveUnitBase + 0.01m < q.HargaBeli)
+                        belowCostViolations.Add($"{q.NamaBarang} (Neto Rp {effectiveUnitBase:N0} < Modal Rp {q.HargaBeli:N0})");
+                }
+                if (belowCostViolations.Count > 0 && !(hasSupervisorPrivilege && req.AllowBelowCostOverride))
+                {
+                    throw new InvalidOperationException(
+                        $"Harga jual neto di bawah harga beli ditolak: {string.Join("; ", belowCostViolations.Take(3))}.");
+                }
+            }
+
+            decimal dppNet = Math.Max(0m, subtotalItems - diskonFaktur - req.Potongan);
+            decimal ppnNominal = configuredPpnPersen > 0m
+                ? Math.Round(dppNet * (configuredPpnPersen / 100m), 2, MidpointRounding.AwayFromZero)
+                : 0m;
+            decimal totalBeforeRound = Math.Max(0m, dppNet + ppnNominal + req.BiayaLain + req.AdminKartuNilai + req.BiayaAdmin);
+            decimal totalJual = totalBeforeRound;
             if (pembulatan > 1m)
             {
-                var mode = (_extSettings?.GetString("modePembulatan", "TERDEKAT") ?? "TERDEKAT").Trim().ToUpperInvariant();
+                var mode = (_extSettings?.GetString("modePembulatan", "KEATAS") ?? "KEATAS").Trim().ToUpperInvariant();
                 totalJual = mode switch
                 {
-                    "KEATAS" => Math.Ceiling(totalJual / pembulatan) * pembulatan,
-                    "KEBAWAH" => Math.Floor(totalJual / pembulatan) * pembulatan,
-                    _ => Math.Round(totalJual / pembulatan, 0, MidpointRounding.AwayFromZero) * pembulatan
+                    "KEATAS" => Math.Ceiling(totalBeforeRound / pembulatan) * pembulatan,
+                    "KEBAWAH" => Math.Floor(totalBeforeRound / pembulatan) * pembulatan,
+                    _ => Math.Round(totalBeforeRound / pembulatan, 0, MidpointRounding.AwayFromZero) * pembulatan
                 };
             }
+            decimal roundingDiff = totalJual - totalBeforeRound;
+            decimal storedBiayaLain = req.BiayaLain + ppnNominal;
 
             // Gabungkan single KodeVoucher + multi KodeVouchers (FrmBayarPenjualanMultiVcr)
             var voucherCodes = new List<string>();
@@ -160,12 +261,17 @@ public sealed class PosService
                 }
             }
 
-            // Validasi Voucher bila dipakai (termasuk SETING.MIN_BELI_VOUCHER)
+            // Validasi Voucher bila dipakai (termasuk SETING.MIN_BELI_VOUCHER & BARANG.DPT_VOUCHER = 1)
             var voucherMeta = new List<(string Code, int Jml, int Penukaran)>();
             if (voucherCodes.Count > 0 && req.NilaiVoucher > 0)
             {
-                if (minBeliVoucher > 0m && totalJual < minBeliVoucher)
-                    throw new InvalidOperationException($"Jumlah pembelian ({totalJual:N0}) kurang dari minimum pembelian dengan voucher ({minBeliVoucher:N0}).");
+                decimal eligibleVoucherSubtotal = quotes
+                    .Where(x => x.Quote.DptVoucher == 1)
+                    .Sum(x => x.Quote.Subtotal);
+                if (eligibleVoucherSubtotal <= 0m)
+                    throw new InvalidOperationException("Keranjang tidak memiliki barang bertanda Terima Voucher (DPT_VOUCHER = 1).");
+                if (minBeliVoucher > 0m && eligibleVoucherSubtotal < minBeliVoucher)
+                    throw new InvalidOperationException($"Subtotal item yang menerima voucher (Rp {eligibleVoucherSubtotal:N0}) kurang dari minimum pembelian voucher (Rp {minBeliVoucher:N0}).");
 
                 foreach (var vCode in voucherCodes)
                 {
@@ -193,8 +299,22 @@ public sealed class PosService
             if (!kdPelClean.Equals("Tunai", StringComparison.OrdinalIgnoreCase))
             {
                 pelRow = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                    "SELECT FIRST 1 COALESCE(POIN, 0) AS POIN, COALESCE(STPOIN, 0) AS STPOIN, COALESCE(BATAS_KREDIT, 0) AS BATAS_KREDIT, EXPIRED FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@Kp)",
+                    "SELECT FIRST 1 COALESCE(POIN, 0) AS POIN, COALESCE(STPOIN, 0) AS STPOIN, COALESCE(BATAS_KREDIT, 0) AS BATAS_KREDIT, COALESCE(AKTIF, 1) AS AKTIF, EXPIRED FROM PELANGGAN WHERE UPPER(TRIM(KODE_PELANGGAN)) = UPPER(@Kp)",
                     new { Kp = kdPelClean }, tx);
+            }
+
+            // Validasi Pembayaran Kredit hanya untuk Member aktif & belum kedaluwarsa
+            if (req.CaraBayar.Equals("Kredit", StringComparison.OrdinalIgnoreCase))
+            {
+                if (kdPelClean.Equals("Tunai", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Pembayaran kredit hanya berlaku untuk pelanggan member terdaftar.");
+                if (pelRow is null)
+                    throw new KeyNotFoundException($"Pelanggan '{kdPelClean}' tidak ditemukan.");
+                if (Convert.ToInt32(pelRow.AKTIF ?? 1) != 1)
+                    throw new InvalidOperationException($"Member '{kdPelClean}' berstatus non-aktif dan tidak dapat melakukan transaksi kredit.");
+                DateTime? expKredit = pelRow.EXPIRED is null or DBNull ? null : Convert.ToDateTime(pelRow.EXPIRED).Date;
+                if (expKredit.HasValue && expKredit.Value < DateTime.Today)
+                    throw new InvalidOperationException($"Keanggotaan member '{kdPelClean}' telah kedaluwarsa pada {expKredit.Value:dd/MM/yyyy} dan tidak dapat melakukan transaksi kredit.");
             }
 
             decimal nilaiPoinEfektif = req.NilaiPoin;
@@ -260,7 +380,7 @@ public sealed class PosService
             if (Convert.ToInt32(seting.PROMOVCR_AKTIF ?? 0) == 1 && promoVcrNominal > 0m)
             {
                 decimal eligibleVoucherTotal = 0m;
-                foreach (var (_, q) in quotes)
+                foreach (var (_, q, _, _, _) in quotes)
                 {
                     int dptVcr = await conn.ExecuteScalarAsync<int>(
                         "SELECT FIRST 1 COALESCE(DPT_VOUCHER, 1) FROM BARANG WHERE TRIM(KODE_BARANG) = @Kb",
@@ -314,7 +434,7 @@ public sealed class PosService
                 NmKar = namaKaryawan,
                 Diskon = effectiveDiskonPersen,
                 req.Potongan,
-                req.BiayaLain,
+                BiayaLain = storedBiayaLain,
                 JnsCicilan = req.JenisCicilan,
                 req.JmlCicilan,
                 TglJthTempo = req.TglJatuhTempo?.Date,
@@ -347,7 +467,7 @@ public sealed class PosService
 
             int urutan = 1;
             int poinDariItem = 0;
-            foreach (var (item, q) in quotes)
+            foreach (var (item, q, _, _, _) in quotes)
             {
                 decimal qtyDasar = item.Qty * Math.Max(1m, q.JmlKonversi);
                 decimal hrgJualDasar = q.JmlKonversi > 1m ? Math.Round(q.HargaSatuan / q.JmlKonversi, 2) : q.HargaSatuan;
@@ -510,11 +630,16 @@ public sealed class PosService
             {
                 decimal perCicilan = Math.Round(totalKredit / req.JmlCicilan, 2);
                 var baseDate = req.TglJatuhTempo ?? DateTime.Today.AddMonths(1);
+                bool isWeekly = !string.IsNullOrWhiteSpace(req.JenisCicilan) &&
+                                req.JenisCicilan.Contains("Minggu", StringComparison.OrdinalIgnoreCase);
                 for (int i = 1; i <= req.JmlCicilan; i++)
                 {
                     decimal termAmount = i == req.JmlCicilan
                         ? totalKredit - (perCicilan * (req.JmlCicilan - 1))
                         : perCicilan;
+                    DateTime dueDate = isWeekly
+                        ? baseDate.AddDays(7 * (i - 1)).Date
+                        : baseDate.AddMonths(i - 1).Date;
                     await conn.ExecuteAsync("""
                         INSERT INTO TRANS_JUAL_CICILAN (NOTRANS, SETORANKE, TGLSETOR, JMLBAYAR, JMLTERBAYAR, TERBAYAR, KODE_KARYAWAN, NAMA_KARYAWAN)
                         VALUES (@Notrans, @Ke, @TglSetor, @Jml, 0, 0, @KdKar, @NmKar)
@@ -522,7 +647,7 @@ public sealed class PosService
                     {
                         Notrans = notrans,
                         Ke = i,
-                        TglSetor = baseDate.AddMonths(i - 1).Date,
+                        TglSetor = dueDate,
                         Jml = termAmount,
                         KdKar = kodeKaryawan,
                         NmKar = namaKaryawan
@@ -530,11 +655,36 @@ public sealed class PosService
                 }
             }
 
+            if (belowCostViolations.Count > 0 && hasSupervisorPrivilege && req.AllowBelowCostOverride)
+            {
+                await UserLogService.WriteAsync(conn, tx, kodeKaryawan, notrans,
+                    $"Override jual < HPP oleh {supervisorActor}: {string.Join("; ", belowCostViolations.Take(3))}", "Override");
+            }
+
+            if (ppnNominal > 0m)
+            {
+                await conn.ExecuteAsync("""
+                    UPDATE OR INSERT INTO API_TRANS_JUAL_EXT (NOTRANS, PPN_PERSEN, PPN_NOMINAL, PEMBULATAN_NOMINAL, BIAYA_LAIN_MURNI)
+                    VALUES (@No, @PpnPct, @PpnNom, @Rnd, @BiayaMurni)
+                    MATCHING (NOTRANS)
+                    """, new
+                {
+                    No = notrans,
+                    PpnPct = configuredPpnPersen,
+                    PpnNom = ppnNominal,
+                    Rnd = roundingDiff,
+                    BiayaMurni = req.BiayaLain
+                }, tx);
+            }
+
             MasterCatalogService.InvalidateGlobal();
             return new
             {
                 Notrans = notrans,
                 TotalTrans = totalJual,
+                PpnPersen = configuredPpnPersen,
+                PpnNominal = ppnNominal,
+                PembulatanNominal = roundingDiff,
                 TotalKredit = totalKredit,
                 Dibayar = req.Dibayar,
                 Kembalian = Math.Max(0, totalNonKredit - totalJual),
@@ -858,89 +1008,211 @@ public sealed class PosService
 
     public async Task<object> PayReceivableAsync(string notrans, InstallmentPayRequest req, string kodeKaryawan, string namaKaryawan)
     {
-        if (req.JmlBayar <= 0 && req.Potongan <= 0)
-            throw new ArgumentException("Nominal pembayaran atau potongan harus lebih dari 0.");
+        return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+            await PayReceivableInTransactionAsync(conn, tx, notrans, req, kodeKaryawan, namaKaryawan, req.AutoPostToCashBook, req.CashBookGroup));
+    }
+
+    public async Task<object> BatchPayReceivablesAsync(BatchReceivablePayRequest req, string kodeKaryawan, string namaKaryawan)
+    {
+        if (req.Items is null || req.Items.Count == 0)
+            throw new ArgumentException("Daftar pembayaran piutang tidak boleh kosong.");
 
         return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
-            var no = notrans.Trim();
-            var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                "SELECT FIRST 1 TRIM(NOTRANS) AS NOTRANS, SETORANKE, COALESCE(JMLBAYAR, 0) AS JMLBAYAR, COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR, COALESCE(POTONGAN, 0) AS POTONGAN, COALESCE(DENDA, 0) AS DENDA, COALESCE(TERBAYAR, 0) AS TERBAYAR, KETERANGAN FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND SETORANKE = @Ke",
-                new { No = no, Ke = req.SetoranKe }, tx)
-                ?? throw new KeyNotFoundException($"Jadwal cicilan ke-{req.SetoranKe} untuk nota '{no}' tidak ditemukan.");
-            no = Convert.ToString(row.NOTRANS)?.Trim() ?? no;
+            var results = new List<object>();
+            decimal totalBayar = 0m, totalPotongan = 0m, totalDenda = 0m;
+            var notransSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string firstCara = "Tunai";
+            DateTime firstTgl = DateTime.Today;
 
-            decimal tagihan = Convert.ToDecimal(row.JMLBAYAR ?? 0m);
-            decimal prevBayar = Convert.ToDecimal(row.JMLTERBAYAR ?? 0m);
-            decimal prevPot = Convert.ToDecimal(row.POTONGAN ?? 0m);
-            decimal prevDenda = Convert.ToDecimal(row.DENDA ?? 0m);
-
-            decimal newBayar = prevBayar + req.JmlBayar;
-            decimal newPot = prevPot + req.Potongan;
-            decimal newDenda = prevDenda + req.Denda;
-            bool terminLunas = (newBayar + newPot) >= tagihan;
-            DateTime tglBayar = (req.TglBayar ?? DateTime.Today).Date;
-
-            var metaParts = new List<string>();
-            if (!string.IsNullOrWhiteSpace(req.CaraBayar)) metaParts.Add(req.CaraBayar.Trim());
-            if (!string.IsNullOrWhiteSpace(req.KodeBank)) metaParts.Add(req.KodeBank.Trim());
-            if (!string.IsNullOrWhiteSpace(req.NoRef)) metaParts.Add($"Ref:{req.NoRef.Trim()}");
-            string prefix = metaParts.Count > 0 ? $"[{string.Join(" | ", metaParts)}] " : string.Empty;
-            string ketFull = (prefix + (req.Keterangan ?? string.Empty).Trim()).Trim();
-            if (ketFull.Length > 100) ketFull = ketFull[..100];
-
-            await conn.ExecuteAsync("""
-                UPDATE TRANS_JUAL_CICILAN
-                SET JMLTERBAYAR = @NewBayar,
-                    TERBAYAR = @Terbayar,
-                    TGLBAYAR = @TglBayar,
-                    POTONGAN = @NewPot,
-                    DENDA = @NewDenda,
-                    KETERANGAN = @Ket,
-                    KODE_KARYAWAN = @KdKar,
-                    NAMA_KARYAWAN = @NmKar
-                WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND SETORANKE = @Ke
-                """, new
+            foreach (var item in req.Items)
             {
-                NewBayar = newBayar,
-                Terbayar = terminLunas ? 1 : 0,
-                TglBayar = tglBayar,
-                NewPot = newPot,
-                NewDenda = newDenda,
-                Ket = ketFull,
-                KdKar = kodeKaryawan,
-                NmKar = namaKaryawan,
-                No = no,
-                Ke = req.SetoranKe
-            }, tx);
+                if (item.JmlBayar <= 0m && item.Potongan <= 0m) continue;
+                firstCara = string.IsNullOrWhiteSpace(item.CaraBayar) ? firstCara : item.CaraBayar.Trim();
+                if (item.TglBayar.HasValue) firstTgl = item.TglBayar.Value.Date;
 
-            var unpaid = await conn.ExecuteScalarAsync<int>(
-                "SELECT COUNT(*) FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND COALESCE(TERBAYAR, 0) = 0",
-                new { No = no }, tx);
-            if (unpaid == 0)
-                await conn.ExecuteAsync("UPDATE TRANS_JUAL SET STATUS_TERBAYAR = 1 WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)", new { No = no }, tx);
+                var singleReq = new InstallmentPayRequest
+                {
+                    SetoranKe = item.SetoranKe,
+                    JmlBayar = item.JmlBayar,
+                    Potongan = item.Potongan,
+                    Denda = item.Denda,
+                    CaraBayar = item.CaraBayar,
+                    TglBayar = item.TglBayar,
+                    KodeBank = item.KodeBank,
+                    NoRef = item.NoRef,
+                    Keterangan = item.Keterangan,
+                    AutoPostToCashBook = false
+                };
+                var res = await PayReceivableInTransactionAsync(conn, tx, item.Notrans, singleReq, kodeKaryawan, namaKaryawan, false, null);
+                results.Add(res);
+                notransSet.Add(item.Notrans.Trim());
+                totalBayar += item.JmlBayar;
+                totalPotongan += item.Potongan;
+                totalDenda += item.Denda;
+            }
 
-            var sisaPiutang = await conn.ExecuteScalarAsync<decimal?>(
-                "SELECT COALESCE(SUM(CASE WHEN COALESCE(TERBAYAR, 0) = 1 THEN 0 ELSE CASE WHEN (COALESCE(JMLBAYAR, 0) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) > 0 THEN (COALESCE(JMLBAYAR, 0) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) ELSE 0 END END), 0) FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)",
-                new { No = no }, tx) ?? 0m;
+            if (results.Count == 0)
+                throw new ArgumentException("Tidak ada nominal pembayaran atau potongan yang valid.");
 
-            decimal sisaTermin = terminLunas ? 0m : Math.Max(0m, tagihan - newBayar - newPot);
-            await UserLogService.WriteAsync(conn, tx, kodeKaryawan, no,
-                $"Bayar Cicilan #{req.SetoranKe} {no} Rp {req.JmlBayar:N0} ({req.CaraBayar ?? "Tunai"})", "UPDATE");
+            string? cashNotrans = null;
+            if (req.AutoPostToCashBook && totalBayar > 0m)
+            {
+                int? aktifKasRaw = await conn.ExecuteScalarAsync<int?>("SELECT FIRST 1 COALESCE(AKTIFKAS, 1) FROM SETING", transaction: tx);
+                if (!aktifKasRaw.HasValue || aktifKasRaw.Value != 0)
+                {
+                    string cashGroup = PettyCashLedgerHelper.ResolveDefaultCashGroup(req.CashBookGroup, firstCara);
+                    string refJoined = string.Join(", ", notransSet.Take(4)) + (notransSet.Count > 4 ? $" (+{notransSet.Count - 4})" : "");
+                    var (_, pcNo) = await PettyCashLedgerHelper.InsertEntryAsync(
+                        conn, tx,
+                        cashGroup, "Masuk", totalBayar,
+                        $"Pembayaran Piutang ({firstCara}) · Nota: {refJoined}",
+                        kodeKaryawan, namaKaryawan,
+                        tgl: firstTgl,
+                        noInvoice: notransSet.FirstOrDefault(),
+                        jenisBiaya: "Pembayaran Piutang");
+                    cashNotrans = pcNo;
+                }
+            }
 
             return new
             {
-                Notrans = no,
-                req.SetoranKe,
-                TerminLunas = terminLunas,
-                Lunas = unpaid == 0,
-                JmlTerbayar = newBayar,
-                SisaTermin = sisaTermin,
-                SisaPiutang = sisaPiutang,
-                TglBayar = tglBayar.ToString("yyyy-MM-dd"),
-                CaraBayar = string.IsNullOrWhiteSpace(req.CaraBayar) ? "Tunai" : req.CaraBayar.Trim()
+                Count = results.Count,
+                TotalBayar = totalBayar,
+                TotalPotongan = totalPotongan,
+                TotalDenda = totalDenda,
+                CashBookNotrans = cashNotrans,
+                Results = results
             };
         });
+    }
+
+    private static async Task<object> PayReceivableInTransactionAsync(
+        System.Data.IDbConnection conn,
+        System.Data.IDbTransaction tx,
+        string notrans,
+        InstallmentPayRequest req,
+        string kodeKaryawan,
+        string namaKaryawan,
+        bool autoPostCashBook,
+        string? cashBookGroup)
+    {
+        if (req.JmlBayar < 0m) throw new ArgumentException("Nominal pembayaran tidak boleh negatif.");
+        if (req.Potongan < 0m) throw new ArgumentException("Potongan tidak boleh negatif.");
+        if (req.Denda < 0m) throw new ArgumentException("Denda tidak boleh negatif.");
+        if (req.JmlBayar <= 0m && req.Potongan <= 0m)
+            throw new ArgumentException("Nominal pembayaran atau potongan harus lebih dari 0.");
+
+        var no = notrans.Trim();
+        var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 TRIM(NOTRANS) AS NOTRANS, SETORANKE, COALESCE(JMLBAYAR, 0) AS JMLBAYAR, COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR, COALESCE(POTONGAN, 0) AS POTONGAN, COALESCE(DENDA, 0) AS DENDA, COALESCE(TERBAYAR, 0) AS TERBAYAR, KETERANGAN FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND SETORANKE = @Ke",
+            new { No = no, Ke = req.SetoranKe }, tx)
+            ?? throw new KeyNotFoundException($"Jadwal cicilan ke-{req.SetoranKe} untuk nota '{no}' tidak ditemukan.");
+        no = Convert.ToString(row.NOTRANS)?.Trim() ?? no;
+
+        if (Convert.ToInt32(row.TERBAYAR ?? 0) == 1)
+            throw new InvalidOperationException($"Cicilan ke-{req.SetoranKe} untuk nota '{no}' sudah lunas.");
+
+        decimal tagihan = Convert.ToDecimal(row.JMLBAYAR ?? 0m);
+        decimal prevBayar = Convert.ToDecimal(row.JMLTERBAYAR ?? 0m);
+        decimal prevPot = Convert.ToDecimal(row.POTONGAN ?? 0m);
+        decimal prevDenda = Convert.ToDecimal(row.DENDA ?? 0m);
+
+        decimal newBayar = prevBayar + req.JmlBayar;
+        decimal newPot = prevPot + req.Potongan;
+        decimal newDenda = prevDenda + req.Denda;
+        decimal totalKewajiban = tagihan + newDenda;
+        decimal maxTambahan = Math.Max(0m, totalKewajiban - (prevBayar + prevPot));
+        if ((req.JmlBayar + req.Potongan) > maxTambahan + 0.01m)
+            throw new ArgumentException($"Pembayaran + potongan (Rp {(req.JmlBayar + req.Potongan):N0}) melebihi sisa kewajiban termin #{req.SetoranKe} (Rp {maxTambahan:N0}).");
+
+        bool terminLunas = (newBayar + newPot) >= totalKewajiban;
+        DateTime tglBayar = (req.TglBayar ?? DateTime.Today).Date;
+        string cara = string.IsNullOrWhiteSpace(req.CaraBayar) ? "Tunai" : req.CaraBayar.Trim();
+
+        var metaParts = new List<string> { cara };
+        if (!string.IsNullOrWhiteSpace(req.KodeBank)) metaParts.Add(req.KodeBank.Trim());
+        if (!string.IsNullOrWhiteSpace(req.NoRef)) metaParts.Add($"Ref:{req.NoRef.Trim()}");
+        string prefix = $"[{string.Join(" | ", metaParts)}] ";
+        string ketFull = (prefix + (req.Keterangan ?? string.Empty).Trim()).Trim();
+        if (ketFull.Length > 100) ketFull = ketFull[..100];
+
+        await conn.ExecuteAsync("""
+            UPDATE TRANS_JUAL_CICILAN
+            SET JMLTERBAYAR = @NewBayar,
+                TERBAYAR = @Terbayar,
+                TGLBAYAR = @TglBayar,
+                POTONGAN = @NewPot,
+                DENDA = @NewDenda,
+                KETERANGAN = @Ket,
+                KODE_KARYAWAN = @KdKar,
+                NAMA_KARYAWAN = @NmKar
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND SETORANKE = @Ke
+            """, new
+        {
+            NewBayar = newBayar,
+            Terbayar = terminLunas ? 1 : 0,
+            TglBayar = tglBayar,
+            NewPot = newPot,
+            NewDenda = newDenda,
+            Ket = ketFull,
+            KdKar = kodeKaryawan,
+            NmKar = namaKaryawan,
+            No = no,
+            Ke = req.SetoranKe
+        }, tx);
+
+        var unpaid = await conn.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND COALESCE(TERBAYAR, 0) = 0",
+            new { No = no }, tx);
+
+        await conn.ExecuteAsync("""
+            UPDATE TRANS_JUAL
+            SET JML_BAYAR = COALESCE(JML_BAYAR, 0) + @Bayar,
+                STATUS_TERBAYAR = CASE WHEN @Unpaid = 0 THEN 1 ELSE COALESCE(STATUS_TERBAYAR, 0) END
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)
+            """, new { Bayar = req.JmlBayar, Unpaid = unpaid, No = no }, tx);
+
+        var sisaPiutang = await conn.ExecuteScalarAsync<decimal?>(
+            "SELECT COALESCE(SUM(CASE WHEN COALESCE(TERBAYAR, 0) = 1 THEN 0 ELSE CASE WHEN ((COALESCE(JMLBAYAR, 0) + COALESCE(DENDA, 0)) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) > 0 THEN ((COALESCE(JMLBAYAR, 0) + COALESCE(DENDA, 0)) - COALESCE(JMLTERBAYAR, 0) - COALESCE(POTONGAN, 0)) ELSE 0 END END), 0) FROM TRANS_JUAL_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)",
+            new { No = no }, tx) ?? 0m;
+
+        string? cashNotrans = null;
+        if (autoPostCashBook && req.JmlBayar > 0m)
+        {
+            int? aktifKasRaw = await conn.ExecuteScalarAsync<int?>("SELECT FIRST 1 COALESCE(AKTIFKAS, 1) FROM SETING", transaction: tx);
+            if (!aktifKasRaw.HasValue || aktifKasRaw.Value != 0)
+            {
+                string cashGroup = PettyCashLedgerHelper.ResolveDefaultCashGroup(cashBookGroup, cara);
+                var (_, pcNo) = await PettyCashLedgerHelper.InsertEntryAsync(
+                    conn, tx,
+                    cashGroup, "Masuk", req.JmlBayar,
+                    $"Pembayaran Piutang #{req.SetoranKe} {no} ({cara})",
+                    kodeKaryawan, namaKaryawan,
+                    tgl: tglBayar,
+                    noInvoice: no,
+                    jenisBiaya: "Pembayaran Piutang");
+                cashNotrans = pcNo;
+            }
+        }
+
+        decimal sisaTermin = terminLunas ? 0m : Math.Max(0m, totalKewajiban - newBayar - newPot);
+        await UserLogService.WriteAsync(conn, tx, kodeKaryawan, no,
+            $"Bayar Cicilan #{req.SetoranKe} {no} Rp {req.JmlBayar:N0} ({cara})", "UPDATE");
+
+        return new
+        {
+            Notrans = no,
+            req.SetoranKe,
+            TerminLunas = terminLunas,
+            Lunas = unpaid == 0,
+            JmlTerbayar = newBayar,
+            SisaTermin = sisaTermin,
+            SisaPiutang = sisaPiutang,
+            TglBayar = tglBayar.ToString("yyyy-MM-dd"),
+            CaraBayar = cara,
+            CashBookNotrans = cashNotrans
+        };
     }
 
     public async Task<object> RedeemPointsAsync(PointOrGiftRedeemRequest req, string kodeKaryawan)

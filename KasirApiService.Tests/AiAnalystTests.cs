@@ -211,7 +211,7 @@ public sealed class AiAnalystTests
         Assert.NotEmpty(logo);
         Assert.Equal("store-logo", logo[0].TopicId);
         Assert.NotNull(logo[0].ActionLink);
-        Assert.Equal("admin", logo[0].ActionLink!.TargetRoute);
+        Assert.Equal("utility", logo[0].ActionLink!.TargetRoute);
 
         var konsinyasi = AiAppKnowledgeBase.Search("cara input konsinyasi dan cetak bukti KN", 2);
         Assert.NotEmpty(konsinyasi);
@@ -223,9 +223,14 @@ public sealed class AiAnalystTests
         Assert.Equal("printer-setup", printer[0].TopicId);
         Assert.Equal("settings", printer[0].ActionLink!.TargetRoute);
 
-        var frontdesk = AiAppKnowledgeBase.Search("shortcut keyboard kasir frontdesk bayar f4", 2);
+        var frontdesk = AiAppKnowledgeBase.Search("shortcut keyboard kasir frontdesk bayar f4 kredit member", 2);
         Assert.NotEmpty(frontdesk);
         Assert.Equal("frontdesk-pos", frontdesk[0].TopicId);
+
+        var giroGuide = AiAppKnowledgeBase.Search("bagaimana cara mencairkan bilyet giro di keuangan", 2);
+        Assert.NotEmpty(giroGuide);
+        Assert.Equal("finance-hub", giroGuide[0].TopicId);
+        Assert.Equal("finance", giroGuide[0].ActionLink!.TargetRoute);
     }
 
     [Fact]
@@ -272,6 +277,93 @@ public sealed class AiAnalystTests
         Assert.Contains("TS261226163688", block);
         Assert.Contains("query_report_dataset", block);
         Assert.Contains("query_transaction_detail", block);
+    }
+
+    [Theory]
+    [InlineData("halo selamat pagi")]
+    [InlineData("sekarang jam berapa dan tanggal berapa?")]
+    [InlineData("kalau modal 15000 jual 20000 marginnya berapa persen?")]
+    public void IntentRouter_UsesDirectNoTool_ForGeneralAndMath(string q)
+    {
+        var plan = AiIntentRouter.Route(q, null, includeWebSearch: false);
+        Assert.Equal(AiIntentKind.DirectGeneral, plan.Intent);
+        Assert.Equal(AiToolChoiceMode.None, plan.ToolChoice);
+        Assert.Empty(plan.AllowedTools);
+        Assert.False(plan.RequiresStoreData);
+    }
+
+    [Fact]
+    public void IntentRouter_DistinguishesStrategicOwnerDiscussion_FromAppGuide()
+    {
+        var strat = AiIntentRouter.Route("bagaimana cara menaikkan omzet dan mengatasi dead stock bulan ini?", null, false);
+        Assert.Equal(AiIntentKind.StrategicDiscussion, strat.Intent);
+        Assert.True(strat.IsStrategicDiscussion);
+        Assert.Contains("query_sales_and_margin", strat.AllowedTools);
+        Assert.Contains("query_finance_and_cashflow", strat.AllowedTools);
+
+        var guide = AiIntentRouter.Route("bagaimana cara cetak ulang faktur di menu penjualan?", null, false);
+        Assert.Equal(AiIntentKind.AppGuide, guide.Intent);
+        Assert.Equal(AiToolChoiceMode.Required, guide.ToolChoice);
+        Assert.Equal(["search_app_guide"], guide.AllowedTools);
+    }
+
+    [Fact]
+    public void IntentRouter_RoutesFinanceGiroAndDocRefCorrectly()
+    {
+        var fin = AiIntentRouter.Route("cek saldo kas kantor dan bilyet giro jatuh tempo", null, false);
+        Assert.Equal(AiIntentKind.FinanceApArGiro, fin.Intent);
+        Assert.Equal(AiToolChoiceMode.Required, fin.ToolChoice);
+        Assert.Contains("query_finance_and_cashflow", fin.AllowedTools);
+
+        var doc = AiIntentRouter.Route("jelaskan isi transaksi TS261226163688", null, false);
+        Assert.Equal(AiIntentKind.ActivePageOrPdf, doc.Intent);
+        Assert.Equal("TS261226163688", doc.ExtractedDocRef);
+        Assert.Equal(AiToolChoiceMode.Required, doc.ToolChoice);
+        Assert.Contains("query_transaction_detail", doc.AllowedTools);
+    }
+
+    [Fact]
+    public void VerifySuggestedPoLines_StripsHallucinatedItemIds()
+    {
+        var catalog = new Dictionary<string, KasirApiService.Host.Controllers.AnalystSuggestedPoLineDto>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["BRG001"] = new("BRG001", "Teh Botol", 12, "DUS", 42000m)
+        };
+
+        var candidate = new List<KasirApiService.Host.Controllers.AnalystSuggestedPoLineDto>
+        {
+            new("FAKE999", "Barang Karangan LLM", 50, "PCS", 1000m),
+            new("BRG001", "Teh Botol", 10, "PCS", 0m)
+        };
+
+        var verified = AiAnalystResponseParser.VerifySuggestedPoLines(candidate, catalog, reorderToolWasCalled: true);
+        Assert.Single(verified);
+        Assert.Equal("BRG001", verified[0].ItemId);
+        Assert.Equal("DUS", verified[0].Unit);
+        Assert.Equal(42000m, verified[0].EstimatedUnitCost);
+        Assert.Empty(AiAnalystResponseParser.VerifySuggestedPoLines(candidate, catalog, reorderToolWasCalled: false));
+    }
+
+    [Fact]
+    public void SkillService_And_KnowledgeBaseRoutes_AreInParityWithTools()
+    {
+        var skillSvc = new AiSkillService();
+        var skill = skillSvc.GetSkill();
+
+        Assert.Equal("backoffice_analyst_v2", skill.SkillId);
+        Assert.NotEmpty(skill.StrategicPrinciples);
+        Assert.NotEmpty(skill.AntiHallucinationRules);
+        Assert.NotEmpty(skill.ToolBoundaries);
+
+        var openAiToolsJson = System.Text.Json.JsonSerializer.Serialize(AiAnalystReadOnlyTools.BuildOpenAiTools(true));
+        foreach (var toolKey in skill.ToolBoundaries.Keys)
+            Assert.Contains($"\"{toolKey}\"", openAiToolsJson);
+
+        foreach (var topic in AiAppKnowledgeBase.Topics)
+        {
+            if (topic.ActionLink is not null)
+                Assert.Contains(topic.ActionLink.TargetRoute, AiAnalystResponseParser.AllowedActionRoutes);
+        }
     }
 }
 

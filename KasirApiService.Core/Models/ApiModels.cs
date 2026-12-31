@@ -304,8 +304,18 @@ public sealed class CreateSaleRequest
     public string? NoRek { get; set; }
     public string? NamaRek { get; set; }
     public bool BlockBelowCost { get; set; }
+    public bool AllowBelowCostOverride { get; set; }
+    public string? SupervisorOverrideToken { get; set; }
     public bool AllowExceedCreditLimit { get; set; } = false;
     public List<SaleItemRequest> Items { get; set; } = [];
+}
+
+public sealed class PosAuditEventRequest
+{
+    public string Target { get; set; } = string.Empty;
+    public string Keterangan { get; set; } = string.Empty;
+    public string Aksi { get; set; } = "OVERRIDE";
+    public string? SupervisorOverrideToken { get; set; }
 }
 
 public sealed class PendingSaleRequest
@@ -346,6 +356,8 @@ public sealed class InstallmentPayRequest
     public string? KodeBank { get; set; }
     public string? NoRef { get; set; }
     public string? Keterangan { get; set; }
+    public bool AutoPostToCashBook { get; set; } = true;
+    public string? CashBookGroup { get; set; }
 }
 
 public sealed class BatchReceivablePayItem
@@ -365,6 +377,8 @@ public sealed class BatchReceivablePayItem
 public sealed class BatchReceivablePayRequest
 {
     public List<BatchReceivablePayItem> Items { get; set; } = [];
+    public bool AutoPostToCashBook { get; set; } = true;
+    public string? CashBookGroup { get; set; }
 }
 
 public sealed class PointOrGiftRedeemRequest
@@ -571,24 +585,52 @@ public sealed class PettyCashRequest
     public string Jenis { get; set; } = "Masuk";
     public string Keterangan { get; set; } = string.Empty;
     public decimal Nominal { get; set; }
+    public DateTime? Tgl { get; set; }
     public string? NoInvoice { get; set; }
     public string? JenisBiaya { get; set; }
+    public string? JenisNeraca { get; set; }
+    public string? KodePemasok { get; set; }
+}
+
+public sealed class PettyCashUpdateRequest
+{
+    public string Kelompok { get; set; } = "Kantor";
+    public string Jenis { get; set; } = "Masuk";
+    public string Keterangan { get; set; } = string.Empty;
+    public decimal Nominal { get; set; }
+    public DateTime? Tgl { get; set; }
+    public string? NoInvoice { get; set; }
+    public string? JenisBiaya { get; set; }
+    public string? JenisNeraca { get; set; }
+    public string? KodePemasok { get; set; }
+    public string Alasan { get; set; } = string.Empty;
+}
+
+public sealed class PettyCashDeleteRequest
+{
+    public string Alasan { get; set; } = string.Empty;
+}
+
+public sealed class CashTransferRequest
+{
+    public string FromKelompok { get; set; } = "Kantor";
+    public string ToKelompok { get; set; } = "Bank";
+    public decimal Nominal { get; set; }
+    public string? Keterangan { get; set; }
+    public DateTime? Tgl { get; set; }
+}
+
+public sealed class GiroClearRequest
+{
+    public DateTime? TglCair { get; set; }
+    public bool AutoPostToCashBook { get; set; } = true;
+    public string CashBookGroup { get; set; } = "Bank";
+    public string? Catatan { get; set; }
 }
 
 public sealed class OpenShiftRequest
 {
     public decimal SaldoAwal { get; set; }
-    public string? Keterangan { get; set; }
-}
-
-public sealed class CloseShiftRequest
-{
-    public decimal TunaiAktual { get; set; }
-    public decimal KreditAktual { get; set; }
-    public decimal KartuKreditAktual { get; set; }
-    public decimal DebetAktual { get; set; }
-    public decimal PoinAktual { get; set; }
-    public decimal VoucherAktual { get; set; }
     public string? Keterangan { get; set; }
 }
 

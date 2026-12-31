@@ -458,37 +458,103 @@ public sealed class ReportService
     }
 
     /// <summary>
-    /// Fixed version of legacy PROC_PETTY_CASH (computes accurate running balance without 1-row lag).
+    /// Fixed version of legacy PROC_PETTY_CASH (computes accurate running balance without 1-row lag,
+    /// supports date/type/search filters and returns full KASIR.exe metadata including JENIS_BIAYA &amp; JENISNERACA).
     /// </summary>
-    public async Task<IEnumerable<object>> GetPettyCashWithRunningBalanceAsync(string kelompok)
+    public async Task<IEnumerable<object>> GetPettyCashWithRunningBalanceAsync(
+        string kelompok,
+        DateTime? startDate = null,
+        DateTime? endDate = null,
+        string? jenis = null,
+        string? search = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
 
+        var closedPeriods = new HashSet<string>(
+            (await conn.QueryAsync<string>("SELECT TRIM(KODE_PERIODE) FROM PERIODE WHERE COALESCE(AKTIF, 1) = 0"))
+            .Where(x => !string.IsNullOrWhiteSpace(x)),
+            StringComparer.OrdinalIgnoreCase);
+
         var rows = await conn.QueryAsync<dynamic>("""
-            SELECT TID, TRIM(NOTRANS) AS NOTRANS, TGL, TRIM(JENIS) AS JENIS,
-                   TRIM(KETERANGAN) AS KETERANGAN,
+            SELECT TID,
+                   TRIM(COALESCE(NOTRANS, '')) AS NOTRANS,
+                   COALESCE(TGL, TGL_INPUT) AS TGL,
+                   TGL_INPUT,
+                   TRIM(COALESCE(NOINVOICE, '')) AS NOINVOICE,
+                   TRIM(COALESCE(KELOMPOK, '')) AS KELOMPOK,
+                   TRIM(COALESCE(JENIS, '')) AS JENIS,
+                   TRIM(COALESCE(JENIS_BIAYA, '')) AS JENIS_BIAYA,
+                   TRIM(COALESCE(JENISNERACA, '')) AS JENISNERACA,
+                   TRIM(COALESCE(KODE_PEMASOK, '')) AS KODE_PEMASOK,
+                   TRIM(COALESCE(KODE_KARYAWAN, '')) AS KODE_KARYAWAN,
+                   TRIM(COALESCE(NAMA_KARYAWAN, '')) AS NAMA_KARYAWAN,
+                   TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN,
+                   TRIM(COALESCE(PERIODE, '')) AS PERIODE,
                    COALESCE(KAS_MASUK, 0) AS KAS_MASUK,
                    COALESCE(KAS_KELUAR, 0) AS KAS_KELUAR
             FROM PETTY_CASH
             WHERE UPPER(TRIM(KELOMPOK)) = UPPER(@Kelompok)
-            ORDER BY TID
+            ORDER BY COALESCE(TGL, TGL_INPUT) ASC, TID ASC
             """, new { Kelompok = kelompok.Trim() });
 
-        decimal saldo = 0;
+        DateTime? dStart = startDate?.Date;
+        DateTime? dEnd = endDate?.Date;
+        string? jFilter = string.IsNullOrWhiteSpace(jenis) || jenis.Equals("Semua", StringComparison.OrdinalIgnoreCase)
+            ? null : jenis.Trim();
+        string? q = string.IsNullOrWhiteSpace(search) ? null : search.Trim();
+
+        decimal saldo = 0m;
         var result = new List<object>();
         foreach (var r in rows)
         {
             decimal masuk = Convert.ToDecimal(r.KAS_MASUK);
             decimal keluar = Convert.ToDecimal(r.KAS_KELUAR);
             saldo += masuk - keluar;
+
+            DateTime? tgl = r.TGL is null or DBNull ? null : Convert.ToDateTime(r.TGL).Date;
+            if (dStart.HasValue && (!tgl.HasValue || tgl.Value < dStart.Value)) continue;
+            if (dEnd.HasValue && (!tgl.HasValue || tgl.Value > dEnd.Value)) continue;
+
+            string jns = Convert.ToString(r.JENIS) ?? string.Empty;
+            if (jFilter is not null && !jns.Equals(jFilter, StringComparison.OrdinalIgnoreCase)) continue;
+
+            string notrans = Convert.ToString(r.NOTRANS) ?? string.Empty;
+            string ket = Convert.ToString(r.KETERANGAN) ?? string.Empty;
+            string inv = Convert.ToString(r.NOINVOICE) ?? string.Empty;
+            string jb = Convert.ToString(r.JENIS_BIAYA) ?? string.Empty;
+            string jn = Convert.ToString(r.JENISNERACA) ?? string.Empty;
+            string nmKar = Convert.ToString(r.NAMA_KARYAWAN) ?? string.Empty;
+            string periode = Convert.ToString(r.PERIODE) ?? string.Empty;
+
+            if (q is not null
+                && !notrans.Contains(q, StringComparison.OrdinalIgnoreCase)
+                && !ket.Contains(q, StringComparison.OrdinalIgnoreCase)
+                && !inv.Contains(q, StringComparison.OrdinalIgnoreCase)
+                && !jb.Contains(q, StringComparison.OrdinalIgnoreCase)
+                && !jn.Contains(q, StringComparison.OrdinalIgnoreCase)
+                && !nmKar.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             result.Add(new
             {
-                r.TID,
-                r.NOTRANS,
-                r.TGL,
-                r.JENIS,
-                r.KETERANGAN,
+                TID = Convert.ToInt64(r.TID),
+                NOTRANS = notrans,
+                TGL = tgl,
+                TGL_INPUT = r.TGL_INPUT,
+                NOINVOICE = inv,
+                KELOMPOK = Convert.ToString(r.KELOMPOK) ?? kelompok.Trim(),
+                JENIS = jns,
+                JENIS_BIAYA = jb,
+                JENISNERACA = jn,
+                KODE_PEMASOK = Convert.ToString(r.KODE_PEMASOK) ?? string.Empty,
+                KODE_KARYAWAN = Convert.ToString(r.KODE_KARYAWAN) ?? string.Empty,
+                NAMA_KARYAWAN = nmKar,
+                KETERANGAN = ket,
+                PERIODE = periode,
+                IsPeriodClosed = !string.IsNullOrWhiteSpace(periode) && closedPeriods.Contains(periode),
                 KasMasuk = masuk,
                 KasKeluar = keluar,
                 SaldoBerjalan = saldo
@@ -1013,6 +1079,35 @@ public sealed class ReportService
         decimal avgStruk = sumTx > 0 ? Math.Round(sumOmzet / sumTx, 0) : 0m;
         decimal hppPct = sumOmzet > 0 ? Math.Round(sumHpp / sumOmzet * 100m, 1) : 0m;
 
+        // Sinkron dengan Neraca Laba Rugi KASIR.exe: hitung Pendapatan Non-Ops & Beban Operasional dari PETTY_CASH (JENISNERACA)
+        decimal pendNonOps = 0m, bebanOps = 0m;
+        if (!isScoped)
+        {
+            var pcRows = await conn.QueryAsync<dynamic>("""
+                SELECT UPPER(TRIM(COALESCE(JENISNERACA, ''))) AS JN,
+                       COALESCE(SUM(COALESCE(KAS_MASUK, 0)), 0) AS MASUK,
+                       COALESCE(SUM(COALESCE(KAS_KELUAR, 0)), 0) AS KELUAR
+                FROM PETTY_CASH
+                WHERE COALESCE(TGL, TGL_INPUT) >= @From AND COALESCE(TGL, TGL_INPUT) < @ToNext
+                  AND TRIM(COALESCE(JENISNERACA, '')) <> ''
+                GROUP BY 1
+                """, new { From = dFrom, ToNext = dToNext });
+
+            foreach (var p in pcRows)
+            {
+                string jn = Convert.ToString(p.JN) ?? string.Empty;
+                decimal msk = Convert.ToDecimal(p.MASUK);
+                decimal klr = Convert.ToDecimal(p.KELUAR);
+                if (jn.Contains("PENDAPATAN"))
+                    pendNonOps += msk;
+                else if (jn.Contains("BIAYA") || jn.Contains("BEBAN") || jn.Contains("GAJI"))
+                    bebanOps += klr;
+            }
+        }
+
+        decimal labaBersih = sumLaba + pendNonOps - bebanOps;
+        decimal netMargin = sumOmzet > 0 ? Math.Round(labaBersih / sumOmzet * 100m, 1) : 0m;
+
         var meta = new ReportSummaryMeta
         {
             Total = rows.Count,
@@ -1021,7 +1116,7 @@ public sealed class ReportService
             Subtitle = $"Periode {FormatRange(dFrom, dTo)} · {BuildScopeLabel(master, divFilter, kelFilter)} · {Num(sumTx)} transaksi jual{(sumRet > 0 ? $", {Num(sumRet)} retur" : "")}",
             Kpi1Title = "Omzet Bersih",
             Kpi1Value = Rp(sumOmzet),
-            Kpi1Sub = sumPotongan > 0 ? $"Setelah potongan nota {Rp(sumPotongan)}" : $"{Num(sumTx)} struk penjualan",
+            Kpi1Sub = sumPotongan > 0 ? $"Setelah potongan nota {Rp(sumPotongan)} · Avg {Rp(avgStruk)}" : $"{Num(sumTx)} struk · Avg {Rp(avgStruk)}",
             Kpi2Title = "HPP Bersih",
             Kpi2Value = Rp(sumHpp),
             Kpi2Sub = $"{Pct(hppPct)} dari omzet bersih",
@@ -1030,9 +1125,11 @@ public sealed class ReportService
             Kpi3Sub = $"Margin kotor {Pct(avgMargin)}",
             Kpi3Progress = Math.Clamp((double)avgMargin, 0, 100),
             ShowKpi3Progress = true,
-            Kpi4Title = "Rata-rata Struk",
-            Kpi4Value = Rp(avgStruk),
-            Kpi4Sub = $"{Num(rows.Count)} hari aktif · {Num(sumRet)} retur",
+            Kpi4Title = isScoped ? "Rata-rata Struk" : "Laba Bersih",
+            Kpi4Value = isScoped ? Rp(avgStruk) : Rp(labaBersih),
+            Kpi4Sub = isScoped
+                ? $"{Num(rows.Count)} hari aktif · {Num(sumRet)} retur"
+                : $"Margin bersih {Pct(netMargin)} · Beban {Rp(bebanOps)}{(pendNonOps > 0 ? $" · Non-Ops +{Rp(pendNonOps)}" : "")}",
             ChartTitle = "Tren Laba / Rugi Harian",
             ChartSubtitle = "Perbandingan Omzet Bersih (batang) & Laba Kotor (garis) — penjualan TS dikurangi retur TR",
             PrimarySeriesLabel = "Omzet Bersih",
@@ -1046,7 +1143,7 @@ public sealed class ReportService
             CategoryPie = BuildCategoryPie(kelTotals.Select(x => (x.Key, x.Value.Label, x.Value.Omzet)), "currency"),
             Footnote = isScoped
                 ? "Saat filter Divisi/Kelompok aktif, omzet & HPP dihitung dari baris produk yang sesuai tanpa potongan nota header."
-                : "Rumus: Omzet Bersih = (TS − TR − Potongan Nota). Laba Kotor = Omzet Bersih − HPP Bersih."
+                : $"Rumus: Laba Kotor = Omzet Bersih − HPP. Laba Bersih = Laba Kotor + Pend. Non-Ops ({Rp(pendNonOps)}) − Beban Ops Petty Cash ({Rp(bebanOps)})."
         };
 
         return new ReportDataset(rows, meta);

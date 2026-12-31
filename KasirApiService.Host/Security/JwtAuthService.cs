@@ -45,5 +45,67 @@ public sealed class JwtAuthService
 
         return new JwtSecurityTokenHandler().WriteToken(token);
     }
+
+    public string GenerateSupervisorOverrideToken(AuthUserDto supervisor)
+    {
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_settings.JwtSecret));
+        var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+
+        var claims = new[]
+        {
+            new Claim("typ", "supervisor_override"),
+            new Claim("sup_id", supervisor.UsrId),
+            new Claim("sup_name", supervisor.NamaKaryawan),
+            new Claim("sup_level", supervisor.UsrLevel)
+        };
+
+        var token = new JwtSecurityToken(
+            issuer: _settings.JwtIssuer,
+            audience: _settings.JwtAudience,
+            claims: claims,
+            expires: DateTime.UtcNow.AddMinutes(15),
+            signingCredentials: creds);
+
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
+
+    public bool TryValidateSupervisorOverrideToken(string? token, out string supervisorId, out string supervisorName)
+    {
+        supervisorId = string.Empty;
+        supervisorName = string.Empty;
+        if (string.IsNullOrWhiteSpace(token)) return false;
+
+        try
+        {
+            var handler = new JwtSecurityTokenHandler();
+            var parameters = new TokenValidationParameters
+            {
+                ValidateIssuer = true,
+                ValidIssuer = _settings.JwtIssuer,
+                ValidateAudience = true,
+                ValidAudience = _settings.JwtAudience,
+                ValidateIssuerSigningKey = true,
+                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_settings.JwtSecret)),
+                ValidateLifetime = true,
+                ClockSkew = TimeSpan.FromMinutes(1)
+            };
+
+            var principal = handler.ValidateToken(token.Trim(), parameters, out _);
+            var typ = principal.FindFirst("typ")?.Value;
+            var level = principal.FindFirst("sup_level")?.Value ?? string.Empty;
+            bool isPriv = level.Equals("Administrator", StringComparison.OrdinalIgnoreCase)
+                || level.Equals("Supervisor", StringComparison.OrdinalIgnoreCase);
+            if (!string.Equals(typ, "supervisor_override", StringComparison.Ordinal) || !isPriv)
+                return false;
+
+            supervisorId = principal.FindFirst("sup_id")?.Value ?? string.Empty;
+            supervisorName = principal.FindFirst("sup_name")?.Value ?? supervisorId;
+            return !string.IsNullOrWhiteSpace(supervisorId);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }
 

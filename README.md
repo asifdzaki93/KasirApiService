@@ -102,3 +102,4 @@ Unduh rilis terbaru di halaman [Releases](https://github.com/asifdzaki93/KasirAp
 
 - Jangan pernah meng-commit `JwtSecret` produksi, file `db_override.json`, `ai_config.json`, `tunnel-state.json`, atau database produksi `DATA.FDB`.
 - Endpoint `/api/admin/db-config` dibatasi ketat hanya untuk permintaan loopback lokal (`127.0.0.1` / `::1`) tanpa header proxy eksternal.
+

@@ -27,7 +27,9 @@ public sealed class AuthAppController : ControllerBase
 
     [HttpPost("auth/login")]
     [AllowAnonymous]
-    public async Task<IActionResult> Login([FromBody] LoginRequest req)
+    public async Task<IActionResult> Login(
+        [FromBody] LoginRequest req,
+        [FromServices] ExtendedSettingsStore extStore)
     {
         var (ok, user, menus, error) = await _auth.LoginAsync(req.UsrId, req.Password);
         if (!ok || user is null)
@@ -38,7 +40,8 @@ public sealed class AuthAppController : ControllerBase
         {
             Token = token,
             User = new { user.UsrId, user.KodeKaryawan, user.NamaKaryawan, user.UsrLevel },
-            Menus = menus.Where(m => m.Tampil == 1)
+            Menus = menus.Where(m => m.Tampil == 1),
+            AndroidOnlineEnabled = extStore.GetBool("aktifAndroidOnline", false)
         }));
     }
 
@@ -77,6 +80,7 @@ public sealed class AuthAppController : ControllerBase
         if (!isPrivileged)
             return StatusCode(403, ApiResponse<object>.Fail("User bukan Administrator atau Supervisor."));
 
+        var overrideToken = _jwt.GenerateSupervisorOverrideToken(user);
         return Ok(ApiResponse<object>.Ok(new
         {
             Authorized = true,
@@ -88,13 +92,16 @@ public sealed class AuthAppController : ControllerBase
             Nama = user.NamaKaryawan,
             Level = lvl,
             UsrLevel = lvl,
+            OverrideToken = overrideToken,
             Message = "Otorisasi supervisor berhasil."
         }));
     }
 
     [HttpGet("app/health")]
     [AllowAnonymous]
-    public async Task<IActionResult> Health([FromServices] CloudflareTunnelService tunnel)
+    public async Task<IActionResult> Health(
+        [FromServices] CloudflareTunnelService tunnel,
+        [FromServices] ExtendedSettingsStore extStore)
     {
         var (connected, ver, err) = await _db.PingAsync();
         if (!connected)
@@ -119,6 +126,7 @@ public sealed class AuthAppController : ControllerBase
             SettingIniPath = _db.Settings.ResolvedSettingIniPath ?? string.Empty,
             InstallRoot = _db.Settings.ResolvedInstallRoot,
             DatabaseSource = _db.Settings.DatabaseResolutionSource,
+            AndroidOnlineEnabled = extStore.GetBool("aktifAndroidOnline", false),
             ServerDate = serverDate
         }));
     }

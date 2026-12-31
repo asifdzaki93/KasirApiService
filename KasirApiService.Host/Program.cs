@@ -90,6 +90,7 @@ public partial class Program
         builder.Services.AddSingleton<IExtendedSettingsProvider>(sp => sp.GetRequiredService<ExtendedSettingsStore>());
         builder.Services.AddSingleton<CompanyProfileService>();
         builder.Services.AddSingleton<AiConfigService>();
+        builder.Services.AddSingleton<AiSkillService>();
         builder.Services.AddScoped<AiAnalystReadOnlyTools>();
         builder.Services.AddScoped<AiAnalystOrchestratorService>();
         builder.Services.AddHttpClient();
@@ -173,6 +174,7 @@ public partial class Program
         app.UseCors();
         app.UseAuthentication();
         app.UseAuthorization();
+        app.UseMiddleware<AndroidAccessMiddleware>();
         app.UseMiddleware<IdempotencyMiddleware>();
         app.MapControllers();
 

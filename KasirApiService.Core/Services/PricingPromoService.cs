@@ -4,6 +4,14 @@ using KasirApiService.Core.Data;
 
 namespace KasirApiService.Core.Services;
 
+public sealed class ItemWholesaleTierQuoteDto
+{
+    public int Tier { get; set; }
+    public int MinQty { get; set; }
+    public int MaxQty { get; set; }
+    public decimal Harga { get; set; }
+}
+
 public sealed class ItemPriceQuote
 {
     public string KodeBarang { get; set; } = string.Empty;
@@ -20,10 +28,12 @@ public sealed class ItemPriceQuote
     public decimal StokAkhir { get; set; }
     public int PoinItem { get; set; }
     public int StPoinItem { get; set; }
+    public int DptVoucher { get; set; } = 1;
     public string SumberHarga { get; set; } = "Normal";
     public string? KodeBarangBonus { get; set; }
     public string? NamaBarangBonus { get; set; }
     public decimal BonusHarga { get; set; }
+    public List<ItemWholesaleTierQuoteDto> WholesaleTiers { get; set; } = [];
 }
 
 public sealed class CartTotalPromoResult
@@ -54,6 +64,8 @@ public sealed class PricingPromoService
 
         var keyClean = kodeOrBarcode.Trim();
         string? autoSatuanFromBarcode = null;
+        bool aktifMultiSatuan = _extSettings is null || _extSettings.GetBool("aktifMultiSatuan", true);
+        bool tampilHrgGrosir = _extSettings?.GetBool("tampilHrgGrosir", false) ?? false;
 
         var item = await conn.QueryFirstOrDefaultAsync<dynamic>("""
             SELECT FIRST 1
@@ -65,6 +77,7 @@ public sealed class PricingPromoService
                 COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
                 COALESCE(POIN, 0) AS POIN,
                 COALESCE(STPOIN, 0) AS STPOIN,
+                COALESCE(DPT_VOUCHER, 1) AS DPT_VOUCHER,
                 COALESCE(MARGIN1, 0) AS MARGIN1, COALESCE(MARGIN2, 0) AS MARGIN2,
                 COALESCE(MARGIN3, 0) AS MARGIN3, COALESCE(MARGIN4, 0) AS MARGIN4,
                 COALESCE(MARGIN5, 0) AS MARGIN5,
@@ -84,12 +97,14 @@ public sealed class PricingPromoService
 
         if (item is null)
         {
-            // Fallback 1: cek barcode multi-satuan di KONVERSI_SATUAN.SBARCODE
-            var unitMatch = await conn.QueryFirstOrDefaultAsync<dynamic>("""
-                SELECT FIRST 1 TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(KODE_SATUAN) AS KODE_SATUAN
-                FROM KONVERSI_SATUAN
-                WHERE UPPER(TRIM(SBARCODE)) = UPPER(@Key)
-                """, new { Key = keyClean });
+            // Fallback 1: cek barcode multi-satuan di KONVERSI_SATUAN.SBARCODE (hanya bila aktifMultiSatuan)
+            dynamic? unitMatch = aktifMultiSatuan
+                ? await conn.QueryFirstOrDefaultAsync<dynamic>("""
+                    SELECT FIRST 1 TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(KODE_SATUAN) AS KODE_SATUAN
+                    FROM KONVERSI_SATUAN
+                    WHERE UPPER(TRIM(SBARCODE)) = UPPER(@Key)
+                    """, new { Key = keyClean })
+                : null;
             if (unitMatch is not null)
             {
                 autoSatuanFromBarcode = Convert.ToString(unitMatch.KODE_SATUAN)?.Trim();
@@ -103,6 +118,7 @@ public sealed class PricingPromoService
                         COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
                         COALESCE(POIN, 0) AS POIN,
                         COALESCE(STPOIN, 0) AS STPOIN,
+                        COALESCE(DPT_VOUCHER, 1) AS DPT_VOUCHER,
                         COALESCE(MARGIN1, 0) AS MARGIN1, COALESCE(MARGIN2, 0) AS MARGIN2,
                         COALESCE(MARGIN3, 0) AS MARGIN3, COALESCE(MARGIN4, 0) AS MARGIN4,
                         COALESCE(MARGIN5, 0) AS MARGIN5,
@@ -131,6 +147,7 @@ public sealed class PricingPromoService
                         COALESCE(STOK_AKHIR, 0) AS STOK_AKHIR,
                         COALESCE(POIN, 0) AS POIN,
                         COALESCE(STPOIN, 0) AS STPOIN,
+                        COALESCE(DPT_VOUCHER, 1) AS DPT_VOUCHER,
                         COALESCE(MARGIN1, 0) AS MARGIN1, COALESCE(MARGIN2, 0) AS MARGIN2,
                         COALESCE(MARGIN3, 0) AS MARGIN3, COALESCE(MARGIN4, 0) AS MARGIN4,
                         COALESCE(MARGIN5, 0) AS MARGIN5,
@@ -165,15 +182,17 @@ public sealed class PricingPromoService
 
         string kodeBarang = item.KODE_BARANG;
         string satuanDasar = Convert.ToString(item.SATUAN)?.Trim() ?? "PCS";
-        string effectiveSatuan = !string.IsNullOrWhiteSpace(satuanJual)
-            ? satuanJual.Trim()
-            : (!string.IsNullOrWhiteSpace(autoSatuanFromBarcode) ? autoSatuanFromBarcode! : satuanDasar);
+        string effectiveSatuan = !aktifMultiSatuan
+            ? satuanDasar
+            : (!string.IsNullOrWhiteSpace(satuanJual)
+                ? satuanJual.Trim()
+                : (!string.IsNullOrWhiteSpace(autoSatuanFromBarcode) ? autoSatuanFromBarcode! : satuanDasar));
         decimal jmlKonversi = 1m;
         decimal harga = Convert.ToDecimal(item.HRG_JUAL);
         string sumber = "Normal";
 
         // 1. Multi-satuan conversion check
-        if (!string.Equals(effectiveSatuan, satuanDasar, StringComparison.OrdinalIgnoreCase))
+        if (aktifMultiSatuan && !string.Equals(effectiveSatuan, satuanDasar, StringComparison.OrdinalIgnoreCase))
         {
             var conv = await conn.QueryFirstOrDefaultAsync<dynamic>("""
                 SELECT FIRST 1 COALESCE(JML_KONVERSI, 1) AS JML_KONVERSI, COALESCE(HRG_PERSATUAN, 0) AS HRG_PERSATUAN
@@ -245,16 +264,30 @@ public sealed class PricingPromoService
 
         // 3. Tiered wholesale price (HRGTINGKAT1..5, base unit)
         bool aktifHargaBertingkat = _extSettings is null || _extSettings.GetBool("aktifHargaBertingkat", true);
+        var wholesaleTiers = new List<ItemWholesaleTierQuoteDto>();
+        var tiers = new (decimal min, decimal max, decimal price, int idx)[]
+        {
+            (Convert.ToDecimal(item.T1MIN), Convert.ToDecimal(item.T1MAX), Convert.ToDecimal(item.T1HRG), 1),
+            (Convert.ToDecimal(item.T2MIN), Convert.ToDecimal(item.T2MAX), Convert.ToDecimal(item.T2HRG), 2),
+            (Convert.ToDecimal(item.T3MIN), Convert.ToDecimal(item.T3MAX), Convert.ToDecimal(item.T3HRG), 3),
+            (Convert.ToDecimal(item.T4MIN), Convert.ToDecimal(item.T4MAX), Convert.ToDecimal(item.T4HRG), 4),
+            (Convert.ToDecimal(item.T5MIN), Convert.ToDecimal(item.T5MAX), Convert.ToDecimal(item.T5HRG), 5),
+        };
+        foreach (var (min, max, price, idx) in tiers)
+        {
+            if (price > 0m)
+            {
+                wholesaleTiers.Add(new ItemWholesaleTierQuoteDto
+                {
+                    Tier = idx,
+                    MinQty = (int)min,
+                    MaxQty = (int)max,
+                    Harga = price
+                });
+            }
+        }
         if (aktifHargaBertingkat && jmlKonversi == 1m)
         {
-            var tiers = new (decimal min, decimal max, decimal price, int idx)[]
-            {
-                (Convert.ToDecimal(item.T1MIN), Convert.ToDecimal(item.T1MAX), Convert.ToDecimal(item.T1HRG), 1),
-                (Convert.ToDecimal(item.T2MIN), Convert.ToDecimal(item.T2MAX), Convert.ToDecimal(item.T2HRG), 2),
-                (Convert.ToDecimal(item.T3MIN), Convert.ToDecimal(item.T3MAX), Convert.ToDecimal(item.T3HRG), 3),
-                (Convert.ToDecimal(item.T4MIN), Convert.ToDecimal(item.T4MAX), Convert.ToDecimal(item.T4HRG), 4),
-                (Convert.ToDecimal(item.T5MIN), Convert.ToDecimal(item.T5MAX), Convert.ToDecimal(item.T5HRG), 5),
-            };
             foreach (var (min, max, price, idx) in tiers)
             {
                 if (price > 0 && qty >= min && (max <= 0 || qty <= max))
@@ -404,10 +437,12 @@ public sealed class PricingPromoService
             StokAkhir = Convert.ToDecimal(item.STOK_AKHIR),
             PoinItem = Convert.ToInt32(item.POIN),
             StPoinItem = Convert.ToInt32(item.STPOIN),
+            DptVoucher = Convert.ToInt32(item.DPT_VOUCHER ?? 1),
             SumberHarga = sumber,
             KodeBarangBonus = kodeBarangBonus,
             NamaBarangBonus = namaBarangBonus,
-            BonusHarga = bonusHarga
+            BonusHarga = bonusHarga,
+            WholesaleTiers = tampilHrgGrosir ? wholesaleTiers : []
         };
     }
 

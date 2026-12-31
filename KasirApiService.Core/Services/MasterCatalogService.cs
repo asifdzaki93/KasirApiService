@@ -491,14 +491,15 @@ public sealed class MasterCatalogService
         bool forceRefresh = false,
         string? satuan = null,
         string? rak = null,
-        string? pemasok = null)
+        string? pemasok = null,
+        string? searchBy = null)
     {
         var snap = await GetSnapshotAsync(forceRefresh);
         limit = Math.Clamp(limit, 1, 200);
         int currentPage = page.HasValue ? Math.Max(1, page.Value) : (offset / limit) + 1;
         int skip = page.HasValue ? (currentPage - 1) * limit : Math.Max(0, offset);
 
-        var filtered = ApplyFilter(snap.Items, q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, satuan, rak, pemasok).ToList();
+        var filtered = ApplyFilter(snap.Items, q, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, satuan, rak, pemasok, searchBy).ToList();
         bool desc = string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase);
 
         IOrderedEnumerable<CatalogItem> sorted = (sortBy?.ToLowerInvariant()) switch
@@ -740,9 +741,11 @@ public sealed class MasterCatalogService
         string? stockStatus,
         string? satuan = null,
         string? rak = null,
-        string? pemasok = null)
+        string? pemasok = null,
+        string? searchBy = null)
     {
         var query = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+        var sb = string.IsNullOrWhiteSpace(searchBy) ? string.Empty : searchBy.Trim().ToUpperInvariant();
         var div = string.IsNullOrWhiteSpace(divisi) ? null : divisi.Trim();
         var kel = string.IsNullOrWhiteSpace(kelompok) ? null : kelompok.Trim();
         var sat = string.IsNullOrWhiteSpace(satuan) ? null : satuan.Trim();
@@ -769,13 +772,20 @@ public sealed class MasterCatalogService
             if (jns is not null && !string.Equals(item.Jenis, jns, StringComparison.OrdinalIgnoreCase)) continue;
             if (konsi.HasValue && item.Konsinyasi != konsi.Value) continue;
 
-            if (query is not null &&
-                !item.NamaBarang.Contains(query, StringComparison.OrdinalIgnoreCase) &&
-                !item.KodeBarang.Contains(query, StringComparison.OrdinalIgnoreCase) &&
-                !item.Barcode.Contains(query, StringComparison.OrdinalIgnoreCase) &&
-                !item.Barcode2.Contains(query, StringComparison.OrdinalIgnoreCase))
+            if (query is not null)
             {
-                continue;
+                bool matched = sb switch
+                {
+                    "NAMA" or "NAMA_BARANG" => item.NamaBarang.Contains(query, StringComparison.OrdinalIgnoreCase),
+                    "KODE" or "KODE_BARANG" => item.KodeBarang.Contains(query, StringComparison.OrdinalIgnoreCase),
+                    "BARCODE" => item.Barcode.Contains(query, StringComparison.OrdinalIgnoreCase)
+                                 || item.Barcode2.Contains(query, StringComparison.OrdinalIgnoreCase),
+                    _ => item.NamaBarang.Contains(query, StringComparison.OrdinalIgnoreCase)
+                         || item.KodeBarang.Contains(query, StringComparison.OrdinalIgnoreCase)
+                         || item.Barcode.Contains(query, StringComparison.OrdinalIgnoreCase)
+                         || item.Barcode2.Contains(query, StringComparison.OrdinalIgnoreCase)
+                };
+                if (!matched) continue;
             }
 
             switch (st)

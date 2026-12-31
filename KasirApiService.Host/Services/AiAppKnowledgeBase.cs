@@ -13,7 +13,7 @@ public sealed record AppGuideTopic(
 
 /// <summary>
 /// Basis pengetahuan panduan penggunaan SIMPOS (BackOffice Desktop, FrontDesk Kasir,
-/// serta pengaturan Printer, Logo, Backup, dan Cloudflare Tunnel).
+/// Keuangan 5-tab, Utility, serta pengaturan Printer, Logo, Backup, dan Cloudflare Tunnel).
 /// </summary>
 public static class AiAppKnowledgeBase
 {
@@ -25,9 +25,9 @@ public static class AiAppKnowledgeBase
             ["pembelian", "beli", "po", "order", "grn", "kulakan", "terima barang", "input pembelian", "faktur beli", "harga jual master"],
             [
                 "Buka menu **Pembelian** lalu klik tombol **Input Pembelian** (atau **Buat Order PO**).",
-                "Pilih **Pemasok**, **Gudang**, dan **Cara Bayar** (Tunai/Kredit/Transfer).",
+                "Pilih **Pemasok**, **Gudang**, dan **Cara Bayar** (Tunai/Kredit/Transfer/Giro).",
                 "Scan barcode atau tekan **F10** untuk mencari barang secara cepat. Untuk menerima dari PO yang sudah ada, tekan **F6 Cari Order**.",
-                "Atur Qty, Harga Beli, Diskon, Biaya Lain, dan aktifkan centang **Update harga jual master** bila ingin harga jual ikut diperbarui.",
+                "Atur Qty, Harga Beli, Diskon, Biaya Lain, tanggal kedaluwarsa (jika ada), dan aktifkan centang **Update harga jual master** bila ingin harga jual ikut diperbarui.",
                 "Tekan **F4 Simpan Transaksi**. Setelah tersimpan, klik tombol PDF untuk melihat atau mencetak bukti PO/GRN."
             ],
             "F4 Simpan · F5 Kosongkan · F6 Cari Order PO · F10 Cari Barang · Esc Keluar",
@@ -120,16 +120,30 @@ public static class AiAppKnowledgeBase
             new AnalystActionLinkDto("Buka Retur Pembelian", "purchase-return", null, "\uE72B")),
 
         new("receivables-payables",
-            "Piutang Pelanggan & Hutang Pemasok (Cicilan)",
+            "Piutang Pelanggan (AR) & Hutang Pemasok (AP) — Cicilan",
             "BackOffice",
-            ["piutang", "hutang", "utang", "cicilan", "jatuh tempo", "bayar hutang", "tagih piutang", "tempo", "kredit"],
+            ["piutang", "hutang", "utang", "cicilan", "jatuh tempo", "bayar hutang", "tagih piutang", "tempo", "kredit", "ar", "ap", "bayar cicilan"],
             [
-                "Untuk **Piutang Pelanggan**: buka **Penjualan → tab Piutang & Cicilan**, pilih nota kredit yang belum lunas, lalu catat pembayaran cicilan.",
-                "Untuk **Hutang Pemasok**: buka **Pembelian → tab Hutang & Cicilan**, pilih faktur pembelian kredit, lalu input pelunasan/cicilan.",
-                "Anda juga bisa menanyakan ke Asisten AI: *Cek piutang & hutang jatuh tempo* untuk rekap cepat."
+                "Untuk **Piutang Pelanggan (AR)**: buka **Keuangan → tab Piutang (AR)** (atau **Penjualan → Piutang & Cicilan**). Pilih nota kredit yang belum lunas untuk melihat rincian barang, uang muka (DP), sisa piutang, dan klik **Bayar Cicilan**.",
+                "Untuk **Hutang Pemasok (AP)**: buka **Keuangan → tab Hutang (AP)** (atau **Pembelian → Hutang & Cicilan**), pilih faktur kredit, lalu catat pelunasan atau pembayaran bertahap.",
+                "Anda juga bisa menanyakan langsung ke Asisten AI: *Cek piutang & hutang jatuh tempo* untuk rekap cepat."
             ],
             null,
-            new AnalystActionLinkDto("Buka Piutang Pelanggan", "sales", "receivables", "\uE8C7")),
+            new AnalystActionLinkDto("Buka Piutang (AR) di Keuangan", "finance", "receivables", "\uE8C7")),
+
+        new("finance-hub",
+            "Keuangan (5 Tab: Buku Kas, Setoran & Shift, Hutang AP, Piutang AR, Bilyet Giro)",
+            "BackOffice",
+            ["keuangan", "kas", "buku kas", "petty cash", "mutasi kas", "shift", "setoran kasir", "tutup kasir", "uang laci", "bilyet giro", "giro", "cair giro", "pencairan giro"],
+            [
+                "Buka menu **Keuangan** di sidebar kiri yang memiliki **5 tab terpadu**:",
+                "1) **Buku Kas**: catat kas masuk/keluar per kelompok (`Kantor`, `Bank`, `Kasir`) serta tombol **Mutasi Kas** untuk transfer saldo antar akun.",
+                "2) **Setoran & Shift**: pantau buka/tutup shift kasir, selisih uang laci, dan cetak PDF bukti setoran.",
+                "3) **Hutang (AP)** & 4) **Piutang (AR)**: lihat kartu rincian barang + cicilan yang identik dengan menu Pembelian/Penjualan dan bayar cicilan langsung.",
+                "5) **Bilyet Giro**: pantau giro aktif/jatuh tempo dan klik **Cairkan Giro** (bisa otomatis tercatat ke Buku Kas)."
+            ],
+            null,
+            new AnalystActionLinkDto("Buka Menu Keuangan", "finance", "cash", "\uE8C7")),
 
         new("stock-opname",
             "Stok Opname (Fullpage) & Penyesuaian Stok",
@@ -150,28 +164,17 @@ public static class AiAppKnowledgeBase
             ["inventori", "gudang", "kartu stok", "mutasi", "transfer stok", "promo", "diskon", "voucher"],
             [
                 "Buka menu **Inventori**.",
-                "Gunakan tab **Stok Gudang** untuk mengecek saldo tiap gudang, **Kartu Stok** untuk melacak riwayat keluar-masuk per item, **Mutasi Cabang** untuk kirim/terima stok antar gudang, dan **Promo / Voucher** untuk mengatur diskon."
+                "Gunakan tab **Stok Gudang** (klik baris barang untuk membuka panel detail & **Kartu Stok** di kanan), tab **Kartu Stok**, **Mutasi Cabang** untuk kirim/terima stok antar gudang, serta **Promo / Voucher** untuk mengatur diskon."
             ],
             null,
             new AnalystActionLinkDto("Buka Inventori", "inventory", "stock", "\uE7B8")),
-
-        new("finance-shift",
-            "Keuangan: Petty Cash, Mutasi Kas, Shift & Setoran Kasir",
-            "BackOffice",
-            ["keuangan", "kas", "petty cash", "mutasi kas", "shift", "setoran kasir", "tutup kasir", "uang laci"],
-            [
-                "Buka menu **Keuangan**.",
-                "Catat pengeluaran/pemasukan kecil di tab **Petty Cash**, pantau perpindahan saldo di **Mutasi Kas**, dan periksa penutupan shift di **Setoran Shift** (tersedia tombol PDF bukti setoran di tiap baris)."
-            ],
-            null,
-            new AnalystActionLinkDto("Buka Keuangan", "finance", "cash", "\uE8C7")),
 
         new("reports-analytics",
             "Beranda Analitik (6 Hub Strategis) & Ekspor CSV / Laporan PDF",
             "BackOffice",
             ["beranda", "analitik", "hub", "grafik", "dashboard", "csv", "ekspor", "laporan penjualan", "laporan pembelian", "omzet", "laba rugi", "belanja"],
             [
-                "Menu **Beranda** kini terbagi menjadi **6 Hub Analitik Strategis**: (1) **Penjualan & Performa Produk** (*Per Produk, Divisi, Kelompok, Detail Transaksi*), (2) **Laba, Rugi & Tren** (*Harian/Bulanan*), (3) **Waktu & Metode Bayar** (*Per Jam, Cara Bayar, Detail Kartu*), (4) **Kesehatan Stok & Restock** (*Semua, Minimum, Over, Kosong, Dead Stock, Nilai Modal, Akan Expired, Forecast*), (5) **Pembelian & Belanja Pemasok** (*Transaksi, Per Pemasok, Retur*), dan (6) **Konsinyasi & Kinerja Tim** (*Konsinyasi, Komisi Salesman*).",
+                "Menu **Beranda** terbagi menjadi **6 Hub Analitik Strategis**: (1) **Penjualan & Performa Produk** (*Per Produk, Divisi, Kelompok, Detail Transaksi*), (2) **Laba, Rugi & Tren** (*Harian/Bulanan*), (3) **Waktu & Metode Bayar** (*Per Jam, Cara Bayar, Detail Kartu*), (4) **Kesehatan Stok & Restock** (*Semua, Minimum, Over, Kosong, Dead Stock, Nilai Modal, Akan Expired, Forecast*), (5) **Pembelian & Belanja Pemasok** (*Transaksi, Per Pemasok, Retur*), dan (6) **Konsinyasi & Kinerja Tim** (*Konsinyasi, Komisi Salesman*).",
                 "Pada tabel **Detail Transaksi** penjualan maupun pembelian, klik panah baris (`▸`) untuk membuka **anak tabel rincian barang** langsung di bawah transaksi tersebut.",
                 "Klik **Export CSV** untuk spreadsheet, atau **Laporan PDF** untuk membuka versi cetak A4 dengan filter dan urutan yang sama persis."
             ],
@@ -179,7 +182,7 @@ public static class AiAppKnowledgeBase
             new AnalystActionLinkDto("Buka Beranda Analitik", "reports", null, "\uE9D9")),
 
         new("pdf-reports",
-            "Laporan PDF (23 Jenis Dokumen A4 Siap Cetak)",
+            "Laporan PDF (Dokumen A4 Siap Cetak)",
             "BackOffice",
             ["laporan pdf", "cetak laporan", "23 laporan", "pdf laporan", "posisi stok", "dead stock", "forecast", "komisi salesman", "expired"],
             [
@@ -204,16 +207,16 @@ public static class AiAppKnowledgeBase
             new AnalystActionLinkDto("Buka Laporan PDF", "pdf-reports", null, "\uEA90")),
 
         new("store-logo",
-            "Pengaturan Toko & Upload Logo Perusahaan (Header PDF/Nota)",
-            "Pengaturan",
+            "Pengaturan Toko & Upload Logo Perusahaan (Utility)",
+            "Utility",
             ["logo", "upload logo", "ganti logo", "hapus logo", "profil toko", "nama toko", "alamat toko", "header pdf", "kop nota", "pengaturan toko"],
             [
-                "Buka menu **Admin → tab Pengaturan Toko**.",
-                "Atur Nama Toko, Alamat, Nomor Telepon, serta catatan footer struk/nota.",
-                "Pada bagian **Logo Perusahaan**, klik upload untuk memilih gambar logo (PNG/JPG). Logo ini otomatis tampil seragam di seluruh header Laporan PDF dan dokumen transaksi."
+                "Buka menu **Utility → tab Pengaturan Toko**.",
+                "Atur Nama Toko, Alamat, Nomor Telepon, catatan footer struk/nota, serta aturan poin & stok.",
+                "Pada bagian **Profil & Logo Toko**, klik upload untuk memilih gambar logo (PNG/JPG). Logo ini otomatis tampil seragam di seluruh header Laporan PDF dan dokumen transaksi."
             ],
             null,
-            new AnalystActionLinkDto("Buka Admin & Pengaturan Toko", "admin", "settings", "\uE713")),
+            new AnalystActionLinkDto("Buka Utility · Pengaturan Toko", "utility", "settings", "\uE90F")),
 
         new("printer-setup",
             "Pengaturan Printer (Thermal 80mm, Barcode Label & A4)",
@@ -228,41 +231,40 @@ public static class AiAppKnowledgeBase
             new AnalystActionLinkDto("Buka Pengaturan Printer", "settings", "printer", "\uE749")),
 
         new("users-backup-tunnel",
-            "User, Hak Akses, Backup Database & Cloudflare Tunnel",
-            "Admin",
-            ["user", "pengguna", "hak akses", "password", "sandi", "backup", "restore", "tunnel", "cloudflare", "windows service", "auto start", "koneksi", "server"],
+            "Utility: User, Hak Akses, Audit Log, Backup, Excel & Referensi",
+            "Utility",
+            ["utility", "admin", "user", "pengguna", "hak akses", "password", "sandi", "audit log", "periode", "backup", "restore", "excel", "ekspor excel", "impor excel", "referensi", "tunnel", "cloudflare", "windows service", "auto start", "koneksi", "server"],
             [
-                "Buka menu **Admin**.",
-                "Gunakan tab **User** untuk mengelola akun dan hak akses menu masing-masing karyawan.",
-                "Gunakan tab **Maintenance / Backup** untuk membuat cadangan database toko secara berkala.",
-                "Pada aplikasi API/Tunnel, aktifkan opsi **Install Windows Service** agar layanan API & URL Tunnel otomatis berjalan kembali saat komputer Windows dinyalakan."
+                "Buka menu **Utility** di sidebar kiri.",
+                "Gunakan tab **User & Akses** untuk mengelola akun dan hak akses menu karyawan, tab **Audit Log** untuk memantau jejak aktivitas, dan tab **Referensi** untuk satuan/rekening.",
+                "Gunakan tab **Periode & Backup** untuk tutup periode dan cadangan database secara berkala, atau tab **Ekspor & Impor Excel** untuk olah data massal 8-sheet.",
+                "Pada aplikasi API/Tunnel, aktifkan opsi **Install Windows Service** agar layanan API & URL Tunnel otomatis berjalan kembali saat Windows dinyalakan."
             ],
             null,
-            new AnalystActionLinkDto("Buka Menu Admin", "admin", "users", "\uE713")),
+            new AnalystActionLinkDto("Buka Menu Utility", "utility", "users", "\uE90F")),
 
         new("frontdesk-pos",
-            "Panduan FrontDesk (Aplikasi Kasir & Shortcut Keyboard)",
+            "Panduan FrontDesk (Aplikasi Kasir, Kredit Member & Shortcut)",
             "FrontDesk",
-            ["frontdesk", "kasir", "pos", "scan barcode", "bayar", "kembalian", "pending", "recall", "laci", "drawer", "shortcut", "tombol kasir", "tukar poin", "multi qty"],
+            ["frontdesk", "kasir", "pos", "scan barcode", "bayar", "kembalian", "kredit member", "kredit kasir", "pelanggan umum", "pending", "recall", "laci", "drawer", "shortcut", "tombol kasir", "tukar poin", "multi qty"],
             [
                 "Scan barcode langsung di kotak utama. Untuk beli banyak sekaligus ketik **`5*barcode`** lalu Enter.",
-                "Tekan **`F10`** untuk membuka **Cari Barang Cepat** (tampilan 2-panel menampilkan produk terlaris & detail stok/harga).",
-                "Tekan **`F2`** untuk mengubah qty atau harga item di keranjang.",
-                "Tekan **`F4`** untuk membuka layar pembayaran (**Tunai** dengan hitung kembalian langsung, **Non-Tunai**, atau **Kredit**).",
-                "Gunakan **`Ctrl+P`** untuk menunda (Pending) transaksi, **`Ctrl+R`** untuk memanggil kembali (Recall), **`Ctrl+L`** untuk membuka laci kasir, dan **`Ctrl+T`** untuk tukar poin member."
+                "Tekan **`F10`** untuk membuka **Cari Barang Cepat** (2-panel: produk terlaris & detail stok/harga) dan **`F2`** untuk mengubah qty atau harga di keranjang.",
+                "Tekan **`F4`** untuk membuka layar pembayaran (**Tunai**, **Non-Tunai**, atau **Kredit**). Catatan: pembayaran **Kredit khusus untuk Member aktif yang belum kedaluwarsa** — gunakan kotak **Pilih Member** langsung di layar bayar `F4` jika sebelumnya masih Pelanggan Umum/Tunai.",
+                "Gunakan **`Ctrl+P`** untuk menunda (Pending), **`Ctrl+R`** untuk Recall, **`Ctrl+L`** untuk buka laci kasir, dan **`Ctrl+T`** untuk tukar poin member."
             ],
             "F2 Edit · F4 Bayar · F10 Cari Barang · Ctrl+P Pending · Ctrl+R Recall · Ctrl+L Laci · Ctrl+T Poin",
             new AnalystActionLinkDto("Buka Riwayat Penjualan", "sales", "history", "\uE7BF")),
 
         new("ai-copilot",
-            "Cara Pakai Asisten AI & Panel Tanya AI Samping",
+            "Cara Pakai Asisten AI, Panel Tanya AI & Diskusi Strategis",
             "BackOffice",
-            ["asisten ai", "tanya ai", "copilot", "ai", "drawer ai", "ctrl+shift+a", "riwayat chat", "bantuan"],
+            ["asisten ai", "tanya ai", "copilot", "ai", "drawer ai", "ctrl+shift+a", "riwayat chat", "bantuan", "diskusi strategis"],
             [
                 "Klik tombol **Tanya AI** di kanan atas halaman mana pun atau tekan **`Ctrl+Shift+A`** untuk membuka panel samping tanpa meninggalkan pekerjaan.",
-                "Panel otomatis membaca konteks halaman atau dokumen **PDF** yang sedang terbuka (Laporan PDF maupun Penampil PDF Multi-Tab).",
-                "Jika Anda bingung cara menggunakan menu tertentu, tanya langsung (mis. *\"cara atur logo\"*, *\"cara input konsinyasi\"*) dan klik **tombol aksi** di bawah jawaban untuk langsung menuju halaman tersebut.",
-                "Klik ikon **Perluas** di pojok kanan atas panel untuk membuka halaman penuh **Asisten AI** lengkap dengan riwayat percakapan."
+                "Panel otomatis membaca konteks halaman, tabel, atau dokumen **PDF** yang sedang terbuka (Laporan PDF maupun Penampil PDF Multi-Tab).",
+                "Anda dapat meminta cek data toko, panduan fitur ber-tautan langsung, maupun **diskusi strategis bisnis** (mis. cara mengurangi dead stock, simulasi margin promo, atau prioritas alokasi modal kulakan).",
+                "Klik ikon **Perluas** di pojok kanan atas panel untuk membuka halaman penuh **Asisten AI** lengkap dengan filter periode, gudang, dan riwayat percakapan."
             ],
             "Ctrl+Shift+A Buka/Tutup Panel Tanya AI",
             null)
@@ -315,4 +317,3 @@ public static class AiAppKnowledgeBase
             .ToList();
     }
 }
-

@@ -566,6 +566,154 @@ public sealed class InventoryPurchasingService
 
     public async Task<object> PayPayableAsync(string notrans, InstallmentPayRequest req, string kodeKaryawan, string namaKaryawan)
     {
+        return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+            await PayPayableInTransactionAsync(conn, tx, notrans, req, kodeKaryawan, namaKaryawan, req.AutoPostToCashBook, req.CashBookGroup));
+    }
+
+    public async Task<object> BatchPayPayablesAsync(
+        IReadOnlyList<(string Notrans, int SetoranKe, decimal JmlBayar, decimal Potongan, decimal Denda, string? Keterangan)> items,
+        string caraBayar,
+        DateTime tglBayar,
+        string? kodeBank,
+        string? noRef,
+        string? noBg,
+        DateTime? tglBg,
+        string? keterangan,
+        bool autoPostToCashBook,
+        string? cashBookGroup,
+        string kodeKaryawan,
+        string namaKaryawan)
+    {
+        if (items is null || items.Count == 0)
+            throw new ArgumentException("Daftar pembayaran hutang tidak boleh kosong.");
+
+        var cara = string.IsNullOrWhiteSpace(caraBayar) ? "Tunai" : caraBayar.Trim();
+        var tgl = tglBayar.Date;
+        var extraParts = new List<string> { $"Bayar {cara}" };
+        if (!string.IsNullOrWhiteSpace(kodeBank)) extraParts.Add($"Bank: {kodeBank.Trim()}");
+        if (!string.IsNullOrWhiteSpace(noRef)) extraParts.Add($"Ref: {noRef.Trim()}");
+        if (!string.IsNullOrWhiteSpace(noBg)) extraParts.Add($"BG: {noBg.Trim()}");
+        var metaTag = string.Join(" · ", extraParts);
+
+        return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            int paid = 0;
+            decimal totalBayar = 0m, totalPotongan = 0m, totalDenda = 0m;
+            var results = new List<object>();
+            var notransSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string? firstSupplierCode = null;
+
+            foreach (var it in items)
+            {
+                if (it.JmlBayar <= 0m && it.Potongan <= 0m) continue;
+                var rawNote = !string.IsNullOrWhiteSpace(it.Keterangan) ? it.Keterangan.Trim() : keterangan?.Trim();
+                var fullNote = string.IsNullOrWhiteSpace(rawNote) ? metaTag : $"{metaTag} · {rawNote}";
+                if (fullNote.Length > 200) fullNote = fullNote[..197] + "...";
+
+                var r = await PayPayableInTransactionAsync(conn, tx, it.Notrans, new InstallmentPayRequest
+                {
+                    SetoranKe = it.SetoranKe,
+                    JmlBayar = it.JmlBayar,
+                    Potongan = it.Potongan,
+                    Denda = it.Denda,
+                    CaraBayar = cara,
+                    TglBayar = tgl,
+                    KodeBank = kodeBank,
+                    NoRef = noRef,
+                    Keterangan = fullNote,
+                    AutoPostToCashBook = false
+                }, kodeKaryawan, namaKaryawan, false, null);
+
+                if (firstSupplierCode is null)
+                {
+                    firstSupplierCode = await conn.ExecuteScalarAsync<string?>(
+                        "SELECT FIRST 1 TRIM(COALESCE(KODE_PEMASOK, '')) FROM TRANS_BELI WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",
+                        new { N = it.Notrans.Trim() }, tx);
+                }
+
+                results.Add(r);
+                notransSet.Add(it.Notrans.Trim());
+                totalBayar += it.JmlBayar;
+                totalPotongan += it.Potongan;
+                totalDenda += it.Denda;
+                paid++;
+            }
+
+            if (paid == 0)
+                throw new ArgumentException("Tidak ada nominal pembayaran atau potongan yang valid.");
+
+            bool isGiro = cara.Equals("Giro", StringComparison.OrdinalIgnoreCase);
+            if (isGiro && !string.IsNullOrWhiteSpace(noBg) && totalBayar > 0m)
+            {
+                var bgClean = noBg.Trim();
+                var refStr = string.Join(",", notransSet);
+                if (refStr.Length > 50) refStr = refStr[..50];
+                var bgKet = $"Pelunasan Hutang {refStr}" + (string.IsNullOrWhiteSpace(kodeBank) ? "" : $" ({kodeBank.Trim()})");
+                if (bgKet.Length > 200) bgKet = bgKet[..197] + "...";
+                await conn.ExecuteAsync("""
+                    INSERT INTO TRANS_BG (NO_BG, JML_BG, TGL_PROSES, JATUH_TEMPO, NOREF, KETERANGAN, KODE_KARYAWAN, NAMA_KARYAWAN)
+                    VALUES (@Bg, @Jml, @Tgl, @Jt, @Ref, @Ket, @KdKar, @NmKar)
+                    """, new
+                {
+                    Bg = bgClean,
+                    Jml = totalBayar,
+                    Tgl = tgl,
+                    Jt = (tglBg ?? tgl.AddDays(30)).Date,
+                    Ref = refStr,
+                    Ket = bgKet,
+                    KdKar = kodeKaryawan,
+                    NmKar = namaKaryawan
+                }, tx);
+            }
+
+            string? cashNotrans = null;
+            if (autoPostToCashBook && !isGiro && totalBayar > 0m)
+            {
+                int? aktifKasRaw = await conn.ExecuteScalarAsync<int?>("SELECT FIRST 1 COALESCE(AKTIFKAS, 1) FROM SETING", transaction: tx);
+                if (!aktifKasRaw.HasValue || aktifKasRaw.Value != 0)
+                {
+                    string cashGroup = PettyCashLedgerHelper.ResolveDefaultCashGroup(cashBookGroup, cara);
+                    string refJoined = string.Join(", ", notransSet.Take(4)) + (notransSet.Count > 4 ? $" (+{notransSet.Count - 4})" : "");
+                    var (_, pcNo) = await PettyCashLedgerHelper.InsertEntryAsync(
+                        conn, tx,
+                        cashGroup, "Keluar", totalBayar,
+                        $"Pembayaran Hutang ({cara}) · Faktur: {refJoined}",
+                        kodeKaryawan, namaKaryawan,
+                        tgl: tgl,
+                        noInvoice: notransSet.FirstOrDefault(),
+                        jenisBiaya: "Pembayaran Hutang",
+                        kodePemasok: firstSupplierCode);
+                    cashNotrans = pcNo;
+                }
+            }
+
+            return new
+            {
+                Paid = paid,
+                TotalBayar = totalBayar,
+                TotalPotongan = totalPotongan,
+                TotalDenda = totalDenda,
+                TglBayar = tgl,
+                CaraBayar = cara,
+                KodeBank = kodeBank,
+                NoRef = noRef,
+                NoBg = noBg,
+                CashBookNotrans = cashNotrans,
+                Items = results
+            };
+        });
+    }
+
+    private static async Task<object> PayPayableInTransactionAsync(
+        System.Data.IDbConnection conn,
+        System.Data.IDbTransaction tx,
+        string notrans,
+        InstallmentPayRequest req,
+        string kodeKaryawan,
+        string namaKaryawan,
+        bool autoPostCashBook,
+        string? cashBookGroup)
+    {
         if (req.JmlBayar < 0m) throw new ArgumentException("Nominal pembayaran tidak boleh negatif.");
         if (req.Potongan < 0m) throw new ArgumentException("Potongan tidak boleh negatif.");
         if (req.Denda < 0m) throw new ArgumentException("Denda tidak boleh negatif.");
@@ -573,80 +721,113 @@ public sealed class InventoryPurchasingService
 
         var no = notrans.Trim();
         var tglBayar = (req.TglBayar ?? DateTime.Today).Date;
+        var cara = string.IsNullOrWhiteSpace(req.CaraBayar) ? "Tunai" : req.CaraBayar.Trim();
 
-        return await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        var cur = await conn.QueryFirstOrDefaultAsync<dynamic>("""
+            SELECT FIRST 1
+                COALESCE(JMLBAYAR, 0) AS TAGIHAN,
+                COALESCE(JMLTERBAYAR, 0) AS TERBAYAR_LAMA,
+                COALESCE(POTONGAN, 0) AS POT_LAMA,
+                COALESCE(DENDA, 0) AS DENDA_LAMA,
+                COALESCE(TERBAYAR, 0) AS TERBAYAR
+            FROM TRANS_BELI_CICILAN
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND SETORANKE = @Ke
+            """, new { No = no, Ke = req.SetoranKe }, tx)
+            ?? throw new KeyNotFoundException($"Cicilan #{req.SetoranKe} untuk faktur '{no}' tidak ditemukan.");
+
+        if (Convert.ToInt32(cur.TERBAYAR ?? 0) == 1)
+            throw new InvalidOperationException($"Cicilan #{req.SetoranKe} untuk faktur '{no}' sudah lunas.");
+
+        decimal tagihan = Convert.ToDecimal(cur.TAGIHAN ?? 0m);
+        decimal terbayarLama = Convert.ToDecimal(cur.TERBAYAR_LAMA ?? 0m);
+        decimal potLama = Convert.ToDecimal(cur.POT_LAMA ?? 0m);
+        decimal dendaLama = Convert.ToDecimal(cur.DENDA_LAMA ?? 0m);
+
+        decimal newTerbayar = terbayarLama + req.JmlBayar;
+        decimal newPot = potLama + req.Potongan;
+        decimal newDenda = dendaLama + req.Denda;
+        decimal totalKewajiban = tagihan + newDenda;
+        decimal maxTambahan = Math.Max(0m, totalKewajiban - (terbayarLama + potLama));
+        if ((req.JmlBayar + req.Potongan) > maxTambahan + 0.01m)
+            throw new ArgumentException($"Pembayaran + potongan (Rp {(req.JmlBayar + req.Potongan):N0}) melebihi sisa kewajiban termin #{req.SetoranKe} (Rp {maxTambahan:N0}).");
+
+        int isSettled = (newTerbayar + newPot) >= totalKewajiban ? 1 : 0;
+
+        await conn.ExecuteAsync("""
+            UPDATE TRANS_BELI_CICILAN
+            SET JMLTERBAYAR = @NewTerbayar,
+                POTONGAN = @NewPot,
+                DENDA = @NewDenda,
+                TERBAYAR = @IsSettled,
+                TGLBAYAR = @TglBayar,
+                KETERANGAN = @Ket,
+                KODE_KARYAWAN = @KdKar,
+                NAMA_KARYAWAN = @NmKar
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND SETORANKE = @Ke
+            """, new
         {
-            var cur = await conn.QueryFirstOrDefaultAsync<dynamic>("""
-                SELECT FIRST 1
-                    COALESCE(JMLBAYAR, 0) AS TAGIHAN,
-                    COALESCE(JMLTERBAYAR, 0) AS TERBAYAR_LAMA,
-                    COALESCE(POTONGAN, 0) AS POT_LAMA,
-                    COALESCE(DENDA, 0) AS DENDA_LAMA
-                FROM TRANS_BELI_CICILAN
-                WHERE TRIM(NOTRANS) = @No AND SETORANKE = @Ke
-                """, new { No = no, Ke = req.SetoranKe }, tx)
-                ?? throw new KeyNotFoundException($"Cicilan #{req.SetoranKe} untuk faktur '{no}' tidak ditemukan.");
+            NewTerbayar = newTerbayar,
+            NewPot = newPot,
+            NewDenda = newDenda,
+            IsSettled = isSettled,
+            TglBayar = tglBayar,
+            Ket = req.Keterangan ?? "",
+            KdKar = kodeKaryawan,
+            NmKar = namaKaryawan,
+            No = no,
+            Ke = req.SetoranKe
+        }, tx);
 
-            decimal tagihan = Convert.ToDecimal(cur.TAGIHAN ?? 0m);
-            decimal terbayarLama = Convert.ToDecimal(cur.TERBAYAR_LAMA ?? 0m);
-            decimal potLama = Convert.ToDecimal(cur.POT_LAMA ?? 0m);
-            decimal dendaLama = Convert.ToDecimal(cur.DENDA_LAMA ?? 0m);
+        var unpaid = await conn.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM TRANS_BELI_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No) AND COALESCE(TERBAYAR, 0) = 0",
+            new { No = no }, tx);
 
-            decimal newTerbayar = terbayarLama + req.JmlBayar;
-            decimal newPot = potLama + req.Potongan;
-            decimal newDenda = dendaLama + req.Denda;
-            decimal totalKewajiban = tagihan + newDenda;
-            int isSettled = (newTerbayar + newPot) >= totalKewajiban ? 1 : 0;
+        await conn.ExecuteAsync("""
+            UPDATE TRANS_BELI
+            SET JML_BAYAR = COALESCE(JML_BAYAR, 0) + @Bayar,
+                STATUS_TERBAYAR = CASE WHEN @Unpaid = 0 THEN 1 ELSE 0 END
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)
+            """, new { Bayar = req.JmlBayar, Unpaid = unpaid, No = no }, tx);
 
-            await conn.ExecuteAsync("""
-                UPDATE TRANS_BELI_CICILAN
-                SET JMLTERBAYAR = @NewTerbayar,
-                    POTONGAN = @NewPot,
-                    DENDA = @NewDenda,
-                    TERBAYAR = @IsSettled,
-                    TGLBAYAR = @TglBayar,
-                    KETERANGAN = @Ket,
-                    KODE_KARYAWAN = @KdKar,
-                    NAMA_KARYAWAN = @NmKar
-                WHERE TRIM(NOTRANS) = @No AND SETORANKE = @Ke
-                """, new
+        string? cashNotrans = null;
+        if (autoPostCashBook && !cara.Equals("Giro", StringComparison.OrdinalIgnoreCase) && req.JmlBayar > 0m)
+        {
+            int? aktifKasRaw = await conn.ExecuteScalarAsync<int?>("SELECT FIRST 1 COALESCE(AKTIFKAS, 1) FROM SETING", transaction: tx);
+            if (!aktifKasRaw.HasValue || aktifKasRaw.Value != 0)
             {
-                NewTerbayar = newTerbayar,
-                NewPot = newPot,
-                NewDenda = newDenda,
-                IsSettled = isSettled,
-                TglBayar = tglBayar,
-                Ket = req.Keterangan ?? "",
-                KdKar = kodeKaryawan,
-                NmKar = namaKaryawan,
-                No = no,
-                Ke = req.SetoranKe
-            }, tx);
+                var supCode = await conn.ExecuteScalarAsync<string?>(
+                    "SELECT FIRST 1 TRIM(COALESCE(KODE_PEMASOK, '')) FROM TRANS_BELI WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)",
+                    new { No = no }, tx);
+                string cashGroup = PettyCashLedgerHelper.ResolveDefaultCashGroup(cashBookGroup, cara);
+                var (_, pcNo) = await PettyCashLedgerHelper.InsertEntryAsync(
+                    conn, tx,
+                    cashGroup, "Keluar", req.JmlBayar,
+                    $"Pembayaran Hutang #{req.SetoranKe} {no} ({cara})",
+                    kodeKaryawan, namaKaryawan,
+                    tgl: tglBayar,
+                    noInvoice: no,
+                    jenisBiaya: "Pembayaran Hutang",
+                    kodePemasok: supCode);
+                cashNotrans = pcNo;
+            }
+        }
 
-            var unpaid = await conn.ExecuteScalarAsync<int>(
-                "SELECT COUNT(*) FROM TRANS_BELI_CICILAN WHERE TRIM(NOTRANS) = @No AND COALESCE(TERBAYAR, 0) = 0",
-                new { No = no }, tx);
+        await UserLogService.WriteAsync(conn, tx, kodeKaryawan, no,
+            $"Bayar Hutang #{req.SetoranKe} {no} Rp {req.JmlBayar:N0} ({cara})", "UPDATE");
 
-            await conn.ExecuteAsync("""
-                UPDATE TRANS_BELI
-                SET JML_BAYAR = COALESCE(JML_BAYAR, 0) + @Bayar,
-                    STATUS_TERBAYAR = CASE WHEN @Unpaid = 0 THEN 1 ELSE 0 END
-                WHERE TRIM(NOTRANS) = @No
-                """, new { Bayar = req.JmlBayar, Unpaid = unpaid, No = no }, tx);
-
-            return new
-            {
-                Notrans = no,
-                req.SetoranKe,
-                req.JmlBayar,
-                req.Potongan,
-                req.Denda,
-                CicilanLunas = isSettled == 1,
-                FakturLunas = unpaid == 0,
-                Lunas = unpaid == 0,
-                SisaCicilan = Math.Max(0m, totalKewajiban - (newTerbayar + newPot))
-            };
-        });
+        return new
+        {
+            Notrans = no,
+            req.SetoranKe,
+            req.JmlBayar,
+            req.Potongan,
+            req.Denda,
+            CicilanLunas = isSettled == 1,
+            FakturLunas = unpaid == 0,
+            Lunas = unpaid == 0,
+            SisaCicilan = Math.Max(0m, totalKewajiban - (newTerbayar + newPot)),
+            CashBookNotrans = cashNotrans
+        };
     }
 
     public async Task<object> CreatePurchaseReturnAsync(PurchaseReturnRequest req, string kodeKaryawan, string namaKaryawan)

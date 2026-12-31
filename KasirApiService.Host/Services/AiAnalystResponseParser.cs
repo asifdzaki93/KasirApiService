@@ -38,6 +38,7 @@ public static partial class AiAnalystResponseParser
         "inventory",
         "finance",
         "pdf-reports",
+        "utility",
         "admin",
         "settings",
         "purchase-entry",
@@ -352,6 +353,47 @@ public static partial class AiAnalystResponseParser
             SuggestedPoLines: [],
             ShowOpnameAction: false,
             ToolsUsed: toolsUsed.Distinct(StringComparer.OrdinalIgnoreCase).ToList());
+    }
+
+    /// <summary>
+    /// Memvalidasi silang suggested_po_lines terhadap katalog barang nyata hasil tool compute_reorder_and_best_sellers
+    /// agar item_id fiktif tidak pernah masuk ke draf PO.
+    /// </summary>
+    public static List<AnalystSuggestedPoLineDto> VerifySuggestedPoLines(
+        IEnumerable<AnalystSuggestedPoLineDto>? candidateLines,
+        IReadOnlyDictionary<string, AnalystSuggestedPoLineDto> verifiedCatalog,
+        bool reorderToolWasCalled)
+    {
+        if (!reorderToolWasCalled || verifiedCatalog.Count == 0)
+            return [];
+
+        if (candidateLines is null)
+            return verifiedCatalog.Values.Take(15).ToList();
+
+        var verified = new List<AnalystSuggestedPoLineDto>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in candidateLines)
+        {
+            if (verified.Count >= 20) break;
+            if (string.IsNullOrWhiteSpace(line.ItemId) || line.Qty <= 0) continue;
+            if (!verifiedCatalog.TryGetValue(line.ItemId.Trim(), out var trusted)) continue;
+            if (!seen.Add(trusted.ItemId)) continue;
+
+            verified.Add(new AnalystSuggestedPoLineDto(
+                ItemId: trusted.ItemId,
+                ItemName: trusted.ItemName,
+                Qty: Math.Clamp(line.Qty, 1, 99999),
+                Unit: string.IsNullOrWhiteSpace(trusted.Unit) ? "PCS" : trusted.Unit,
+                EstimatedUnitCost: trusted.EstimatedUnitCost > 0 ? trusted.EstimatedUnitCost : Math.Max(0m, line.EstimatedUnitCost)));
+        }
+
+        return verified.Count > 0 ? verified : verifiedCatalog.Values.Take(15).ToList();
+    }
+
+    public static bool TryParseStrictJsonObject(string rawContent)
+    {
+        var extracted = ExtractJsonObject(rawContent);
+        return TryParseJsonDocument(extracted, out _);
     }
 
     private static string ExtractLooseJsonString(string json, string fieldName)

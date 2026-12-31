@@ -10,20 +10,20 @@ namespace KasirApiService.Host.Security;
 [AttributeUsage(AttributeTargets.Method | AttributeTargets.Class, AllowMultiple = true)]
 public sealed class RequireMenuAttribute : TypeFilterAttribute
 {
-    public RequireMenuAttribute(string idMenu) : base(typeof(MenuAuthorizationFilter))
+    public RequireMenuAttribute(params string[] idMenus) : base(typeof(MenuAuthorizationFilter))
     {
-        Arguments = [idMenu];
+        Arguments = [idMenus];
     }
 }
 
 public sealed class MenuAuthorizationFilter : IAsyncActionFilter
 {
-    private readonly string _idMenu;
+    private readonly string[] _idMenus;
     private readonly IFirebirdDbFactory _db;
 
-    public MenuAuthorizationFilter(string idMenu, IFirebirdDbFactory db)
+    public MenuAuthorizationFilter(string[] idMenus, IFirebirdDbFactory db)
     {
-        _idMenu = idMenu;
+        _idMenus = idMenus is { Length: > 0 } ? idMenus : [];
         _db = db;
     }
 
@@ -36,7 +36,7 @@ public sealed class MenuAuthorizationFilter : IAsyncActionFilter
             return;
         }
 
-        if (user.IsInRole("Administrator"))
+        if (user.IsInRole("Administrator") || _idMenus.Length == 0)
         {
             await next();
             return;
@@ -45,13 +45,15 @@ public sealed class MenuAuthorizationFilter : IAsyncActionFilter
         var usrId = user.FindFirstValue(ClaimTypes.NameIdentifier) ?? "";
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var tampil = await conn.ExecuteScalarAsync<int?>(
-            "SELECT FIRST 1 TAMPIL FROM USR_MENU WHERE UPPER(TRIM(USR_ID)) = UPPER(@U) AND UPPER(TRIM(IDMENU)) = UPPER(@M)",
-            new { U = usrId.Trim(), M = _idMenu.Trim() });
+        var allowedMenus = (await conn.QueryAsync<string>(
+            "SELECT TRIM(IDMENU) FROM USR_MENU WHERE UPPER(TRIM(USR_ID)) = UPPER(@U) AND COALESCE(TAMPIL, 0) = 1",
+            new { U = usrId.Trim() }))
+            .Where(m => !string.IsNullOrWhiteSpace(m))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        if (tampil != 1)
+        if (!_idMenus.Any(m => allowedMenus.Contains(m.Trim())))
         {
-            context.Result = new ObjectResult(ApiResponse<object>.Fail($"Akses ditolak untuk menu {_idMenu}."))
+            context.Result = new ObjectResult(ApiResponse<object>.Fail($"Akses ditolak untuk menu {string.Join(" / ", _idMenus)}."))
             {
                 StatusCode = StatusCodes.Status403Forbidden
             };

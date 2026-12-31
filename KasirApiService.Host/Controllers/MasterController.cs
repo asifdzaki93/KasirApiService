@@ -90,10 +90,11 @@ public sealed class MasterController : ControllerBase
         [FromQuery] string? stockStatus = null,
         [FromQuery] string? sortBy = null,
         [FromQuery] string? sortDir = null,
-        [FromQuery] bool refresh = false)
+        [FromQuery] bool refresh = false,
+        [FromQuery] string? searchBy = null)
     {
         var (rows, meta) = await _catalog.QueryItemsAsync(
-            q, limit, offset, page, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, sortBy, sortDir, refresh, satuan, rak, pemasok);
+            q, limit, offset, page, includeInactive, divisi, kelompok, jenis, konsinyasi, stockStatus, sortBy, sortDir, refresh, satuan, rak, pemasok, searchBy);
         return Ok(ApiResponse<object>.Ok(rows, meta));
     }
 
@@ -371,7 +372,7 @@ public sealed class MasterController : ControllerBase
     }
 
     [HttpPost("items/barcode-pdf")]
-    [RequireMenu("MN0066")]
+    [RequireMenu("MN0066", "MN0019")]
     public async Task<IActionResult> GenerateBarcodePdf([FromBody] BarcodePdfRequest req)
     {
         if (req.Items is null || req.Items.Count == 0)
@@ -1815,10 +1816,13 @@ public sealed class MasterController : ControllerBase
 
     [HttpPost("customers")]
     [RequireMenu("MN0068")]
-    public async Task<IActionResult> UpsertCustomer([FromBody] UpsertCustomerRequest req)
+    public async Task<IActionResult> UpsertCustomer(
+        [FromBody] UpsertCustomerRequest req,
+        [FromServices] KasirApiService.Host.Services.ExtendedSettingsStore extStore)
     {
         string kode = (req.KodePelanggan ?? "").Trim();
         var userId = User.Identity?.Name ?? "API";
+        int activeMonths = Math.Max(1, (int)extStore.GetDecimal("masaAktifMemberBulan", 12m));
 
         bool isInsert = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
         {
@@ -1873,7 +1877,7 @@ public sealed class MasterController : ControllerBase
                     K = kode, K2 = req.KodePelanggan2?.Trim() ?? "", Nm = nama, Alm = req.Alamat?.Trim() ?? "", Kt = req.Kota?.Trim() ?? "",
                     Tlp = req.NoTlp?.Trim() ?? "", Hp = req.NoHp?.Trim() ?? "", Email = req.Email?.Trim() ?? "", Lhr = req.TglLahir?.Date,
                     Lim = req.BatasKredit, Jns = req.JenisPelanggan?.Trim() ?? "", Lvl = string.IsNullOrWhiteSpace(req.Plevel) ? "Level 1" : req.Plevel.Trim(),
-                    Poin = req.Poin ?? 0, Daftar = req.TglDaftar?.Date ?? DateTime.Today, Exp = req.Expired?.Date ?? DateTime.Today.AddYears(1),
+                    Poin = req.Poin ?? 0, Daftar = req.TglDaftar?.Date ?? DateTime.Today, Exp = req.Expired?.Date ?? DateTime.Today.AddMonths(activeMonths),
                     StPoin = req.StPoin != 0 ? 1 : 0, StDiskon = req.StDiskon != 0 ? 1 : 0, Aktif = req.Aktif != 0 ? 1 : 0
                 }, tx);
                 await UserLogService.WriteAsync(conn, tx, userId, kode, $"Add Data Pelanggan : {kode}", "Insert");
@@ -2752,9 +2756,23 @@ public sealed class MasterController : ControllerBase
 
     [HttpPost("banks")]
     [RequireMenu("MN0076")]
-    public async Task<IActionResult> UpsertBank([FromBody] Dictionary<string, string?> body) =>
-        await ExecUpsertAsync("UPDATE OR INSERT INTO BANK (KODE_BANK, NAMA_BANK, BIAYA_ADMIN) VALUES (@K, @Nm, 0) MATCHING (KODE_BANK)",
-            body.GetValueOrDefault("kodeBank"), body.GetValueOrDefault("namaBank"));
+    public async Task<IActionResult> UpsertBank([FromBody] Dictionary<string, string?> body)
+    {
+        var k = body.GetValueOrDefault("kodeBank")?.Trim();
+        var nm = body.GetValueOrDefault("namaBank")?.Trim();
+        if (string.IsNullOrWhiteSpace(k) || string.IsNullOrWhiteSpace(nm))
+            return BadRequest(ApiResponse<object>.Fail("Kode Bank dan Nama Bank wajib diisi."));
+        decimal biayaAdmin = 0m;
+        if (body.TryGetValue("biayaAdmin", out var baStr) && !string.IsNullOrWhiteSpace(baStr))
+            decimal.TryParse(baStr.Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out biayaAdmin);
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await conn.ExecuteAsync(
+            "UPDATE OR INSERT INTO BANK (KODE_BANK, NAMA_BANK, BIAYA_ADMIN) VALUES (@K, @Nm, @Ba) MATCHING (KODE_BANK)",
+            new { K = k, Nm = nm, Ba = Math.Max(0m, biayaAdmin) });
+        MasterCatalogService.InvalidateGlobal();
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Nama = nm, BiayaAdmin = Math.Max(0m, biayaAdmin) }));
+    }
 
     [HttpGet("branches/next-code")]
     public async Task<IActionResult> GetNextBranchCode()

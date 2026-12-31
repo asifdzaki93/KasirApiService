@@ -8,9 +8,9 @@ using KasirApiService.Core.Services;
 namespace KasirApiService.Host.Services;
 
 /// <summary>
-/// Eksekutor 13 tool READ-ONLY Firebird + opsional Tavily web_search.
+/// Eksekutor tool READ-ONLY Firebird + opsional Tavily web_search.
 /// Seluruh query strictly SELECT-only, dibatasi FIRST N, dan tanpa data pribadi sensitif.
-/// Bilyet Giro sengaja tidak disertakan agar selaras dengan kebijakan BackOffice Desktop.
+/// Menyelaraskan Keuangan 5-tab (termasuk Buku Kas, Shift, AP/AR, dan Bilyet Giro) serta filter gudang.
 /// </summary>
 public sealed class AiAnalystReadOnlyTools
 {
@@ -30,192 +30,210 @@ public sealed class AiAnalystReadOnlyTools
         _httpFactory = httpFactory;
     }
 
-    public static object[] BuildOpenAiTools(bool enableWebSearch)
+    public static object[] BuildOpenAiTools(bool enableWebSearch) =>
+        BuildOpenAiTools(null, enableWebSearch);
+
+    public static object[] BuildOpenAiTools(IEnumerable<string>? allowedToolNames, bool enableWebSearch)
     {
-        var tools = new List<object>
+        var allow = allowedToolNames is null
+            ? null
+            : new HashSet<string>(allowedToolNames, StringComparer.OrdinalIgnoreCase);
+
+        var tools = new List<object>();
+
+        void AddTool(string name, string description, object parameters)
         {
-            Fn("get_current_datetime",
-                "Mengambil hari, tanggal, jam, tanggal kemarin, dan zona waktu nyata server toko.",
-                new { type = "object", properties = new { } }),
-            Fn("search_store_data",
-                "Mencari cepat produk, pelanggan, pemasok, atau karyawan berdasarkan nama, kode, atau barcode.",
-                new
+            if (allow is not null && !allow.Contains(name))
+                return;
+            tools.Add(Fn(name, description, parameters));
+        }
+
+        AddTool("get_current_datetime",
+            "Mengambil hari, tanggal, jam, tanggal kemarin, dan zona waktu nyata server toko.",
+            new { type = "object", properties = new { } });
+
+        AddTool("search_store_data",
+            "Mencari cepat produk, pelanggan/member (termasuk poin & masa berlaku), pemasok, atau karyawan berdasarkan nama, kode, atau barcode.",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        query = new { type = "string", description = "Kata kunci nama, kode, atau barcode" },
-                        scope = new { type = "string", @enum = new[] { "all", "items", "customers", "suppliers", "employees" } },
-                        limit = new { type = "integer", minimum = 1, maximum = 25 }
-                    }
-                }),
-            Fn("get_data_health_audit",
-                "Memeriksa kesehatan data barang seperti stok minus, harga modal nol, atau harga jual lebih rendah dari modal.",
-                new
+                    query = new { type = "string", description = "Kata kunci nama, kode, atau barcode (kosongkan untuk daftar teratas)" },
+                    scope = new { type = "string", @enum = new[] { "all", "items", "customers", "suppliers", "employees" } },
+                    limit = new { type = "integer", minimum = 1, maximum = 25 }
+                }
+            });
+
+        AddTool("get_data_health_audit",
+            "Memeriksa anomali master barang seperti stok minus, harga modal nol, atau harga jual lebih rendah dari modal. JANGAN dipakai untuk cek omzet atau saran belanja PO.",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        limit = new { type = "integer", minimum = 1, maximum = 30 }
-                    }
-                }),
-            Fn("query_inventory_and_units",
-                "Membaca daftar stok barang lengkap dengan satuan, stok min/maks, harga modal, dan harga jual.",
-                new
+                    warehouse = new { type = "string", description = "Kode gudang opsional" },
+                    limit = new { type = "integer", minimum = 1, maximum = 30 }
+                }
+            });
+
+        AddTool("query_inventory_and_stock",
+            "Membaca stok barang master maupun stok per gudang, barang hampir kedaluwarsa, kartu stok keluar-masuk per item, serta daftar stok kritis/minus. JANGAN pakai untuk omzet penjualan atau saran kuantitas PO.",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        query = new { type = "string" },
-                        low_stock_only = new { type = "boolean" },
-                        negative_only = new { type = "boolean" },
-                        limit = new { type = "integer", minimum = 1, maximum = 40 }
-                    }
-                }),
-            Fn("query_warehouse_stock_and_card",
-                "Mengecek stok barang per gudang dan riwayat keluar-masuk kartu stok.",
-                new
+                    query = new { type = "string", description = "Nama atau kode barang opsional" },
+                    warehouse = new { type = "string", description = "Kode gudang opsional (mis. GD01)" },
+                    item_code = new { type = "string", description = "Kode barang spesifik bila ingin melihat riwayat kartu stok" },
+                    low_stock_only = new { type = "boolean", description = "True untuk filter stok <= stok minimum" },
+                    negative_only = new { type = "boolean", description = "True untuk filter stok minus" },
+                    include_expiring = new { type = "boolean", description = "True untuk menyertakan barang & member yang mendekati kedaluwarsa" },
+                    within_days = new { type = "integer", minimum = 1, maximum = 365 },
+                    limit = new { type = "integer", minimum = 1, maximum = 40 }
+                }
+            });
+
+        AddTool("query_stock_opname_progress",
+            "Membaca riwayat sesi penyesuaian stok opname terbaru beserta selisih unit dan nilai rupiahnya. JANGAN dipakai untuk stok reguler tanpa opname.",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        warehouse = new { type = "string" },
-                        query = new { type = "string" },
-                        item_code = new { type = "string" },
-                        limit = new { type = "integer", minimum = 1, maximum = 30 }
-                    }
-                }),
-            Fn("query_stock_opname_progress",
-                "Membaca riwayat penyesuaian stok opname terbaru beserta selisih masuk/keluar.",
-                new
+                    limit = new { type = "integer", minimum = 1, maximum = 25 }
+                }
+            });
+
+        AddTool("query_sales_and_margin",
+            "Menghitung omzet, modal/HPP, laba kotor, margin %, diskon, jumlah transaksi, dan performa per produk/divisi/metode bayar/harian pada rentang tanggal.",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        limit = new { type = "integer", minimum = 1, maximum = 25 }
-                    }
-                }),
-            Fn("query_sales_and_margin",
-                "Menghitung omzet, modal/HPP, perkiraan untung kotor, margin %, diskon, dan produk terlaris pada rentang tanggal.",
-                new
+                    date_from = new { type = "string", description = "YYYY-MM-DD" },
+                    date_to = new { type = "string", description = "YYYY-MM-DD" },
+                    group_by = new { type = "string", @enum = new[] { "item", "division", "payment", "day" } },
+                    limit = new { type = "integer", minimum = 1, maximum = 30 }
+                }
+            });
+
+        AddTool("query_purchasing_and_suppliers",
+            "Memeriksa order pembelian (PO menunggu/diterima), riwayat belanja pemasok, dan anomali kenaikan/penurunan harga beli >= 15%.",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        date_from = new { type = "string", description = "YYYY-MM-DD" },
-                        date_to = new { type = "string", description = "YYYY-MM-DD" },
-                        group_by = new { type = "string", @enum = new[] { "item", "division", "payment", "day" } },
-                        limit = new { type = "integer", minimum = 1, maximum = 30 }
-                    }
-                }),
-            Fn("query_purchasing_and_suppliers",
-                "Memeriksa order pembelian (PO menunggu/diterima), sisa tagihan pemasok, dan anomali perubahan harga beli.",
-                new
+                    date_from = new { type = "string", description = "YYYY-MM-DD" },
+                    date_to = new { type = "string", description = "YYYY-MM-DD" },
+                    supplier_query = new { type = "string" },
+                    limit = new { type = "integer", minimum = 1, maximum = 25 }
+                }
+            });
+
+        AddTool("query_receivables_and_payables",
+            "Membaca daftar piutang pelanggan (memperhitungkan denda & potongan) dan hutang pemasok beserta status lewat jatuh tempo.",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        date_from = new { type = "string", description = "YYYY-MM-DD" },
-                        date_to = new { type = "string", description = "YYYY-MM-DD" },
-                        supplier_query = new { type = "string" },
-                        limit = new { type = "integer", minimum = 1, maximum = 25 }
-                    }
-                }),
-            Fn("query_receivables_and_payables",
-                "Membaca daftar piutang pelanggan dan hutang ke pemasok beserta status jatuh tempo (lewat tempo atau belum).",
-                new
+                    kind = new { type = "string", @enum = new[] { "all", "receivables", "payables" } },
+                    limit = new { type = "integer", minimum = 1, maximum = 30 }
+                }
+            });
+
+        AddTool("query_finance_and_cashflow",
+            "Membaca saldo & mutasi Buku Kas (Kantor, Bank, Kasir, Operasional), status Setoran & Shift kasir terbaru, serta daftar Bilyet Giro (aktif vs sudah cair).",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        kind = new { type = "string", @enum = new[] { "all", "receivables", "payables" } },
-                        limit = new { type = "integer", minimum = 1, maximum = 30 }
-                    }
-                }),
-            Fn("query_expiring_items",
-                "Memeriksa barang yang mendekati kedaluwarsa dan kartu member pelanggan yang segera berakhir.",
-                new
+                    date_from = new { type = "string", description = "YYYY-MM-DD" },
+                    date_to = new { type = "string", description = "YYYY-MM-DD" },
+                    group = new { type = "string", description = "Opsional kelompok kas: Kantor, Bank, Kasir" },
+                    limit = new { type = "integer", minimum = 1, maximum = 25 }
+                }
+            });
+
+        AddTool("compute_reorder_and_best_sellers",
+            "Menghitung barang laris, stok kritis, perkiraan hari stok habis, dan saran daftar belanja dengan item_id resmi untuk membuat Draf PO.",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        within_days = new { type = "integer", minimum = 1, maximum = 365 },
-                        limit = new { type = "integer", minimum = 1, maximum = 30 }
-                    }
-                }),
-            Fn("compute_reorder_and_best_sellers",
-                "Menghitung barang laris, stok kritis, perkiraan hari habis, dan saran daftar belanja untuk draf PO.",
-                new
+                    warehouse = new { type = "string", description = "Kode gudang opsional" },
+                    period_days = new { type = "integer", minimum = 7, maximum = 365 },
+                    lead_time_days = new { type = "integer", minimum = 1, maximum = 90 },
+                    limit = new { type = "integer", minimum = 1, maximum = 25 }
+                }
+            });
+
+        AddTool("query_store_overview_and_alerts",
+            "Mengambil gambaran menyeluruh kondisi toko: ringkasan omzet/laba periode, promo diskon berjalan, dan pengingat harian (stok menipis, expired, piutang/hutang/giro jatuh tempo).",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        period_days = new { type = "integer", minimum = 7, maximum = 365 },
-                        lead_time_days = new { type = "integer", minimum = 1, maximum = 90 },
-                        limit = new { type = "integer", minimum = 1, maximum = 25 }
-                    }
-                }),
-            Fn("query_store_summary_and_reminders",
-                "Mengambil ringkasan omzet/laba periode dan daftar pengingat harian toko (stok menipis, expired, piutang/hutang jatuh tempo).",
-                new
+                    date_from = new { type = "string", description = "YYYY-MM-DD" },
+                    date_to = new { type = "string", description = "YYYY-MM-DD" }
+                }
+            });
+
+        AddTool("query_report_dataset",
+            "Membaca data asli laporan analitik dan Laporan PDF (sales-detail, profit-loss, profit-loss-monthly, posisi-stok, sales-by-product, sales-by-group, sales-by-division, sales-by-payment, sales-by-card, sales-by-hour, top-items, top-revenue, low-stock, over-stock, zero-stock, dead-stock, stock-valuation, salesman-commission, loyalty-redemptions, item-history, service-orders, expiring, forecast, consignment-sales, purchasing-summary, purchasing-by-supplier, purchasing-returns).",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        date_from = new { type = "string", description = "YYYY-MM-DD" },
-                        date_to = new { type = "string", description = "YYYY-MM-DD" }
-                    }
-                }),
-            Fn("query_promos_and_shifts",
-                "Mengecek promo diskon aktif dan status shift/setoran kasir terbaru.",
-                new { type = "object", properties = new { } }),
-            Fn("query_report_dataset",
-                "Membaca data asli dari 23 jenis Laporan PDF (mis. sales-detail, sales-by-product, profit-loss, posisi-stok, low-stock, dead-stock, expiring, forecast, consignment-sales, dll.) agar dapat menjelaskan isi Laporan PDF yang sedang dilihat pengguna secara akurat.",
-                new
+                    report_key = new { type = "string", description = "Kunci laporan yang sedang dibuka atau diminta" },
+                    date_from = new { type = "string", description = "YYYY-MM-DD" },
+                    date_to = new { type = "string", description = "YYYY-MM-DD" },
+                    division = new { type = "string" },
+                    group = new { type = "string" },
+                    search = new { type = "string" },
+                    days = new { type = "integer", minimum = 1, maximum = 365 },
+                    limit = new { type = "integer", minimum = 1, maximum = 30 }
+                },
+                required = new[] { "report_key" }
+            });
+
+        AddTool("query_transaction_detail",
+            "Membaca header dan rincian item satu dokumen transaksi berdasarkan nomor transaksi (TS* penjualan/struk/faktur/surat jalan, TR* retur jual, PO* order/penerimaan pembelian, PR*/RB* retur beli, KN* terima konsinyasi, KR* retur konsinyasi, SO* opname).",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        report_key = new { type = "string", description = "Kunci laporan (sales-detail, profit-loss, posisi-stok, sales-by-product, sales-by-group, sales-by-division, sales-by-payment, sales-by-card, sales-by-hour, top-items, top-revenue, low-stock, over-stock, zero-stock, dead-stock, stock-valuation, salesman-commission, loyalty-redemptions, item-history, service-orders, expiring, forecast, consignment-sales)" },
-                        date_from = new { type = "string", description = "YYYY-MM-DD" },
-                        date_to = new { type = "string", description = "YYYY-MM-DD" },
-                        division = new { type = "string" },
-                        group = new { type = "string" },
-                        search = new { type = "string" },
-                        days = new { type = "integer", minimum = 1, maximum = 365 },
-                        limit = new { type = "integer", minimum = 1, maximum = 30 }
-                    },
-                    required = new[] { "report_key" }
-                }),
-            Fn("query_transaction_detail",
-                "Membaca header dan rincian item satu dokumen transaksi berdasarkan nomor transaksi (TS* penjualan/struk/faktur/surat jalan, TR* retur jual, PO* order/penerimaan pembelian, PR*/RB* retur beli, KN* terima konsinyasi, KR* retur konsinyasi).",
-                new
+                    notrans = new { type = "string", description = "Nomor transaksi (contoh: TS261226163688, PO261225003403, KN2612290001)" },
+                    doc_type = new { type = "string", description = "Opsional: receipt, invoice, delivery-note, sale-return, purchase, purchase-return, consignment" }
+                },
+                required = new[] { "notrans" }
+            });
+
+        AddTool("search_app_guide",
+            "Mencari panduan langkah-langkah cara menggunakan fitur, menu, shortcut keyboard, pengaturan printer, logo perusahaan, backup, tunnel, Keuangan 5-tab, Utility, maupun FrontDesk (Kasir Kredit Member) beserta tautan navigasi langsung.",
+            new
+            {
+                type = "object",
+                properties = new
                 {
-                    type = "object",
-                    properties = new
-                    {
-                        notrans = new { type = "string", description = "Nomor transaksi (contoh: TS261226163688, PO261225003403, KN2612290001)" },
-                        doc_type = new { type = "string", description = "Opsional: receipt, invoice, delivery-note, sale-return, purchase, purchase-return, consignment" }
-                    },
-                    required = new[] { "notrans" }
-                }),
-            Fn("search_app_guide",
-                "Mencari panduan langkah-langkah cara menggunakan fitur, menu, shortcut keyboard, pengaturan printer, logo perusahaan, backup, tunnel, dan alur BackOffice Desktop maupun FrontDesk (Kasir) beserta tautan navigasi langsung.",
-                new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        query = new { type = "string", description = "Topik atau pertanyaan panduan (contoh: atur logo, input konsinyasi, ubah harga, scan faktur, printer thermal)" }
-                    },
-                    required = new[] { "query" }
-                })
-        };
+                    query = new { type = "string", description = "Topik atau pertanyaan panduan (contoh: atur logo, input konsinyasi, bilyet giro, kredit member kasir, scan faktur)" }
+                },
+                required = new[] { "query" }
+            });
 
         if (enableWebSearch)
         {
-            tools.Add(Fn("web_search",
-                "Mencari informasi terbaru di web seperti tren harga pasar, regulasi usaha, atau ide promo.",
+            AddTool("web_search",
+                "Mencari informasi eksternal terbaru di web seperti tren harga pasar, ide promo ritel, atau regulasi usaha.",
                 new
                 {
                     type = "object",
@@ -225,7 +243,7 @@ public sealed class AiAnalystReadOnlyTools
                         max_results = new { type = "integer", minimum = 1, maximum = 5 }
                     },
                     required = new[] { "query" }
-                }));
+                });
         }
 
         return tools.ToArray();
@@ -242,17 +260,18 @@ public sealed class AiAnalystReadOnlyTools
         "get_current_datetime" => "Mengecek tanggal & waktu...",
         "search_store_data" => "Mencari data toko...",
         "get_data_health_audit" => "Memeriksa kerapian data barang...",
-        "query_inventory_and_units" => "Mengecek stok & satuan barang...",
+        "query_inventory_and_stock" or "query_inventory_and_units" => "Mengecek stok & persediaan barang...",
         "query_warehouse_stock_and_card" => "Mengecek stok gudang & kartu stok...",
         "query_stock_opname_progress" => "Membaca hasil stok opname...",
         "query_sales_and_margin" => "Menghitung penjualan & keuntungan...",
         "query_purchasing_and_suppliers" => "Mengecek pembelian & pemasok...",
         "query_receivables_and_payables" => "Mengecek piutang & hutang...",
+        "query_finance_and_cashflow" => "Mengecek buku kas, shift & bilyet giro...",
         "query_expiring_items" => "Mengecek barang hampir kedaluwarsa...",
-        "compute_reorder_and_best_sellers" => "Menyusun saran belanja PO...",
-        "query_store_summary_and_reminders" => "Membaca ringkasan & pengingat toko...",
+        "compute_reorder_and_best_sellers" => "Menyusun analisis belanja PO...",
+        "query_store_overview_and_alerts" or "query_store_summary_and_reminders" => "Membaca ringkasan kondisi & promo toko...",
         "query_promos_and_shifts" => "Mengecek promo & shift kasir...",
-        "query_report_dataset" => "Membaca data laporan PDF...",
+        "query_report_dataset" => "Membaca data laporan analitik...",
         "query_transaction_detail" => "Membaca detail dokumen transaksi...",
         "search_app_guide" => "Mencari panduan aplikasi...",
         "web_search" => "Mencari referensi dari web...",
@@ -275,11 +294,29 @@ public sealed class AiAnalystReadOnlyTools
         {
             "get_current_datetime" => GetCurrentDateTime(),
             "search_store_data" => await SearchStoreDataAsync(args, ct),
-            "get_data_health_audit" => await GetDataHealthAuditAsync(GetInt(args, "limit", 15, 1, 30), ct),
-            "query_inventory_and_units" => await QueryInventoryAsync(
+            "get_data_health_audit" => await GetDataHealthAuditAsync(
+                GetInt(args, "limit", 15, 1, 30),
+                GetString(args, "warehouse") ?? defaultWarehouse,
+                ct),
+            "query_inventory_and_stock" => await QueryInventoryAndStockAsync(
                 GetString(args, "query"),
+                GetString(args, "warehouse") ?? defaultWarehouse,
+                GetString(args, "item_code"),
                 GetBool(args, "low_stock_only"),
                 GetBool(args, "negative_only"),
+                GetBool(args, "include_expiring"),
+                GetInt(args, "within_days", 30, 1, 365),
+                GetInt(args, "limit", 20, 1, 40),
+                ct),
+            // Alias kompatibilitas mundur
+            "query_inventory_and_units" => await QueryInventoryAndStockAsync(
+                GetString(args, "query"),
+                defaultWarehouse,
+                null,
+                GetBool(args, "low_stock_only"),
+                GetBool(args, "negative_only"),
+                false,
+                30,
                 GetInt(args, "limit", 20, 1, 40),
                 ct),
             "query_warehouse_stock_and_card" => await QueryWarehouseAndCardAsync(
@@ -306,6 +343,12 @@ public sealed class AiAnalystReadOnlyTools
                 GetString(args, "kind") ?? "all",
                 GetInt(args, "limit", 15, 1, 30),
                 ct),
+            "query_finance_and_cashflow" => await QueryFinanceAndCashflowAsync(
+                ParseDate(GetString(args, "date_from")) ?? DateTime.Today.AddDays(-Math.Max(0, defaultPeriodDays - 1)),
+                ParseDate(GetString(args, "date_to")) ?? DateTime.Today,
+                GetString(args, "group"),
+                GetInt(args, "limit", 15, 1, 25),
+                ct),
             "query_expiring_items" => await QueryExpiringItemsAsync(
                 GetInt(args, "within_days", 30, 1, 365),
                 GetInt(args, "limit", 20, 1, 30),
@@ -314,9 +357,10 @@ public sealed class AiAnalystReadOnlyTools
                 GetInt(args, "period_days", defaultPeriodDays, 7, 365),
                 GetInt(args, "lead_time_days", defaultLeadTimeDays, 1, 90),
                 GetInt(args, "limit", 15, 1, 25),
+                GetString(args, "warehouse") ?? defaultWarehouse,
                 ct),
-            "query_store_summary_and_reminders" => await QueryStoreSummaryAndRemindersAsync(
-                ParseDate(GetString(args, "date_from")) ?? DateTime.Today,
+            "query_store_overview_and_alerts" or "query_store_summary_and_reminders" => await QueryStoreOverviewAndAlertsAsync(
+                ParseDate(GetString(args, "date_from")) ?? DateTime.Today.AddDays(-Math.Max(0, defaultPeriodDays - 1)),
                 ParseDate(GetString(args, "date_to")) ?? DateTime.Today,
                 ct),
             "query_promos_and_shifts" => await QueryPromosAndShiftsAsync(ct),
@@ -489,10 +533,52 @@ public sealed class AiAnalystReadOnlyTools
         List<object> Suppliers,
         List<object> Employees);
 
-    public async Task<DataHealthResult> GetDataHealthAuditRawAsync(int limit, CancellationToken ct)
+    public Task<DataHealthResult> GetDataHealthAuditRawAsync(int limit, CancellationToken ct) =>
+        GetDataHealthAuditRawAsync(limit, null, ct);
+
+    public async Task<DataHealthResult> GetDataHealthAuditRawAsync(int limit, string? warehouse, CancellationToken ct)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct);
+
+        var gd = (warehouse ?? "").Trim();
+        if (gd.Length > 0)
+        {
+            int totalActiveWh = await conn.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM STOK_BARANG_GUDANG s JOIN BARANG b ON TRIM(b.KODE_BARANG)=TRIM(s.KODE_BARANG) WHERE COALESCE(b.AKTIF,1)=1 AND UPPER(TRIM(s.KODE_GUDANG))=UPPER(@G)",
+                new { G = gd });
+            int negWh = await conn.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM STOK_BARANG_GUDANG s JOIN BARANG b ON TRIM(b.KODE_BARANG)=TRIM(s.KODE_BARANG) WHERE COALESCE(b.AKTIF,1)=1 AND UPPER(TRIM(s.KODE_GUDANG))=UPPER(@G) AND COALESCE(s.STOK_AKHIR,0) < 0",
+                new { G = gd });
+            int zeroCostWh = await conn.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM STOK_BARANG_GUDANG s JOIN BARANG b ON TRIM(b.KODE_BARANG)=TRIM(s.KODE_BARANG) WHERE COALESCE(b.AKTIF,1)=1 AND UPPER(TRIM(s.KODE_GUDANG))=UPPER(@G) AND COALESCE(b.HRG_BELI,0) <= 0",
+                new { G = gd });
+            int lossWh = await conn.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM STOK_BARANG_GUDANG s JOIN BARANG b ON TRIM(b.KODE_BARANG)=TRIM(s.KODE_BARANG) WHERE COALESCE(b.AKTIF,1)=1 AND UPPER(TRIM(s.KODE_GUDANG))=UPPER(@G) AND COALESCE(b.HRG_BELI,0) > 0 AND COALESCE(b.HRG_JUAL,0) > 0 AND COALESCE(b.HRG_JUAL,0) < COALESCE(b.HRG_BELI,0)",
+                new { G = gd });
+
+            var whAnomalies = (await conn.QueryAsync<dynamic>($"""
+                SELECT FIRST {limit}
+                    TRIM(b.KODE_BARANG) AS KODE,
+                    TRIM(b.NAMA_BARANG) AS NAMA,
+                    TRIM(COALESCE(b.SATUAN, 'PCS')) AS SATUAN,
+                    COALESCE(s.STOK_AKHIR, 0) AS STOK,
+                    COALESCE(b.HRG_BELI, 0) AS HRG_BELI,
+                    COALESCE(b.HRG_JUAL, 0) AS HRG_JUAL
+                FROM STOK_BARANG_GUDANG s
+                JOIN BARANG b ON TRIM(b.KODE_BARANG) = TRIM(s.KODE_BARANG)
+                WHERE COALESCE(b.AKTIF,1)=1
+                  AND UPPER(TRIM(s.KODE_GUDANG)) = UPPER(@G)
+                  AND (COALESCE(s.STOK_AKHIR,0) < 0
+                       OR COALESCE(b.HRG_BELI,0) <= 0
+                       OR (COALESCE(b.HRG_BELI,0) > 0 AND COALESCE(b.HRG_JUAL,0) > 0 AND COALESCE(b.HRG_JUAL,0) < COALESCE(b.HRG_BELI,0)))
+                ORDER BY COALESCE(s.STOK_AKHIR,0) ASC, b.NAMA_BARANG ASC
+                """, new { G = gd })).Select(r => new DataHealthAnomaly(
+                    Str(r.KODE), Str(r.NAMA), Str(r.SATUAN, "PCS"),
+                    Dec(r.STOK), Dec(r.HRG_BELI), Dec(r.HRG_JUAL))).ToList();
+
+            return new DataHealthResult(totalActiveWh, negWh, zeroCostWh, lossWh, whAnomalies);
+        }
 
         int totalActive = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BARANG WHERE COALESCE(AKTIF,1)=1");
         int negCount = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BARANG WHERE COALESCE(AKTIF,1)=1 AND COALESCE(STOK_AKHIR,0) < 0");
@@ -523,16 +609,51 @@ public sealed class AiAnalystReadOnlyTools
     public sealed record DataHealthAnomaly(string Kode, string Nama, string Satuan, decimal Stok, decimal HrgBeli, decimal HrgJual);
     public sealed record DataHealthResult(int TotalActive, int NegativeStockCount, int ZeroCostCount, int LossPriceCount, List<DataHealthAnomaly> Anomalies);
 
-    private async Task<object> GetDataHealthAuditAsync(int limit, CancellationToken ct)
+    private async Task<object> GetDataHealthAuditAsync(int limit, string? warehouse, CancellationToken ct)
     {
-        var h = await GetDataHealthAuditRawAsync(limit, ct);
+        var h = await GetDataHealthAuditRawAsync(limit, warehouse, ct);
         return new
         {
+            gudang = string.IsNullOrWhiteSpace(warehouse) ? "Semua Gudang" : warehouse.Trim(),
             total_barang_aktif = h.TotalActive,
             stok_minus = h.NegativeStockCount,
             harga_modal_kosong = h.ZeroCostCount,
             harga_jual_dibawah_modal = h.LossPriceCount,
             contoh_bermasalah = h.Anomalies
+        };
+    }
+
+    private async Task<object> QueryInventoryAndStockAsync(
+        string? query,
+        string? warehouse,
+        string? itemCode,
+        bool lowOnly,
+        bool negOnly,
+        bool includeExpiring,
+        int withinDays,
+        int limit,
+        CancellationToken ct)
+    {
+        var gd = (warehouse ?? "").Trim();
+        object inventoryData;
+        if (gd.Length > 0 || !string.IsNullOrWhiteSpace(itemCode))
+        {
+            inventoryData = await QueryWarehouseAndCardAsync(gd, query, itemCode, limit, ct);
+        }
+        else
+        {
+            inventoryData = await QueryInventoryAsync(query, lowOnly, negOnly, limit, ct);
+        }
+
+        if (!includeExpiring)
+            return inventoryData;
+
+        var exp = await QueryExpiringItemsRawAsync(withinDays, limit, ct);
+        return new
+        {
+            inventory = inventoryData,
+            barang_hampir_expired = exp.Items,
+            member_hampir_berakhir = exp.Members
         };
     }
 
@@ -844,11 +965,11 @@ public sealed class AiAnalystReadOnlyTools
                     TRIM(c.NOTRANS) AS NOTRANS,
                     TRIM(COALESCE(j.NAMA_PELANGGAN, 'Pelanggan')) AS PIHAK,
                     c.TGLSETOR,
-                    (COALESCE(c.JMLBAYAR, 0) - COALESCE(c.JMLTERBAYAR, 0) - COALESCE(c.POTONGAN, 0)) AS SISA
+                    ((COALESCE(c.JMLBAYAR, 0) + COALESCE(c.DENDA, 0)) - (COALESCE(c.JMLTERBAYAR, 0) + COALESCE(c.POTONGAN, 0))) AS SISA
                 FROM TRANS_JUAL_CICILAN c
-                JOIN TRANS_JUAL j ON TRIM(j.NOTRANS) = TRIM(c.NOTRANS)
+                JOIN TRANS_JUAL j ON UPPER(TRIM(j.NOTRANS)) = UPPER(TRIM(c.NOTRANS))
                 WHERE COALESCE(c.TERBAYAR, 0) = 0
-                  AND (COALESCE(c.JMLBAYAR, 0) - COALESCE(c.JMLTERBAYAR, 0) - COALESCE(c.POTONGAN, 0)) > 0
+                  AND ((COALESCE(c.JMLBAYAR, 0) + COALESCE(c.DENDA, 0)) - (COALESCE(c.JMLTERBAYAR, 0) + COALESCE(c.POTONGAN, 0))) > 0
                 ORDER BY c.TGLSETOR ASC
                 """)).ToList();
 
@@ -873,7 +994,7 @@ public sealed class AiAnalystReadOnlyTools
                     c.TGLSETOR,
                     (COALESCE(c.JMLBAYAR, 0) - COALESCE(c.JMLTERBAYAR, 0)) AS SISA
                 FROM TRANS_BELI_CICILAN c
-                JOIN TRANS_BELI b ON TRIM(b.NOTRANS) = TRIM(c.NOTRANS)
+                JOIN TRANS_BELI b ON UPPER(TRIM(b.NOTRANS)) = UPPER(TRIM(c.NOTRANS))
                 WHERE COALESCE(c.TERBAYAR, 0) = 0
                   AND (COALESCE(c.JMLBAYAR, 0) - COALESCE(c.JMLTERBAYAR, 0)) > 0
                 ORDER BY c.TGLSETOR ASC
@@ -953,8 +1074,209 @@ public sealed class AiAnalystReadOnlyTools
         };
     }
 
-    public async Task<ReorderResult> ComputeReorderRawAsync(int periodDays, int leadTimeDays, int limit, CancellationToken ct)
+    public sealed record CashGroupBalanceItem(string Kelompok, decimal TotalMasuk, decimal TotalKeluar, decimal Saldo);
+    public sealed record CashLedgerItem(string Notrans, string Tgl, string Kelompok, string Jenis, decimal Nominal, string Keterangan);
+    public sealed record ShiftDepositItem(string Notrans, string Tgl, string Kasir, decimal SaldoAwal, decimal JmlSetor, decimal Selisih, string Status);
+    public sealed record GiroSummaryItem(string NoBg, string JatuhTempo, decimal Nominal, string NoRef, string Status, bool LewatTempo);
+
+    public sealed record FinanceCashflowResult(
+        decimal TotalSaldoKas,
+        decimal SaldoKantor,
+        decimal SaldoBank,
+        decimal TotalMasukPeriode,
+        decimal TotalKeluarPeriode,
+        int GiroAktifCount,
+        decimal TotalGiroAktif,
+        int GiroLewatTempoCount,
+        List<CashGroupBalanceItem> Balances,
+        List<CashLedgerItem> RecentCashEntries,
+        List<ShiftDepositItem> RecentShifts,
+        List<GiroSummaryItem> Giros);
+
+    public async Task<FinanceCashflowResult> QueryFinanceAndCashflowRawAsync(
+        DateTime from,
+        DateTime to,
+        string? group,
+        int limit,
+        CancellationToken ct)
     {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct);
+
+        var grpRows = (await conn.QueryAsync<dynamic>("""
+            SELECT TRIM(COALESCE(KELOMPOK, 'Kantor')) AS KELOMPOK,
+                   COALESCE(SUM(COALESCE(KAS_MASUK, 0)), 0) AS TOTAL_MASUK,
+                   COALESCE(SUM(COALESCE(KAS_KELUAR, 0)), 0) AS TOTAL_KELUAR,
+                   COALESCE(SUM(COALESCE(KAS_MASUK, 0) - COALESCE(KAS_KELUAR, 0)), 0) AS SALDO
+            FROM PETTY_CASH
+            GROUP BY 1
+            ORDER BY 1
+            """)).Select(r => new CashGroupBalanceItem(
+                Str(r.KELOMPOK, "Kantor"),
+                Dec(r.TOTAL_MASUK),
+                Dec(r.TOTAL_KELUAR),
+                Dec(r.SALDO))).ToList();
+
+        decimal totalSaldo = grpRows.Sum(g => g.Saldo);
+        decimal saldoKantor = grpRows.Where(g => g.Kelompok.Equals("Kantor", StringComparison.OrdinalIgnoreCase)).Sum(g => g.Saldo);
+        decimal saldoBank = grpRows.Where(g => g.Kelompok.Equals("Bank", StringComparison.OrdinalIgnoreCase)).Sum(g => g.Saldo);
+
+        var cashWhere = new List<string> { "TGL >= @From AND TGL < @ToNext" };
+        if (!string.IsNullOrWhiteSpace(group))
+            cashWhere.Add("UPPER(TRIM(COALESCE(KELOMPOK, 'Kantor'))) = UPPER(@Grp)");
+
+        var periodAgg = await conn.QueryFirstOrDefaultAsync<dynamic>($"""
+            SELECT COALESCE(SUM(COALESCE(KAS_MASUK, 0)), 0) AS INFLOW,
+                   COALESCE(SUM(COALESCE(KAS_KELUAR, 0)), 0) AS OUTFLOW
+            FROM PETTY_CASH
+            WHERE {string.Join(" AND ", cashWhere)}
+            """, new { From = from.Date, ToNext = to.Date.AddDays(1), Grp = group?.Trim() });
+
+        decimal periodIn = periodAgg is null ? 0m : Dec(periodAgg.INFLOW);
+        decimal periodOut = periodAgg is null ? 0m : Dec(periodAgg.OUTFLOW);
+
+        var recentCash = (await conn.QueryAsync<dynamic>($"""
+            SELECT FIRST {limit}
+                TRIM(NOTRANS) AS NOTRANS,
+                TGL,
+                TRIM(COALESCE(KELOMPOK, 'Kantor')) AS KELOMPOK,
+                COALESCE(KAS_MASUK, 0) AS KAS_MASUK,
+                COALESCE(KAS_KELUAR, 0) AS KAS_KELUAR,
+                TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN
+            FROM PETTY_CASH
+            WHERE {string.Join(" AND ", cashWhere)}
+            ORDER BY TGL DESC, TID DESC
+            """, new { From = from.Date, ToNext = to.Date.AddDays(1), Grp = group?.Trim() }))
+            .Select(r =>
+            {
+                decimal masuk = Dec(r.KAS_MASUK);
+                decimal keluar = Dec(r.KAS_KELUAR);
+                return new CashLedgerItem(
+                    Str(r.NOTRANS),
+                    r.TGL is null ? "-" : Convert.ToDateTime(r.TGL).ToString("yyyy-MM-dd"),
+                    Str(r.KELOMPOK, "Kantor"),
+                    masuk >= keluar ? "Masuk" : "Keluar",
+                    masuk >= keluar ? masuk : keluar,
+                    Str(r.KETERANGAN));
+            }).ToList();
+
+        var recentShifts = (await conn.QueryAsync<dynamic>($"""
+            SELECT FIRST {Math.Min(10, limit)}
+                TRIM(s.NOTRANS) AS NOTRANS,
+                s.TGL_MASUK,
+                TRIM(COALESCE(k.NAMA_KARYAWAN, s.KODE_KARYAWAN, '')) AS KASIR,
+                COALESCE(s.SALDO_AWAL, 0) AS SALDO_AWAL,
+                COALESCE(s.JML_SETOR, 0) AS JML_SETOR,
+                COALESCE(s.SELISIH, 0) AS SELISIH,
+                COALESCE(s.STATUS, 0) AS STATUS
+            FROM SETORAN_KASIR s
+            LEFT JOIN KARYAWAN k ON UPPER(TRIM(k.KODE_KARYAWAN)) = UPPER(TRIM(s.KODE_KARYAWAN))
+            ORDER BY s.TGL_MASUK DESC, s.NOTRANS DESC
+            """)).Select(r => new ShiftDepositItem(
+                Str(r.NOTRANS),
+                r.TGL_MASUK is null ? "-" : Convert.ToDateTime(r.TGL_MASUK).ToString("yyyy-MM-dd"),
+                Str(r.KASIR, "-"),
+                Dec(r.SALDO_AWAL),
+                Dec(r.JML_SETOR),
+                Dec(r.SELISIH),
+                Int(r.STATUS) == 1 ? "Shift Aktif" : "Selesai")).ToList();
+
+        var today = DateTime.Today;
+        var giroRows = (await conn.QueryAsync<dynamic>("""
+            SELECT FIRST 30
+                TRIM(NO_BG) AS NO_BG,
+                JATUH_TEMPO,
+                COALESCE(JML_BG, 0) AS JML_BG,
+                TRIM(COALESCE(NOREF, '')) AS NOREF,
+                TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN
+            FROM TRANS_BG
+            ORDER BY JATUH_TEMPO ASC
+            """)).Select(r =>
+            {
+                var ket = Str(r.KETERANGAN);
+                bool cair = ket.Contains("[CAIR", StringComparison.OrdinalIgnoreCase);
+                DateTime? jt = r.JATUH_TEMPO is null ? null : Convert.ToDateTime(r.JATUH_TEMPO).Date;
+                bool overdue = !cair && jt.HasValue && jt.Value < today;
+                return new GiroSummaryItem(
+                    Str(r.NO_BG),
+                    jt?.ToString("yyyy-MM-dd") ?? "-",
+                    Dec(r.JML_BG),
+                    Str(r.NOREF),
+                    cair ? "Sudah Cair" : overdue ? "Aktif (Lewat Tempo)" : "Aktif / Belum Cair",
+                    overdue);
+            }).ToList();
+
+        var activeGiros = giroRows.Where(g => g.Status != "Sudah Cair").ToList();
+
+        return new FinanceCashflowResult(
+            TotalSaldoKas: totalSaldo,
+            SaldoKantor: saldoKantor,
+            SaldoBank: saldoBank,
+            TotalMasukPeriode: periodIn,
+            TotalKeluarPeriode: periodOut,
+            GiroAktifCount: activeGiros.Count,
+            TotalGiroAktif: activeGiros.Sum(g => g.Nominal),
+            GiroLewatTempoCount: activeGiros.Count(g => g.LewatTempo),
+            Balances: grpRows,
+            RecentCashEntries: recentCash,
+            RecentShifts: recentShifts,
+            Giros: giroRows.Take(limit).ToList());
+    }
+
+    private async Task<object> QueryFinanceAndCashflowAsync(
+        DateTime from,
+        DateTime to,
+        string? group,
+        int limit,
+        CancellationToken ct)
+    {
+        var f = await QueryFinanceAndCashflowRawAsync(from, to, group, limit, ct);
+        return new
+        {
+            periode = $"{from:yyyy-MM-dd} s/d {to:yyyy-MM-dd}",
+            ringkasan_kas = new
+            {
+                total_saldo_kas_rp = f.TotalSaldoKas,
+                saldo_kantor_rp = f.SaldoKantor,
+                saldo_bank_rp = f.SaldoBank,
+                kas_masuk_periode_rp = f.TotalMasukPeriode,
+                kas_keluar_periode_rp = f.TotalKeluarPeriode
+            },
+            saldo_per_kelompok = f.Balances,
+            mutasi_kas_terbaru = f.RecentCashEntries,
+            setoran_shift_terbaru = f.RecentShifts,
+            ringkasan_giro = new
+            {
+                giro_aktif_count = f.GiroAktifCount,
+                total_giro_aktif_rp = f.TotalGiroAktif,
+                giro_lewat_tempo_count = f.GiroLewatTempoCount
+            },
+            daftar_giro = f.Giros
+        };
+    }
+
+    public Task<ReorderResult> ComputeReorderRawAsync(int periodDays, int leadTimeDays, int limit, CancellationToken ct) =>
+        ComputeReorderRawAsync(periodDays, leadTimeDays, limit, null, ct);
+
+    public async Task<ReorderResult> ComputeReorderRawAsync(int periodDays, int leadTimeDays, int limit, string? warehouse, CancellationToken ct)
+    {
+        var whStockMap = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        var gd = (warehouse ?? "").Trim();
+        if (gd.Length > 0)
+        {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync(ct);
+            var whRows = await conn.QueryAsync<dynamic>(
+                "SELECT TRIM(KODE_BARANG) AS KODE, COALESCE(STOK_AKHIR, 0) AS STOK FROM STOK_BARANG_GUDANG WHERE UPPER(TRIM(KODE_GUDANG)) = UPPER(@G)",
+                new { G = gd });
+            foreach (var w in whRows)
+            {
+                var k = Str(w.KODE);
+                if (!string.IsNullOrEmpty(k))
+                    whStockMap[k] = Dec(w.STOK);
+            }
+        }
+
         var raw = (await _reports.GetReorderForecastAsync(periodDays, leadTimeDays)).ToList();
         var items = new List<ReorderItemDto>();
         using var doc = JsonDocument.Parse(JsonSerializer.Serialize(raw));
@@ -965,10 +1287,16 @@ public sealed class AiAnalystReadOnlyTools
             var sat = GetString(x, "Satuan");
             var pem = GetString(x, "Pemasok") ?? "";
             decimal stokAkhir = x.TryGetProperty("StokAkhir", out var sa) && sa.ValueKind == JsonValueKind.Number ? sa.GetDecimal() : 0m;
+            if (gd.Length > 0 && whStockMap.TryGetValue(kode, out var whStok))
+                stokAkhir = whStok;
+
             decimal stokMin = x.TryGetProperty("StokMin", out var sm) && sm.ValueKind == JsonValueKind.Number ? sm.GetDecimal() : 0m;
             decimal hrgBeli = x.TryGetProperty("HrgBeli", out var hb) && hb.ValueKind == JsonValueKind.Number ? hb.GetDecimal() : 0m;
             decimal terjual = x.TryGetProperty("TotalTerjual", out var tj) && tj.ValueKind == JsonValueKind.Number ? tj.GetDecimal() : 0m;
             decimal saran = x.TryGetProperty("SaranQtyOrder", out var so) && so.ValueKind == JsonValueKind.Number ? so.GetDecimal() : 0m;
+
+            if (gd.Length > 0 && stokMin > 0 && stokAkhir > stokMin && saran > 0 && stokAkhir >= Math.Max(stokMin * 2, 1))
+                saran = 0m;
 
             items.Add(new ReorderItemDto(
                 Kode: kode,
@@ -993,11 +1321,12 @@ public sealed class AiAnalystReadOnlyTools
 
     public sealed record ReorderResult(int EvaluatedCount, int NeedOrderCount, List<ReorderItemDto> NeedOrder, List<ReorderItemDto> TopSellers);
 
-    private async Task<object> ComputeReorderAsync(int periodDays, int leadTimeDays, int limit, CancellationToken ct)
+    private async Task<object> ComputeReorderAsync(int periodDays, int leadTimeDays, int limit, string? warehouse, CancellationToken ct)
     {
-        var r = await ComputeReorderRawAsync(periodDays, leadTimeDays, limit, ct);
+        var r = await ComputeReorderRawAsync(periodDays, leadTimeDays, limit, warehouse, ct);
         return new
         {
+            gudang = string.IsNullOrWhiteSpace(warehouse) ? "Semua Gudang" : warehouse.Trim(),
             barang_dievaluasi = r.EvaluatedCount,
             perlu_kulakan = r.NeedOrderCount,
             estimasi_total_belanja_rp = r.NeedOrder.Sum(x => x.SaranQtyOrder * x.HrgBeli),
@@ -1017,24 +1346,50 @@ public sealed class AiAnalystReadOnlyTools
         };
     }
 
-    private async Task<object> QueryStoreSummaryAndRemindersAsync(DateTime from, DateTime to, CancellationToken ct)
+    private async Task<object> QueryStoreOverviewAndAlertsAsync(DateTime from, DateTime to, CancellationToken ct)
     {
         var summary = await _reports.GetDashboardSummaryAsync(from, to);
         var remJson = JsonSerializer.Serialize(await _reports.GetRemindersAsync());
         using var remDoc = JsonDocument.Parse(remJson);
         var root = remDoc.RootElement;
 
-        // Eksplisit tanpa GiroDue agar konsisten dengan BackOffice Desktop
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct);
+        var qtyPromos = (await conn.QueryAsync<dynamic>("""
+            SELECT FIRST 10
+                TRIM(d.KODE_BARANG) AS KODE,
+                TRIM(COALESCE(b.NAMA_BARANG, d.KODE_BARANG)) AS NAMA,
+                COALESCE(d.JUMLAH, 0) AS MIN_QTY,
+                COALESCE(d.POTONGAN_PERSEN, 0) AS PERSEN,
+                COALESCE(d.POTONGAN_RP, 0) AS RP
+            FROM BARANG_DISKON_JUMLAH d
+            LEFT JOIN BARANG b ON b.KODE_BARANG = d.KODE_BARANG
+            WHERE COALESCE(d.STATUS, 1) = 1
+            """)).Select(r => new
+        {
+            kode = Str(r.KODE),
+            nama = Str(r.NAMA),
+            min_qty = Dec(r.MIN_QTY),
+            diskon_persen = Dec(r.PERSEN),
+            diskon_rp = Dec(r.RP)
+        }).ToList();
+
+        decimal marginPct = summary.TotalOmzet > 0 ? Math.Round((summary.TotalLaba / summary.TotalOmzet) * 100m, 1) : 0m;
+
         return new
         {
             periode = $"{from:yyyy-MM-dd} s/d {to:yyyy-MM-dd}",
             omzet = summary.TotalOmzet,
+            hpp = summary.TotalHpp,
             laba_kotor = summary.TotalLaba,
+            margin_persen = marginPct,
             jumlah_transaksi = summary.TotalTransaksi,
+            promo_aktif = qtyPromos,
             stok_menipis = root.TryGetProperty("LowStock", out var ls) ? ls.Clone() : default,
             hampir_expired = root.TryGetProperty("Expiring", out var ex) ? ex.Clone() : default,
             hutang_jatuh_tempo = root.TryGetProperty("PayablesDue", out var pd) ? pd.Clone() : default,
-            piutang_jatuh_tempo = root.TryGetProperty("ReceivablesDue", out var rd) ? rd.Clone() : default
+            piutang_jatuh_tempo = root.TryGetProperty("ReceivablesDue", out var rd) ? rd.Clone() : default,
+            giro_jatuh_tempo = root.TryGetProperty("GiroDue", out var gd) ? gd.Clone() : default
         };
     }
 

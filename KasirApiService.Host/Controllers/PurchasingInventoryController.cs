@@ -285,19 +285,168 @@ public sealed class PurchasingInventoryController : ControllerBase
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
-            "SELECT FIRST 1 * FROM TRANS_BELI WHERE TRIM(NOTRANS) = @N",
-            new { N = notrans.Trim() });
-        if (header is null)
+        var no = notrans.Trim();
+        var headerRow = await conn.QueryFirstOrDefaultAsync(
+            "SELECT FIRST 1 * FROM TRANS_BELI WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",
+            new { N = no });
+        if (headerRow is null)
             return NotFound(ApiResponse<object>.Fail("Transaksi pembelian tidak ditemukan."));
 
-        var items = await conn.QueryAsync(
-            "SELECT * FROM TRANS_BELI_DETIL WHERE TRIM(NOTRANS) = @N ORDER BY URUTAN",
-            new { N = notrans.Trim() });
-        var installments = await conn.QueryAsync(
-            "SELECT * FROM TRANS_BELI_CICILAN WHERE TRIM(NOTRANS) = @N ORDER BY SETORANKE",
-            new { N = notrans.Trim() });
-        return Ok(ApiResponse<object>.Ok(new { Header = header, Items = items, Installments = installments }));
+        var headerDict = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in (IDictionary<string, object?>)headerRow)
+            headerDict[kv.Key] = kv.Value is string s ? s.Trim() : kv.Value;
+
+        var items = (await conn.QueryAsync(
+            "SELECT * FROM TRANS_BELI_DETIL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) ORDER BY URUTAN",
+            new { N = no })).ToList();
+        var rawInstallments = (await conn.QueryAsync(
+            "SELECT * FROM TRANS_BELI_CICILAN WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N) ORDER BY SETORANKE",
+            new { N = no })).ToList();
+
+        static decimal Dec(IDictionary<string, object?> d, string k) =>
+            d.TryGetValue(k, out var v) && v is not null && v is not DBNull ? Convert.ToDecimal(v) : 0m;
+        static int Int(IDictionary<string, object?> d, string k) =>
+            d.TryGetValue(k, out var v) && v is not null && v is not DBNull ? Convert.ToInt32(v) : 0;
+        static string Str(IDictionary<string, object?> d, string k) =>
+            d.TryGetValue(k, out var v) && v is not null && v is not DBNull ? (Convert.ToString(v)?.Trim() ?? string.Empty) : string.Empty;
+        static DateTime? Dt(IDictionary<string, object?> d, string k) =>
+            d.TryGetValue(k, out var v) && v is not null && v is not DBNull ? Convert.ToDateTime(v).Date : null;
+
+        decimal subtotalItems = 0m;
+        foreach (var it in items)
+        {
+            var ds = (IDictionary<string, object?>)it;
+            decimal sub = Dec(ds, "SUBTOTAL");
+            if (sub <= 0m)
+            {
+                decimal q = Dec(ds, "QTY");
+                if (q <= 0m) q = Dec(ds, "QTY_BELI");
+                sub = q * Dec(ds, "HRG_BELI");
+            }
+            subtotalItems += sub;
+        }
+
+        var today = DateTime.Today;
+        var enrichedInstallments = new List<Dictionary<string, object?>>(rawInstallments.Count);
+        decimal totalTagihanCicilan = 0m;
+        decimal totalPotonganCicilan = 0m;
+        decimal totalDendaCicilan = 0m;
+        decimal totalSudahDibayar = 0m;
+        decimal totalSisaCicilan = 0m;
+        int cicilanTerbayarCount = 0;
+
+        foreach (var raw in rawInstallments)
+        {
+            var src = (IDictionary<string, object?>)raw;
+            var item = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in src)
+                item[kv.Key] = kv.Value is string s ? s.Trim() : kv.Value;
+
+            int ke = Int(src, "SETORANKE");
+            DateTime? jth = Dt(src, "TGLSETOR");
+            DateTime? tglByr = Dt(src, "TGLBAYAR");
+            decimal tagihan = Dec(src, "JMLBAYAR");
+            decimal terbayarAmt = Dec(src, "JMLTERBAYAR");
+            decimal pot = Dec(src, "POTONGAN");
+            decimal denda = Dec(src, "DENDA");
+            bool isPaid = Int(src, "TERBAYAR") == 1;
+            decimal kewajiban = tagihan + denda;
+            decimal maxCash = Math.Max(0m, kewajiban - pot);
+            decimal effPaid = isPaid ? maxCash : Math.Min(terbayarAmt, maxCash);
+            decimal sisa = isPaid ? 0m : Math.Max(0m, kewajiban - effPaid - pot);
+            bool isOverdue = !isPaid && sisa > 0m && jth.HasValue && jth.Value < today;
+
+            string ket = Str(src, "KETERANGAN");
+            string? caraBayar = ket.Contains("Giro", StringComparison.OrdinalIgnoreCase) ? "Giro"
+                : ket.Contains("Transfer", StringComparison.OrdinalIgnoreCase) ? "Transfer"
+                : ket.Contains("Tunai", StringComparison.OrdinalIgnoreCase) ? "Tunai"
+                : (isPaid || effPaid > 0m) ? "Tunai" : null;
+
+            string status = isPaid || sisa <= 0m
+                ? "Lunas"
+                : effPaid > 0m
+                    ? "Sebagian"
+                    : isOverdue
+                        ? "Jatuh Tempo"
+                        : "Belum Bayar";
+
+            totalTagihanCicilan += tagihan;
+            totalPotonganCicilan += pot;
+            totalDendaCicilan += denda;
+            totalSudahDibayar += effPaid;
+            totalSisaCicilan += sisa;
+            if (isPaid || sisa <= 0m) cicilanTerbayarCount++;
+
+            item["id"] = $"{no}#{ke}";
+            item["setoranKe"] = ke;
+            item["tglJatuhTempo"] = jth?.ToString("yyyy-MM-dd");
+            item["tglBayar"] = tglByr?.ToString("yyyy-MM-dd");
+            item["jmlTagihan"] = tagihan;
+            item["jmlBayar"] = effPaid;
+            item["sisa"] = sisa;
+            item["potongan"] = pot;
+            item["denda"] = denda;
+            item["caraBayar"] = caraBayar;
+            item["status"] = status;
+            item["isOverdue"] = isOverdue;
+            item["keterangan"] = ket;
+            enrichedInstallments.Add(item);
+        }
+
+        decimal potongan = Dec(headerDict, "POTONGAN");
+        decimal biayaLain = Dec(headerDict, "BIAYA_LAIN");
+        decimal biayaAdminPersen = Dec(headerDict, "BIAYA_ADMIN_PERSEN");
+        decimal biayaAdmin = Dec(headerDict, "BIAYA_ADMIN");
+        decimal totalBeli = Dec(headerDict, "TOTAL_BELI");
+        if (totalBeli <= 0m) totalBeli = Dec(headerDict, "TOTAL_TRANS");
+        if (totalBeli <= 0m) totalBeli = Math.Max(0m, subtotalItems - potongan + biayaLain + biayaAdmin);
+        if (subtotalItems <= 0m) subtotalItems = Math.Max(0m, totalBeli + potongan - biayaLain - biayaAdmin);
+
+        decimal jmlBayarHeader = Dec(headerDict, "JML_BAYAR");
+        int jmlCicilan = Int(headerDict, "JML_CICILAN");
+        if (jmlCicilan <= 0 && enrichedInstallments.Count > 0) jmlCicilan = enrichedInstallments.Count;
+        bool statusLunas = Int(headerDict, "STATUS_TERBAYAR") == 1;
+        decimal totalHutang = totalTagihanCicilan > 0m ? totalTagihanCicilan : totalBeli;
+        decimal sisaHutang = statusLunas
+            ? 0m
+            : enrichedInstallments.Count > 0
+                ? totalSisaCicilan
+                : Math.Max(0m, totalHutang - jmlBayarHeader);
+        string jenisJatuhTempo = Str(headerDict, "JNS_CICILAN");
+        DateTime? tglJthTempo = Dt(headerDict, "TGL_JTH_TEMPO");
+
+        headerDict["subtotalItems"] = subtotalItems;
+        headerDict["potonganNominal"] = potongan;
+        headerDict["biayaLain"] = biayaLain;
+        headerDict["biayaAdminPersen"] = biayaAdminPersen;
+        headerDict["biayaAdminNilai"] = biayaAdmin;
+        headerDict["totalBeli"] = totalBeli;
+        headerDict["totalHutang"] = totalHutang;
+        headerDict["totalPotonganCicilan"] = totalPotonganCicilan;
+        headerDict["totalDendaCicilan"] = totalDendaCicilan;
+        headerDict["jmlCicilan"] = jmlCicilan;
+        headerDict["cicilanTerbayar"] = cicilanTerbayarCount;
+        headerDict["sudahDibayar"] = totalSudahDibayar;
+        headerDict["sisaHutang"] = sisaHutang;
+        headerDict["jenisJatuhTempo"] = string.IsNullOrWhiteSpace(jenisJatuhTempo) ? null : jenisJatuhTempo;
+        headerDict["tglJatuhTempo"] = tglJthTempo?.ToString("yyyy-MM-dd");
+
+        var debtSummary = new
+        {
+            JenisJatuhTempo = string.IsNullOrWhiteSpace(jenisJatuhTempo) ? null : jenisJatuhTempo,
+            TglJatuhTempo = tglJthTempo?.ToString("yyyy-MM-dd"),
+            BiayaAdminPersen = biayaAdminPersen,
+            BiayaAdminNilai = biayaAdmin,
+            TotalHutang = totalHutang,
+            TotalPotonganCicilan = totalPotonganCicilan,
+            TotalDendaCicilan = totalDendaCicilan,
+            JmlCicilan = jmlCicilan,
+            CicilanTerbayar = cicilanTerbayarCount,
+            SudahDibayar = totalSudahDibayar,
+            SisaHutang = sisaHutang
+        };
+
+        return Ok(ApiResponse<object>.Ok(new { Header = headerDict, DebtSummary = debtSummary, Items = items, Installments = enrichedInstallments }));
     }
 
     private static string DynStr(object? row, params string[] keys)
@@ -542,7 +691,9 @@ public sealed class PurchasingInventoryController : ControllerBase
         string? NoRef = null,
         string? NoBg = null,
         DateTime? TglBg = null,
-        string? Keterangan = null);
+        string? Keterangan = null,
+        bool AutoPostToCashBook = true,
+        string? CashBookGroup = null);
 
     [HttpPost("purchasing/orders/bulk-receive")]
     [RequireMenu("MN0027")]
@@ -642,85 +793,30 @@ public sealed class PurchasingInventoryController : ControllerBase
     {
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        var cara = string.IsNullOrWhiteSpace(req.CaraBayar) ? "Tunai" : req.CaraBayar.Trim();
-        var tgl = (req.TglBayar ?? DateTime.Today).Date;
-        var extraParts = new List<string> { $"Bayar {cara}" };
-        if (!string.IsNullOrWhiteSpace(req.KodeBank)) extraParts.Add($"Bank: {req.KodeBank.Trim()}");
-        if (!string.IsNullOrWhiteSpace(req.NoRef)) extraParts.Add($"Ref: {req.NoRef.Trim()}");
-        if (!string.IsNullOrWhiteSpace(req.NoBg)) extraParts.Add($"BG: {req.NoBg.Trim()}");
-        var metaTag = string.Join(" · ", extraParts);
-
-        int paid = 0;
-        decimal totalBayar = 0m, totalPotongan = 0m, totalDenda = 0m;
-        var results = new List<object>();
-        var notransSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var it in req.Items ?? [])
+        try
         {
-            if (it.JmlBayar <= 0m && it.Potongan <= 0m) continue;
-            var rawNote = !string.IsNullOrWhiteSpace(it.Keterangan) ? it.Keterangan.Trim() : req.Keterangan?.Trim();
-            var fullNote = string.IsNullOrWhiteSpace(rawNote) ? metaTag : $"{metaTag} · {rawNote}";
-            if (fullNote.Length > 200) fullNote = fullNote[..197] + "...";
-
-            var r = await _svc.PayPayableAsync(it.Notrans, new InstallmentPayRequest
-            {
-                SetoranKe = it.SetoranKe,
-                JmlBayar = it.JmlBayar,
-                Potongan = it.Potongan,
-                Denda = it.Denda,
-                CaraBayar = cara,
-                TglBayar = tgl,
-                KodeBank = req.KodeBank,
-                NoRef = req.NoRef,
-                Keterangan = fullNote
-            }, kdKar, nmKar);
-            results.Add(r);
-            notransSet.Add(it.Notrans.Trim());
-            totalBayar += it.JmlBayar;
-            totalPotongan += it.Potongan;
-            totalDenda += it.Denda;
-            paid++;
+            var tuples = (req.Items ?? [])
+                .Select(i => (i.Notrans, i.SetoranKe, i.JmlBayar, i.Potongan, i.Denda, i.Keterangan))
+                .ToList();
+            var res = await _svc.BatchPayPayablesAsync(
+                tuples,
+                req.CaraBayar ?? "Tunai",
+                (req.TglBayar ?? DateTime.Today).Date,
+                req.KodeBank,
+                req.NoRef,
+                req.NoBg,
+                req.TglBg,
+                req.Keterangan,
+                req.AutoPostToCashBook,
+                req.CashBookGroup,
+                kdKar,
+                nmKar);
+            MasterCatalogService.InvalidateGlobal();
+            return Ok(ApiResponse<object>.Ok(res));
         }
-
-        if (paid > 0 && cara.Equals("Giro", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(req.NoBg) && totalBayar > 0m)
-        {
-            await using var conn = _db.CreateConnection();
-            await conn.OpenAsync();
-            var noBg = req.NoBg.Trim();
-            var refStr = string.Join(",", notransSet);
-            if (refStr.Length > 50) refStr = refStr[..50];
-            var bgKet = $"Pelunasan Hutang {refStr}" + (string.IsNullOrWhiteSpace(req.KodeBank) ? "" : $" ({req.KodeBank.Trim()})");
-            if (bgKet.Length > 200) bgKet = bgKet[..197] + "...";
-            await conn.ExecuteAsync("""
-                INSERT INTO TRANS_BG (NO_BG, JML_BG, TGL_PROSES, JATUH_TEMPO, NOREF, KETERANGAN, KODE_KARYAWAN, NAMA_KARYAWAN)
-                VALUES (@Bg, @Jml, @Tgl, @Jt, @Ref, @Ket, @KdKar, @NmKar)
-                """, new
-            {
-                Bg = noBg,
-                Jml = totalBayar,
-                Tgl = tgl,
-                Jt = (req.TglBg ?? tgl.AddDays(30)).Date,
-                Ref = refStr,
-                Ket = bgKet,
-                KdKar = kdKar,
-                NmKar = nmKar
-            });
-        }
-
-        MasterCatalogService.InvalidateGlobal();
-        return Ok(ApiResponse<object>.Ok(new
-        {
-            Paid = paid,
-            TotalBayar = totalBayar,
-            TotalPotongan = totalPotongan,
-            TotalDenda = totalDenda,
-            TglBayar = tgl,
-            CaraBayar = cara,
-            req.KodeBank,
-            req.NoRef,
-            req.NoBg,
-            Items = results
-        }));
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
+        catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return Conflict(ApiResponse<object>.Fail(ex.Message)); }
     }
 
     [HttpGet("purchasing/payables/{notrans}/receipt-pdf")]
@@ -954,15 +1050,94 @@ public sealed class PurchasingInventoryController : ControllerBase
     [RequireMenu("MN0113")]
     public async Task<IActionResult> CreateGiro([FromBody] GiroRequest req)
     {
+        if (string.IsNullOrWhiteSpace(req.NoBg))
+            return BadRequest(ApiResponse<object>.Fail("Nomor Bilyet Giro (No. BG) wajib diisi."));
+        if (req.JmlBg <= 0m)
+            return BadRequest(ApiResponse<object>.Fail("Nominal Bilyet Giro harus lebih besar dari 0."));
+
+        var bg = req.NoBg.Trim();
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        await conn.ExecuteAsync("""
-            INSERT INTO TRANS_BG (NO_BG, JML_BG, TGL_PROSES, JATUH_TEMPO, NOREF, KETERANGAN, KODE_KARYAWAN, NAMA_KARYAWAN)
-            VALUES (@Bg, @Jml, CURRENT_DATE, @Jt, @Ref, @Ket, @KdKar, @NmKar)
-            """, new { Bg = req.NoBg, Jml = req.JmlBg, Jt = req.JatuhTempo.Date, Ref = req.NoRef ?? "", Ket = req.Keterangan ?? "", KdKar = kdKar, NmKar = nmKar });
-        return Ok(ApiResponse<object>.Ok(new { req.NoBg, Saved = true }));
+
+        try
+        {
+            await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+            {
+                var dup = await conn.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(*) FROM TRANS_BG WHERE UPPER(TRIM(NO_BG)) = UPPER(@Bg)",
+                    new { Bg = bg }, tx);
+                if (dup > 0)
+                    throw new InvalidOperationException($"Bilyet Giro '{bg}' sudah terdaftar.");
+
+                await conn.ExecuteAsync("""
+                    INSERT INTO TRANS_BG (NO_BG, JML_BG, TGL_PROSES, JATUH_TEMPO, NOREF, KETERANGAN, KODE_KARYAWAN, NAMA_KARYAWAN)
+                    VALUES (@Bg, @Jml, CURRENT_DATE, @Jt, @Ref, @Ket, @KdKar, @NmKar)
+                    """, new { Bg = bg, Jml = req.JmlBg, Jt = req.JatuhTempo.Date, Ref = req.NoRef?.Trim() ?? "", Ket = req.Keterangan?.Trim() ?? "", KdKar = kdKar, NmKar = nmKar }, tx);
+
+                await UserLogService.WriteAsync(conn, tx, kdKar, bg, $"Tambah Bilyet Giro {bg} Rp {req.JmlBg:N0}", "INSERT");
+            });
+            return Ok(ApiResponse<object>.Ok(new { NoBg = bg, Saved = true }));
+        }
+        catch (InvalidOperationException ex) { return Conflict(ApiResponse<object>.Fail(ex.Message)); }
+    }
+
+    [HttpPost("purchasing/giro/{noBg}/clear")]
+    [RequireMenu("MN0113")]
+    public async Task<IActionResult> ClearGiro(string noBg, [FromBody] GiroClearRequest? req = null)
+    {
+        var bg = noBg.Trim();
+        var opt = req ?? new GiroClearRequest();
+        var tglCair = (opt.TglCair ?? DateTime.Today).Date;
+        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+        var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+
+        try
+        {
+            var res = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+            {
+                var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                    "SELECT FIRST 1 TRIM(NO_BG) AS NO_BG, COALESCE(JML_BG, 0) AS JML_BG, TRIM(COALESCE(NOREF, '')) AS NOREF, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN FROM TRANS_BG WHERE UPPER(TRIM(NO_BG)) = UPPER(@Bg)",
+                    new { Bg = bg }, tx)
+                    ?? throw new KeyNotFoundException($"Bilyet Giro '{bg}' tidak ditemukan.");
+
+                string oldKet = Convert.ToString(row.KETERANGAN) ?? string.Empty;
+                if (oldKet.Contains("[CAIR", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"Bilyet Giro '{bg}' sudah ditandai cair sebelumnya.");
+
+                decimal nominal = Convert.ToDecimal(row.JML_BG);
+                string noRef = Convert.ToString(row.NOREF) ?? string.Empty;
+                string? cashNotrans = null;
+                if (opt.AutoPostToCashBook && nominal > 0m)
+                {
+                    string grp = string.IsNullOrWhiteSpace(opt.CashBookGroup) ? "Bank" : opt.CashBookGroup.Trim();
+                    string ketKas = $"Pencairan Bilyet Giro {bg}" + (string.IsNullOrWhiteSpace(noRef) ? "" : $" (Ref: {noRef})")
+                        + (string.IsNullOrWhiteSpace(opt.Catatan) ? "" : $" · {opt.Catatan.Trim()}");
+                    var (_, pcNo) = await PettyCashLedgerHelper.InsertEntryAsync(
+                        conn, tx, grp, "Keluar", nominal, ketKas, kdKar, nmKar,
+                        tgl: tglCair, noInvoice: bg, jenisBiaya: "Pencairan Giro");
+                    cashNotrans = pcNo;
+                }
+
+                string tag = $"[CAIR {tglCair:dd/MM/yyyy}" + (cashNotrans is not null ? $" · {cashNotrans}" : "") + "]";
+                string newKet = string.IsNullOrWhiteSpace(oldKet) ? tag : $"{tag} {oldKet}";
+                if (!string.IsNullOrWhiteSpace(opt.Catatan)) newKet = $"{newKet} · {opt.Catatan.Trim()}";
+                if (newKet.Length > 200) newKet = newKet[..200];
+
+                await conn.ExecuteAsync(
+                    "UPDATE TRANS_BG SET KETERANGAN = @Ket WHERE UPPER(TRIM(NO_BG)) = UPPER(@Bg)",
+                    new { Ket = newKet, Bg = bg }, tx);
+
+                await UserLogService.WriteAsync(conn, tx, kdKar, bg,
+                    $"Cairkan Bilyet Giro {bg} Rp {nominal:N0}" + (cashNotrans is not null ? $" -> Buku Kas {cashNotrans}" : ""), "UPDATE");
+
+                return new { NoBg = bg, Cleared = true, TglCair = tglCair.ToString("yyyy-MM-dd"), CashBookNotrans = cashNotrans };
+            });
+
+            MasterCatalogService.InvalidateGlobal();
+            return Ok(ApiResponse<object>.Ok(res));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return Conflict(ApiResponse<object>.Fail(ex.Message)); }
     }
 
     [HttpPut("purchasing/giro/{noBg}")]

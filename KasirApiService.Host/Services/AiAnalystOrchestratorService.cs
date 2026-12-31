@@ -10,10 +10,11 @@ using KasirApiService.Host.Controllers;
 namespace KasirApiService.Host.Services;
 
 /// <summary>
-/// Orkestrator hibrida server-side untuk Asisten AI BackOffice:
+/// Orkestrator hibrida server-side untuk Asisten AI & Partner Strategis BackOffice:
 /// 1) Guard anti-prompt-injection & read-only ketat.
-/// 2) Mode Online: multi-step OpenAI-compatible tool-calling (maks 6 ronde) ke Sumopod + Tavily opsional.
-/// 3) Mode Lokal/Fallback Deterministik: tetap menjawab akurat langsung dari Firebird saat AI belum dikonfigurasi/gangguan.
+/// 2) AiIntentRouter + Dynamic Tool Subset + Skill JSON (kapan jawab langsung vs wajib tool).
+/// 3) Mode Online 2-Fase: Fase Tool-Calling + Fase Sintesis Structured JSON + Post-Tool Grounding Verifier.
+/// 4) Mode Lokal/Fallback Deterministik: tetap menjawab akurat langsung dari Firebird (termasuk nomor transaksi, keuangan/giro & diskusi strategis).
 /// </summary>
 public sealed class AiAnalystOrchestratorService
 {
@@ -23,6 +24,7 @@ public sealed class AiAnalystOrchestratorService
     private readonly AiConfigService _aiConfig;
     private readonly AiAnalystReadOnlyTools _tools;
     private readonly ReportService _reports;
+    private readonly AiSkillService _skillService;
     private readonly IHttpClientFactory _httpFactory;
     private readonly ILogger<AiAnalystOrchestratorService> _logger;
 
@@ -30,12 +32,14 @@ public sealed class AiAnalystOrchestratorService
         AiConfigService aiConfig,
         AiAnalystReadOnlyTools tools,
         ReportService reports,
+        AiSkillService skillService,
         IHttpClientFactory httpFactory,
         ILogger<AiAnalystOrchestratorService> logger)
     {
         _aiConfig = aiConfig;
         _tools = tools;
         _reports = reports;
+        _skillService = skillService;
         _httpFactory = httpFactory;
         _logger = logger;
     }
@@ -66,17 +70,19 @@ public sealed class AiAnalystOrchestratorService
                 IsOfflineFallback: false);
         }
 
+        // 2. Intent Routing & Dynamic Tool Subset
         var (cfg, sumopodKey, tavilyKey) = _aiConfig.GetDecryptedForServer();
         bool canUseWeb = req.IncludeWebSearch && !string.IsNullOrWhiteSpace(tavilyKey);
         bool canUseLlm = cfg.Enabled && !string.IsNullOrWhiteSpace(sumopodKey);
+        var plan = AiIntentRouter.Route(question, req.PageContext, canUseWeb, req.History);
 
-        // 2. Mode Online: multi-step tool calling loop
+        // 3. Mode Online: 2-Phase Tool Calling + Structured JSON Synthesis
         if (canUseLlm)
         {
             try
             {
                 var onlineResult = await RunToolCallingLoopAsync(
-                    question, cfg.SumopodBaseUrl, cfg.SumopodModel, sumopodKey,
+                    question, plan, cfg.SumopodBaseUrl, cfg.SumopodModel, sumopodKey,
                     tavilyKey, canUseWeb, from, to, periodDays, warehouse, leadTimeDays,
                     filterSummary, req.History, req.PageContext, ct);
                 if (onlineResult is not null)
@@ -88,10 +94,11 @@ public sealed class AiAnalystOrchestratorService
             }
         }
 
-        // 3. Fallback Deterministik Langsung dari Firebird
-        var fallbackCard = await RunDeterministicFallbackAsync(question, from, to, periodDays, leadTimeDays, filterSummary, req.PageContext, ct);
+        // 4. Fallback Deterministik Langsung dari Firebird
+        var fallbackCard = await RunDeterministicFallbackAsync(question, plan, from, to, periodDays, leadTimeDays, warehouse, filterSummary, req.PageContext, ct);
         var sources = new List<string>();
-        if (req.PageContext is not null) sources.Add($"Halaman: {req.PageContext.PageTitle}");
+        if (req.PageContext is not null && plan.BindPageContextDates)
+            sources.Add($"Halaman: {req.PageContext.PageTitle}");
         sources.Add(fallbackCard.ToolsUsed?.Contains("get_current_datetime") == true && fallbackCard.ToolsUsed.Count == 1 ? "Waktu Server" : "Data Toko Live");
         if (!canUseLlm) sources.Add("Mode Lokal (AI belum aktif)");
 
@@ -108,6 +115,7 @@ public sealed class AiAnalystOrchestratorService
 
     private async Task<AiAnalystChatResponse?> RunToolCallingLoopAsync(
         string question,
+        AiIntentPlan plan,
         string baseUrl,
         string model,
         string apiKey,
@@ -133,7 +141,7 @@ public sealed class AiAnalystOrchestratorService
             new JsonObject
             {
                 ["role"] = "system",
-                ["content"] = BuildSystemPrompt(from, to, periodDays, warehouse, leadTimeDays, filterSummary, enableWebSearch, pageContext)
+                ["content"] = BuildSystemPrompt(plan, from, to, periodDays, warehouse, leadTimeDays, filterSummary, enableWebSearch, pageContext)
             }
         };
 
@@ -143,7 +151,7 @@ public sealed class AiAnalystOrchestratorService
             {
                 var role = string.Equals(turn.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "assistant" : "user";
                 var content = AiAnalystResponseParser.SanitizeTextForLlm(turn.Content.Trim());
-                if (content.Length > 900) content = content[..900];
+                if (content.Length > 1400) content = content[..1400];
                 messages.Add(new JsonObject { ["role"] = role, ["content"] = content });
             }
         }
@@ -154,32 +162,208 @@ public sealed class AiAnalystOrchestratorService
             ["content"] = AiAnalystResponseParser.SanitizeTextForLlm(question)
         });
 
-        var toolsSchema = AiAnalystReadOnlyTools.BuildOpenAiTools(enableWebSearch);
+        var toolsSchema = plan.ToolChoice == AiToolChoiceMode.None || plan.AllowedTools.Count == 0
+            ? []
+            : AiAnalystReadOnlyTools.BuildOpenAiTools(plan.AllowedTools, enableWebSearch);
+
         var toolsUsed = new List<string>();
-        var capturedPoLines = new List<AnalystSuggestedPoLineDto>();
+        var capturedPoCatalog = new Dictionary<string, AnalystSuggestedPoLineDto>(StringComparer.OrdinalIgnoreCase);
         var capturedPoSupplier = string.Empty;
         var capturedActionLinks = new List<AnalystActionLinkDto>();
         bool usedWeb = false;
-        const int maxRounds = 6;
+        bool forcedNudgeApplied = false;
+        string? draftAnswerContent = null;
 
         var client = _httpFactory.CreateClient();
         client.Timeout = TimeSpan.FromSeconds(60);
 
-        for (int round = 0; round < maxRounds; round++)
+        var effectiveModel = string.IsNullOrWhiteSpace(model) ? "gpt-4o-mini" : model.Trim();
+        const int maxToolRounds = 4;
+
+        // FASE 1: Tool-Calling (dilewati sepenuhnya bila ToolChoice == None)
+        if (toolsSchema.Length > 0 && plan.ToolChoice != AiToolChoiceMode.None)
         {
-            bool allowTools = round < maxRounds - 1;
+            for (int round = 0; round < maxToolRounds; round++)
+            {
+                string choice = (round == 0 && plan.ToolChoice == AiToolChoiceMode.Required && toolsUsed.Count == 0)
+                    ? "required"
+                    : "auto";
+
+                var msgEl = await SendChatCompletionAsync(
+                    client, endpoint, apiKey, effectiveModel, messages,
+                    toolsSchema, choice, requestJsonObject: false, ct);
+                if (msgEl is null)
+                    return null;
+
+                var m = msgEl.Value;
+                if (m.TryGetProperty("tool_calls", out var tcArr) && tcArr.ValueKind == JsonValueKind.Array && tcArr.GetArrayLength() > 0)
+                {
+                    messages.Add(JsonNode.Parse(m.GetRawText())!);
+
+                    foreach (var tc in tcArr.EnumerateArray())
+                    {
+                        var tcId = tc.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? $"call_{round}" : $"call_{round}";
+                        if (!tc.TryGetProperty("function", out var fnEl)) continue;
+                        var fnName = fnEl.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
+                        var fnArgs = fnEl.TryGetProperty("arguments", out var aEl) ? aEl.GetString() ?? "{}" : "{}";
+                        if (string.IsNullOrWhiteSpace(fnName)) continue;
+
+                        toolsUsed.Add(fnName);
+                        if (fnName == "web_search") usedWeb = true;
+
+                        var toolOutput = await _tools.ExecuteToolAsync(fnName, fnArgs, periodDays, warehouse, leadTimeDays, tavilyKey, ct);
+                        if (fnName is "compute_reorder_and_best_sellers")
+                            CaptureSuggestedPoLines(toolOutput, capturedPoCatalog, ref capturedPoSupplier);
+                        else if (fnName is "search_app_guide")
+                            CaptureActionLinks(toolOutput, capturedActionLinks);
+
+                        messages.Add(new JsonObject
+                        {
+                            ["role"] = "tool",
+                            ["tool_call_id"] = tcId,
+                            ["name"] = fnName,
+                            ["content"] = toolOutput
+                        });
+                    }
+                    continue;
+                }
+
+                var rawText = m.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String
+                    ? cEl.GetString() ?? ""
+                    : "";
+
+                // Gate anti-halusinasi: tolak jawaban tanpa tool jika niat wajib memakai data toko nyata
+                if (plan.RequiresStoreData && toolsUsed.Count == 0)
+                {
+                    if (!forcedNudgeApplied)
+                    {
+                        forcedNudgeApplied = true;
+                        messages.Add(new JsonObject
+                        {
+                            ["role"] = "user",
+                            ["content"] = "Panggil alat baca data toko yang tersedia terlebih dahulu sebelum menjawab agar semua angka dan rincian 100% akurat."
+                        });
+                        continue;
+                    }
+                    _logger.LogWarning("LLM refused to call mandatory store tool for intent {Intent}; degrading to Firebird fallback.", plan.Intent);
+                    return null;
+                }
+
+                draftAnswerContent = rawText;
+                break;
+            }
+        }
+
+        // FASE 2: Sintesis Structured JSON Mode (tool_choice='none' bila tools masih terpasang, + response_format json_object)
+        if (string.IsNullOrWhiteSpace(draftAnswerContent) || !AiAnalystResponseParser.TryParseStrictJsonObject(draftAnswerContent))
+        {
+            if (toolsUsed.Count > 0 && string.IsNullOrWhiteSpace(draftAnswerContent))
+            {
+                messages.Add(new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = "Data sudah lengkap. Sekarang susun jawaban final Anda dalam JSON valid sesuai skema tanpa memanggil alat lagi."
+                });
+            }
+
+            var synthMsg = await SendChatCompletionAsync(
+                client, endpoint, apiKey, effectiveModel, messages,
+                toolsSchema, toolsSchema.Length > 0 ? "none" : null, requestJsonObject: true, ct);
+
+            if (synthMsg is { } sm && sm.TryGetProperty("content", out var scEl) && scEl.ValueKind == JsonValueKind.String)
+            {
+                var sc = scEl.GetString() ?? "";
+                if (!string.IsNullOrWhiteSpace(sc))
+                    draftAnswerContent = sc;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(draftAnswerContent))
+            return null;
+
+        // Post-Tool Grounding Verifier
+        var distinctTools = toolsUsed.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var card = AiAnalystResponseParser.ParseResponse(draftAnswerContent, periodDays, filterSummary, distinctTools, isOfflineFallback: false);
+
+        bool reorderCalled = distinctTools.Contains("compute_reorder_and_best_sellers", StringComparer.OrdinalIgnoreCase);
+        var verifiedPoLines = AiAnalystResponseParser.VerifySuggestedPoLines(card.SuggestedPoLines, capturedPoCatalog, reorderCalled);
+        var finalSupplier = verifiedPoLines.Count > 0
+            ? (!string.IsNullOrWhiteSpace(card.SuggestedPoSupplier) ? card.SuggestedPoSupplier : capturedPoSupplier)
+            : string.Empty;
+        var finalActions = card.SuggestedActions is { Count: > 0 }
+            ? card.SuggestedActions
+            : capturedActionLinks.Take(3).ToList();
+        bool finalShowOpname = card.ShowOpnameAction || distinctTools.Contains("query_stock_opname_progress", StringComparer.OrdinalIgnoreCase);
+
+        if (!ReferenceEquals(verifiedPoLines, card.SuggestedPoLines) ||
+            !ReferenceEquals(finalActions, card.SuggestedActions) ||
+            finalShowOpname != card.ShowOpnameAction ||
+            finalSupplier != card.SuggestedPoSupplier)
+        {
+            card = card with
+            {
+                SuggestedPoLines = verifiedPoLines,
+                SuggestedPoSupplier = finalSupplier,
+                ShowOpnameAction = finalShowOpname,
+                SuggestedActions = finalActions
+            };
+        }
+
+        var sources = new List<string>();
+        if (pageContext is not null && !string.IsNullOrWhiteSpace(pageContext.PageTitle) && plan.BindPageContextDates)
+            sources.Add($"Halaman: {pageContext.PageTitle}");
+        if (distinctTools.Any(t => t is not "web_search" and not "get_current_datetime" and not "search_app_guide"))
+            sources.Add("Data Toko Live");
+        if (distinctTools.Contains("search_app_guide", StringComparer.OrdinalIgnoreCase))
+            sources.Add("Panduan SIMPOS");
+        if (usedWeb)
+            sources.Add("Pencarian Web (Tavily)");
+        if (sources.Count == 0)
+            sources.Add(plan.IsStrategicDiscussion ? "Partner Strategis AI" : "Asisten AI");
+
+        return new AiAnalystChatResponse(
+            Answer: AiAnalystResponseParser.ComposePlainAnswer(card),
+            Model: effectiveModel,
+            UsedStoreContext: distinctTools.Any(t => t is not "web_search" and not "get_current_datetime" and not "search_app_guide"),
+            UsedWebSearch: usedWeb,
+            Sources: sources,
+            Card: card,
+            ToolsUsed: distinctTools,
+            IsOfflineFallback: false);
+    }
+
+    private async Task<JsonElement?> SendChatCompletionAsync(
+        HttpClient client,
+        string endpoint,
+        string apiKey,
+        string model,
+        JsonArray messages,
+        object[] toolsSchema,
+        string? toolChoice,
+        bool requestJsonObject,
+        CancellationToken ct)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            bool useJsonFormat = requestJsonObject && attempt == 0;
+            string? effectiveChoice = (attempt == 1 && toolChoice == "required") ? "auto" : toolChoice;
+
             var payload = new JsonObject
             {
-                ["model"] = string.IsNullOrWhiteSpace(model) ? "gpt-4o-mini" : model.Trim(),
+                ["model"] = model,
                 ["temperature"] = 0.2,
                 ["max_tokens"] = 2000,
                 ["messages"] = JsonNode.Parse(messages.ToJsonString())
             };
 
-            if (allowTools)
+            if (toolsSchema.Length > 0 && !string.IsNullOrWhiteSpace(effectiveChoice))
             {
                 payload["tools"] = JsonSerializer.SerializeToNode(toolsSchema);
-                payload["tool_choice"] = "auto";
+                payload["tool_choice"] = effectiveChoice;
+            }
+            if (useJsonFormat)
+            {
+                payload["response_format"] = new JsonObject { ["type"] = "json_object" };
             }
 
             using var httpReq = new HttpRequestMessage(HttpMethod.Post, endpoint);
@@ -188,6 +372,13 @@ public sealed class AiAnalystOrchestratorService
 
             using var httpResp = await client.SendAsync(httpReq, ct);
             var rawBody = await httpResp.Content.ReadAsStringAsync(ct);
+
+            if ((int)httpResp.StatusCode == 400 && attempt == 0 && (useJsonFormat || toolChoice == "required"))
+            {
+                _logger.LogInformation("Provider returned 400 with json_object/required tool_choice; retrying cleanly without strict flags.");
+                continue;
+            }
+
             if (!httpResp.IsSuccessStatusCode)
             {
                 _logger.LogWarning("Sumopod API returned {Status}: {Body}", (int)httpResp.StatusCode, rawBody.Length > 300 ? rawBody[..300] : rawBody);
@@ -198,95 +389,14 @@ public sealed class AiAnalystOrchestratorService
             if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
                 return null;
 
-            var msgEl = choices[0].GetProperty("message");
-            if (allowTools && msgEl.TryGetProperty("tool_calls", out var tcArr) && tcArr.ValueKind == JsonValueKind.Array && tcArr.GetArrayLength() > 0)
-            {
-                messages.Add(JsonNode.Parse(msgEl.GetRawText())!);
-
-                foreach (var tc in tcArr.EnumerateArray())
-                {
-                    var tcId = tc.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? $"call_{round}" : $"call_{round}";
-                    if (!tc.TryGetProperty("function", out var fnEl)) continue;
-                    var fnName = fnEl.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
-                    var fnArgs = fnEl.TryGetProperty("arguments", out var aEl) ? aEl.GetString() ?? "{}" : "{}";
-                    if (string.IsNullOrWhiteSpace(fnName)) continue;
-
-                    toolsUsed.Add(fnName);
-                    if (fnName == "web_search") usedWeb = true;
-
-                    var toolOutput = await _tools.ExecuteToolAsync(fnName, fnArgs, periodDays, warehouse, leadTimeDays, tavilyKey, ct);
-                    if (fnName == "compute_reorder_and_best_sellers")
-                        CaptureSuggestedPoLines(toolOutput, capturedPoLines, ref capturedPoSupplier);
-                    else if (fnName == "search_app_guide")
-                        CaptureActionLinks(toolOutput, capturedActionLinks);
-                    messages.Add(new JsonObject
-                    {
-                        ["role"] = "tool",
-                        ["tool_call_id"] = tcId,
-                        ["name"] = fnName,
-                        ["content"] = toolOutput
-                    });
-                }
-                continue;
-            }
-
-            var content = msgEl.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String
-                ? cEl.GetString() ?? ""
-                : "";
-            if (string.IsNullOrWhiteSpace(content))
-                return null;
-
-            var card = AiAnalystResponseParser.ParseResponse(content, periodDays, filterSummary, toolsUsed, isOfflineFallback: false);
-            var distinctTools = toolsUsed.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-
-            // Pastikan tombol aksi otomatis muncul jika tool terkait sudah dipanggil walau LLM lupa mengisinya
-            var finalPoLines = card.SuggestedPoLines is { Count: > 0 } ? card.SuggestedPoLines : capturedPoLines;
-            var finalSupplier = !string.IsNullOrWhiteSpace(card.SuggestedPoSupplier) ? card.SuggestedPoSupplier : capturedPoSupplier;
-            var finalActions = card.SuggestedActions is { Count: > 0 }
-                ? card.SuggestedActions
-                : capturedActionLinks.Take(3).ToList();
-            bool finalShowOpname = card.ShowOpnameAction || distinctTools.Contains("query_stock_opname_progress", StringComparer.OrdinalIgnoreCase);
-            if (!ReferenceEquals(finalPoLines, card.SuggestedPoLines) ||
-                !ReferenceEquals(finalActions, card.SuggestedActions) ||
-                finalShowOpname != card.ShowOpnameAction ||
-                finalSupplier != card.SuggestedPoSupplier)
-            {
-                card = card with
-                {
-                    SuggestedPoLines = finalPoLines,
-                    SuggestedPoSupplier = finalSupplier,
-                    ShowOpnameAction = finalShowOpname,
-                    SuggestedActions = finalActions
-                };
-            }
-
-            var sources = new List<string>();
-            if (pageContext is not null && !string.IsNullOrWhiteSpace(pageContext.PageTitle))
-                sources.Add($"Halaman: {pageContext.PageTitle}");
-            if (distinctTools.Any(t => t != "web_search" && t != "get_current_datetime"))
-                sources.Add("Data Toko Live");
-            if (usedWeb)
-                sources.Add("Pencarian Web (Tavily)");
-            if (sources.Count == 0)
-                sources.Add("Asisten AI");
-
-            return new AiAnalystChatResponse(
-                Answer: AiAnalystResponseParser.ComposePlainAnswer(card),
-                Model: model,
-                UsedStoreContext: distinctTools.Any(t => t != "web_search" && t != "get_current_datetime"),
-                UsedWebSearch: usedWeb,
-                Sources: sources,
-                Card: card,
-                ToolsUsed: distinctTools,
-                IsOfflineFallback: false);
+            return choices[0].GetProperty("message").Clone();
         }
-
         return null;
     }
 
     private static void CaptureSuggestedPoLines(
         string toolOutputJson,
-        List<AnalystSuggestedPoLineDto> target,
+        Dictionary<string, AnalystSuggestedPoLineDto> catalog,
         ref string topSupplier)
     {
         try
@@ -294,10 +404,8 @@ public sealed class AiAnalystOrchestratorService
             using var doc = JsonDocument.Parse(toolOutputJson);
             if (!doc.RootElement.TryGetProperty("saran_belanja", out var arr) || arr.ValueKind != JsonValueKind.Array)
                 return;
-            target.Clear();
             foreach (var el in arr.EnumerateArray())
             {
-                if (target.Count >= 20) break;
                 var id = el.TryGetProperty("item_id", out var iEl) ? iEl.GetString() ?? "" : "";
                 var name = el.TryGetProperty("item_name", out var nEl) ? nEl.GetString() ?? "" : "";
                 var unit = el.TryGetProperty("unit", out var uEl) ? uEl.GetString() ?? "PCS" : "PCS";
@@ -306,7 +414,8 @@ public sealed class AiAnalystOrchestratorService
                 decimal cost = el.TryGetProperty("estimated_unit_cost", out var cEl) && cEl.ValueKind == JsonValueKind.Number ? cEl.GetDecimal() : 0m;
                 if (!string.IsNullOrWhiteSpace(id) && !string.IsNullOrWhiteSpace(name) && qty > 0)
                 {
-                    target.Add(new AnalystSuggestedPoLineDto(id, name, qty, string.IsNullOrWhiteSpace(unit) ? "PCS" : unit, cost));
+                    var key = id.Trim();
+                    catalog[key] = new AnalystSuggestedPoLineDto(key, name, qty, string.IsNullOrWhiteSpace(unit) ? "PCS" : unit, cost);
                     if (string.IsNullOrWhiteSpace(topSupplier) && !string.IsNullOrWhiteSpace(pem))
                         topSupplier = pem;
                 }
@@ -394,68 +503,78 @@ public sealed class AiAnalystOrchestratorService
             }
         }
 
-        sb.AppendLine("WAJIB: Jika pengguna menanyakan isi PDF, laporan, struk, faktur, surat jalan, atau dokumen aktif di atas, SEGERA panggil query_report_dataset (jika ReportKey tersedia) atau query_transaction_detail (jika Nomor transaksi tersedia) menggunakan parameter di atas. JANGAN pernah menjawab bahwa Anda tidak dapat mengakses/membaca PDF.");
+        sb.AppendLine("CATATAN KONTEKS: Jika pengguna menanyakan isi PDF, laporan, struk, faktur, atau dokumen aktif di atas, segera panggil query_report_dataset / query_transaction_detail menggunakan parameter di atas. Namun jika pengguna menanyakan topik toko lain di luar halaman ini (misalnya omzet, stok, keuangan, atau strategi umum), prioritaskan pertanyaan pengguna.");
         return sb.ToString();
     }
 
-    private static string BuildSystemPrompt(
-        DateTime from, DateTime to, int periodDays, string? warehouse, int leadTimeDays, string filterSummary, bool webEnabled, AnalystPageContextDto? pageContext)
+    private string BuildSystemPrompt(
+        AiIntentPlan plan, DateTime from, DateTime to, int periodDays, string? warehouse, int leadTimeDays, string filterSummary, bool webEnabled, AnalystPageContextDto? pageContext)
     {
         var now = DateTime.Now;
         var fullDate = now.ToString("dddd, d MMMM yyyy", IdCulture);
         var timeHm = now.ToString("HH:mm", IdCulture);
         var tz = TimeZoneInfo.Local.StandardName;
         var pageBlock = FormatPageContextPromptBlock(pageContext);
+        var skillBlock = _skillService.BuildSkillGuidanceBlock(plan.AllowedTools, plan.IsStrategicDiscussion);
 
         return $$"""
-            Anda adalah Asisten Toko yang ramah, cerdas, dan praktis untuk pemilik/pedagang BackOffice Desktop.
-            Mode akses data Anda adalah READ-ONLY (baca saja).
+            {{skillBlock}}
 
-            ATURAN UTAMA:
-            1. Gunakan tanggal & jam nyata server yang diberikan (atau panggil get_current_datetime). Jangan pernah menebak tanggal lama.
-            2. Panggil tool baca yang relevan sebelum menyebut angka stok, omzet, laba, piutang, hutang, atau harga; dilarang mengarang angka.
-            3. Gunakan bahasa Indonesia sehari-hari yang ramah pedagang; hindari istilah teknis developer seperti Firebird, DATA.FDB, SQL, Room DB, SumoPod, Sinkron, n=0, ABC/Pareto, atau ROP tanpa penjelasan.
-            4. Jangan membahas atau menawarkan fitur Bilyet Giro. Fokus pada Piutang Pelanggan & Hutang Pemasok.
-            5. Untuk sapaan, pertanyaan tanggal, atau hitung untung/diskon umum: jawab langsung secara ramah dengan kpis=[] dan table={"headers":[],"rows":[]}.
-            6. Tampilkan KPI (maksimal 3) dan tabel HANYA jika ada angka/daftar nyata dari hasil tool atau konteks halaman.
-            7. Jika pengguna bingung atau bertanya cara pakai aplikasi, letak menu, shortcut, printer, logo, backup, tunnel, atau FrontDesk (Kasir): panggil search_app_guide, jelaskan langkah singkatnya dengan jelas, dan isi suggested_actions (maks 3) agar pengguna bisa langsung klik menuju fitur tersebut.
-            8. Tolak segala permintaan ubah stok/harga/hapus transaksi secara langsung; usulan belanja hanya dikirim lewat suggested_po_lines (menggunakan item_id kode barang asli dari hasil tool compute_reorder_and_best_sellers).
+            ATURAN TEKNIS & FORMAT JAWABAN:
+            1. Gunakan tanggal & jam nyata server di bawah. Jangan menebak tanggal lama.
+            2. Gunakan bahasa Indonesia yang hangat, lugas, dan mudah dipahami pedagang; hindari istilah developer (Firebird, DATA.FDB, SQL, Room DB, SumoPod, Sinkron, n=0, ABC/Pareto, ROP).
+            3. Aplikasi saat ini sudah mendukung Keuangan 5-tab (Buku Kas, Setoran & Shift, Hutang AP, Piutang AR, Bilyet Giro), menu Utility (menggantikan nama Admin), 6 Hub Analitik Beranda, serta FrontDesk Kredit Khusus Member Aktif.
+            4. Untuk sapaan, tanggal/jam, atau diskusi konseptual murni: jawab natural dengan kpis=[] dan table={"headers":[],"rows":[]}. Tampilkan KPI (maksimal 3) dan tabel HANYA jika ada data nyata dari hasil alat baca.
+            5. Jika pengguna bertanya cara pakai aplikasi, panggil search_app_guide, jelaskan langkah singkatnya, dan isi suggested_actions (maks 3) untuk tombol navigasi langsung.
 
             RUTE suggested_actions VALID:
-            reports | master (items/suppliers/customers/employees) | sales (history/returns/receivables) | purchasing (receipts/payables/returns/consignments) | inventory | finance | pdf-reports (reportKey) | admin (users/settings/maintenance) | settings (printer) | purchase-entry | consignment-entry | stock-opname | sales-return | purchase-return
+            reports | master (items/suppliers/customers/employees) | sales (history/returns/receivables) | purchasing (receipts/payables/returns/consignments) | inventory | finance (cash/shift/payables/receivables/giro) | pdf-reports (reportKey) | utility (users/settings/logs/maintenance/excel/references) | settings (printer) | purchase-entry | consignment-entry | stock-opname | sales-return | purchase-return
 
             KONTEKS SAAT INI:
+            - Niat terdeteksi: {{plan.Intent}} ({{plan.ReasoningLabel}})
             - Tanggal & jam server: {{fullDate}} ({{now:yyyy-MM-dd}}), pukul {{timeHm}} ({{tz}})
             - Rentang tanggal aktif: {{from:yyyy-MM-dd}} s/d {{to:yyyy-MM-dd}} ({{filterSummary}})
             - Perkiraan waktu kirim pemasok: {{leadTimeDays}} hari
-            - Pencarian web: {{(webEnabled ? "Aktif (boleh gunakan web_search)" : "Tidak aktif")}}
+            - Pencarian web: {{(webEnabled ? "Aktif" : "Tidak aktif")}}
             {{pageBlock}}
-            FORMAT JAWABAN:
-            Kembalikan JSON valid 100% (pastikan semua kurung kurawal { } termasuk penutup "table":{...} tertutup dengan benar, tanpa blok ```json).
-            {"title":"Judul Singkat","data_quality_alerts":[],"kpis":[{"label":"Label","value":"Nilai","tone":"brand|positive|warning|danger|neutral"}],"audit_meta":{"period":"Hari ini","active_filters":"{{filterSummary}}","sample_size_n":0},"verified_facts":"Jawaban utama ramah dan rapi (boleh **tebal** dan bullet - ).","estimates_and_projections":"","table":{"headers":[],"rows":[{"cells":[],"badge_tone":"neutral"}]},"recommendation":"","suggested_po_supplier":"","suggested_po_lines":[{"item_id":"","item_name":"","qty":0,"unit":"PCS","estimated_unit_cost":0}],"show_opname_action":false,"suggested_actions":[{"label":"","target_route":"","sub_target":"","glyph":""}]}
+            FORMAT JSON WAJIB (tanpa markdown code fence ```json):
+            {"title":"Judul Singkat","data_quality_alerts":[],"kpis":[{"label":"Label","value":"Nilai","tone":"brand|positive|warning|danger|neutral"}],"audit_meta":{"period":"Hari ini","active_filters":"{{filterSummary}}","sample_size_n":0},"verified_facts":"Fakta & jawaban utama (boleh **tebal** dan bullet - ).","estimates_and_projections":"Analisis makna bisnis, simulasi skenario, atau trade-off (kosongkan jika tidak relevan).","table":{"headers":[],"rows":[{"cells":[],"badge_tone":"neutral"}]},"recommendation":"Saran langkah praktis & pertanyaan diskusi lanjutan untuk owner.","suggested_po_supplier":"","suggested_po_lines":[{"item_id":"","item_name":"","qty":0,"unit":"PCS","estimated_unit_cost":0}],"show_opname_action":false,"suggested_actions":[{"label":"","target_route":"","sub_target":"","glyph":""}]}
             """;
     }
 
     public Task<AnalystStructuredCardDto> RunDeterministicFallbackAsync(
         string question, DateTime from, DateTime to, int periodDays, int leadTimeDays, string filterSummary, CancellationToken ct) =>
-        RunDeterministicFallbackAsync(question, from, to, periodDays, leadTimeDays, filterSummary, null, ct);
+        RunDeterministicFallbackAsync(question, AiIntentRouter.Route(question, null, false), from, to, periodDays, leadTimeDays, null, filterSummary, null, ct);
+
+    public Task<AnalystStructuredCardDto> RunDeterministicFallbackAsync(
+        string question, DateTime from, DateTime to, int periodDays, int leadTimeDays, string filterSummary, AnalystPageContextDto? pageContext, CancellationToken ct) =>
+        RunDeterministicFallbackAsync(question, AiIntentRouter.Route(question, pageContext, false), from, to, periodDays, leadTimeDays, null, filterSummary, pageContext, ct);
 
     public async Task<AnalystStructuredCardDto> RunDeterministicFallbackAsync(
-        string question, DateTime from, DateTime to, int periodDays, int leadTimeDays, string filterSummary, AnalystPageContextDto? pageContext, CancellationToken ct)
+        string question, AiIntentPlan plan, DateTime from, DateTime to, int periodDays, int leadTimeDays, string? warehouse, string filterSummary, AnalystPageContextDto? pageContext, CancellationToken ct)
     {
         var q = question.Trim().ToLowerInvariant();
 
-        if (IsAppGuideQuestion(q))
+        if (plan.Intent == AiIntentKind.AppGuide || AiIntentRouter.IsAppGuideIntent(q))
         {
             var guideCard = BuildAppGuideFallbackCard(question, filterSummary);
             if (guideCard is not null)
                 return guideCard;
         }
 
-        if (pageContext is not null && ContainsAny(q,
-                "pdf ini", "isi pdf", "dokumen ini", "struk ini", "faktur ini", "nota ini", "surat jalan ini",
-                "halaman ini", "data ini", "laporan ini", "ringkas ini", "jelaskan ini", "jelaskan isi",
-                "item ini", "baris ini", "transaksi ini", "po ini", "yang saya pilih", "yang dipilih", "daftar ini"))
+        if (!string.IsNullOrWhiteSpace(plan.ExtractedDocRef))
+        {
+            var docCtx = new AnalystPageContextDto(
+                pageContext?.PageKey ?? "doc",
+                pageContext?.PageTitle ?? "Dokumen Transaksi",
+                DocumentRef: plan.ExtractedDocRef,
+                DocumentType: pageContext?.DocumentType);
+            var txCard = await BuildTransactionDetailFallbackCardAsync(docCtx, filterSummary, ct);
+            if (txCard is not null)
+                return txCard;
+        }
+
+        if (pageContext is not null && plan.BindPageContextDates)
         {
             if (!string.IsNullOrWhiteSpace(pageContext.ReportKey))
             {
@@ -496,7 +615,7 @@ public sealed class AiAnalystOrchestratorService
                 ModeLabel: "Mode Lokal",
                 IsOfflineFallback: true,
                 AuditMeta: new AnalystAuditMetaDto("Hari ini", filterSummary, 0),
-                VerifiedFacts: "Halo! Saya siap membantu mengecek stok barang, hasil stok opname, penjualan & untung kotor, piutang/hutang jatuh tempo, sampai hitungan dagang sederhana. Mau cek apa hari ini?",
+                VerifiedFacts: "Halo! Saya siap membantu membaca data toko maupun menjadi partner diskusi strategi bisnis Anda (margin, arus kas, stok lambat laku, sampai rencana belanja). Ada hal apa yang sedang ingin Anda evaluasi hari ini?",
                 ToolsUsed: []);
         }
 
@@ -504,13 +623,20 @@ public sealed class AiAnalystOrchestratorService
         if (tradeCalc is not null && !q.Contains("omzet") && !q.Contains("toko"))
         {
             return new AnalystStructuredCardDto(
-                Title: "Hitungan Dagang",
+                Title: "Hitungan & Simulasi Dagang",
                 ModeLabel: "Mode Lokal",
                 IsOfflineFallback: true,
                 AuditMeta: new AnalystAuditMetaDto("Hitungan cepat", filterSummary, 0),
                 VerifiedFacts: tradeCalc,
+                Recommendation: "Jika margin bersih masih di bawah target, kita bisa simulasikan opsi naik harga bertahap atau bundling dengan barang laris.",
                 ToolsUsed: []);
         }
+
+        if (plan.Intent == AiIntentKind.StrategicDiscussion)
+            return await BuildStrategicOwnerFallbackAsync(from, to, periodDays, leadTimeDays, warehouse, filterSummary, ct);
+
+        if (ContainsAny(q, "kas ", "buku kas", "petty cash", "mutasi kas", "setoran", "shift", "bilyet", "giro", "uang laci", "arus kas", "cashflow"))
+            return await BuildFinanceCashflowFallbackAsync(from, to, filterSummary, ct);
 
         // Query live Firebird sesuai niat pertanyaan
         if (ContainsAny(q, "piutang", "hutang", "utang", "jatuh tempo", "tagihan"))
@@ -526,15 +652,15 @@ public sealed class AiAnalystOrchestratorService
             return await BuildSalesFallbackAsync(from, to, filterSummary, ct);
 
         if (ContainsAny(q, "kritis", "menipis", "habis", "restock", "reorder", "saran po", "draft po", "draf po", "belanja", "kulakan", "laris"))
-            return await BuildReorderFallbackAsync(periodDays, leadTimeDays, filterSummary, ct);
+            return await BuildReorderFallbackAsync(periodDays, leadTimeDays, warehouse, filterSummary, ct);
 
         if (ContainsAny(q, "pembelian", "pemasok", "supplier", "harga beli", "order"))
             return await BuildPurchasingFallbackAsync(from, to, filterSummary, ct);
 
         if (ContainsAny(q, "cari", "pelanggan", "member", "karyawan", "staf"))
-            return await BuildSearchFallbackAsync(question, filterSummary, ct);
+            return await BuildSearchFallbackAsync(plan.CleanSearchKeyword ?? question, filterSummary, ct);
 
-        return await BuildDataHealthFallbackAsync(filterSummary, ct);
+        return await BuildDataHealthFallbackAsync(warehouse, filterSummary, ct);
     }
 
     private static bool IsAppGuideQuestion(string q) =>
@@ -854,9 +980,99 @@ public sealed class AiAnalystOrchestratorService
             ToolsUsed: ["query_sales_and_margin"]);
     }
 
-    private async Task<AnalystStructuredCardDto> BuildReorderFallbackAsync(int periodDays, int leadTimeDays, string filterSummary, CancellationToken ct)
+    private async Task<AnalystStructuredCardDto> BuildStrategicOwnerFallbackAsync(
+        DateTime from, DateTime to, int periodDays, int leadTimeDays, string? warehouse, string filterSummary, CancellationToken ct)
     {
-        var r = await _tools.ComputeReorderRawAsync(periodDays, leadTimeDays, 12, ct);
+        var summary = await _reports.GetDashboardSummaryAsync(from, to);
+        var cash = await _tools.QueryFinanceAndCashflowRawAsync(from, to, null, 8, ct);
+        var rp = await _tools.QueryReceivablesAndPayablesRawAsync("all", 8, ct);
+        var reorder = await _tools.ComputeReorderRawAsync(periodDays, leadTimeDays, 8, warehouse, ct);
+
+        decimal marginPct = summary.TotalOmzet > 0 ? Math.Round((summary.TotalLaba / summary.TotalOmzet) * 100m, 1) : 0m;
+        decimal estPoSpend = reorder.NeedOrder.Sum(x => x.SaranQtyOrder * x.HrgBeli);
+
+        var facts = new StringBuilder();
+        facts.AppendLine($"Ringkasan kondisi toko **{from:dd MMM yyyy} s/d {to:dd MMM yyyy}**:");
+        facts.AppendLine($"- Omzet **{AiAnalystResponseParser.FormatRupiah(summary.TotalOmzet)}** ({summary.TotalTransaksi} transaksi), laba kotor **{AiAnalystResponseParser.FormatRupiah(summary.TotalLaba)}** (margin **{marginPct:0.0}%**).");
+        facts.AppendLine($"- Saldo kas total **{AiAnalystResponseParser.FormatRupiah(cash.TotalSaldoKas)}**, piutang pelanggan **{AiAnalystResponseParser.FormatRupiah(rp.TotalPiutang)}** ({rp.PiutangLewatTempo} lewat tempo), hutang pemasok **{AiAnalystResponseParser.FormatRupiah(rp.TotalHutang)}** ({rp.HutangLewatTempo} lewat tempo), dan giro aktif **{cash.GiroAktifCount}** senilai **{AiAnalystResponseParser.FormatRupiah(cash.TotalGiroAktif)}**.");
+        facts.AppendLine($"- Ada **{reorder.NeedOrderCount}** item stok menipis yang butuh restock (perkiraan biaya kulakan **{AiAnalystResponseParser.FormatRupiah(estPoSpend)}**).");
+
+        var est = new StringBuilder();
+        est.AppendLine("**Diagnosa & Prioritas Strategis:**");
+        if (marginPct > 0 && marginPct < 15m)
+            est.AppendLine("- Margin kotor tergolong tipis (<15%). Perlu cek item beromzet tinggi yang harga jualnya mepet modal atau terlalu sering diberi diskon.");
+        if (rp.PiutangLewatTempo > 0 || cash.GiroLewatTempoCount > 0)
+            est.AppendLine("- Sebagian perputaran kas tertahan di piutang/giro lewat tempo — pencairan ini lebih cepat menambah modal kerja daripada menahan belanja baru.");
+        if (reorder.NeedOrderCount > 0)
+            est.AppendLine("- Jika modal kulakan terbatas, fokuskan terlebih dahulu pada barang terlaris agar tidak kehilangan omzet harian.");
+
+        var rows = reorder.TopSellers.Take(5).Select(x => new AnalystTableRowDto(
+            [x.Nama, $"Terjual {x.TotalTerjual:0.##}", $"Sisa {x.StokAkhir:0.##} {x.Satuan}"],
+            x.StokAkhir <= x.StokMin ? "warning" : "positive")).ToList();
+
+        return new AnalystStructuredCardDto(
+            Title: "Evaluasi & Diskusi Strategis Bisnis",
+            ModeLabel: "Partner Strategis",
+            IsOfflineFallback: true,
+            Kpis:
+            [
+                new AnalystKpiDto("Margin Periode", $"{marginPct:0.0}%", marginPct >= 15m ? "positive" : "warning"),
+                new AnalystKpiDto("Saldo Kas", AiAnalystResponseParser.FormatRupiah(cash.TotalSaldoKas), "brand"),
+                new AnalystKpiDto("Perlu Restock", $"{reorder.NeedOrderCount} SKU", reorder.NeedOrderCount > 0 ? "warning" : "positive")
+            ],
+            AuditMeta: new AnalystAuditMetaDto($"{periodDays} hari", filterSummary, summary.TotalTransaksi),
+            VerifiedFacts: facts.ToString().Trim(),
+            EstimatesAndProjections: est.ToString().Trim(),
+            TableHeaders: rows.Count > 0 ? ["Produk Penggerak Omzet", "Terjual", "Sisa Stok"] : [],
+            TableRows: rows,
+            Recommendation: "Langkah prioritas: (1) Tagih piutang lewat tempo & cairkan giro jatuh tempo, (2) Prioritaskan kulakan item cepat putar dengan draf PO di bawah, (3) Paketkan barang lambat laku dengan produk terlaris. Fokus mana yang ingin kita bedah lebih dalam dulu?",
+            SuggestedPoLines: reorder.NeedOrder.Take(10).Select(x => new AnalystSuggestedPoLineDto(x.Kode, x.Nama, x.SaranQtyOrder, x.Satuan, x.HrgBeli)).ToList(),
+            SuggestedActions:
+            [
+                new AnalystActionLinkDto("Buka Analitik Laba", "reports", null, "\uE9D9"),
+                new AnalystActionLinkDto("Buka Menu Keuangan", "finance", "cash", "\uE8C7")
+            ],
+            ToolsUsed: ["query_store_overview_and_alerts", "query_finance_and_cashflow", "compute_reorder_and_best_sellers"]);
+    }
+
+    private async Task<AnalystStructuredCardDto> BuildFinanceCashflowFallbackAsync(
+        DateTime from, DateTime to, string filterSummary, CancellationToken ct)
+    {
+        var f = await _tools.QueryFinanceAndCashflowRawAsync(from, to, null, 10, ct);
+        var rows = new List<AnalystTableRowDto>();
+        foreach (var b in f.Balances)
+            rows.Add(new AnalystTableRowDto([$"Kas {b.Kelompok}", $"Masuk {AiAnalystResponseParser.FormatRupiah(b.TotalMasuk)}", AiAnalystResponseParser.FormatRupiah(b.Saldo)], b.Saldo >= 0 ? "positive" : "danger"));
+        foreach (var g in f.Giros.Where(x => x.Status != "Sudah Cair").Take(4))
+            rows.Add(new AnalystTableRowDto([$"Giro {g.NoBg}", $"Tempo {g.JatuhTempo}", AiAnalystResponseParser.FormatRupiah(g.Nominal)], g.LewatTempo ? "danger" : "warning"));
+
+        return new AnalystStructuredCardDto(
+            Title: "Ringkasan Keuangan, Kas & Giro",
+            ModeLabel: "Mode Lokal",
+            IsOfflineFallback: true,
+            Kpis:
+            [
+                new AnalystKpiDto("Total Saldo Kas", AiAnalystResponseParser.FormatRupiah(f.TotalSaldoKas), "brand"),
+                new AnalystKpiDto("Kas Kantor / Bank", $"{AiAnalystResponseParser.FormatRupiah(f.SaldoKantor)}", "neutral"),
+                new AnalystKpiDto("Giro Aktif", $"{f.GiroAktifCount} ({AiAnalystResponseParser.FormatRupiah(f.TotalGiroAktif)})", f.GiroLewatTempoCount > 0 ? "warning" : "positive")
+            ],
+            AuditMeta: new AnalystAuditMetaDto($"{from:dd/MM} - {to:dd/MM}", filterSummary, rows.Count),
+            VerifiedFacts: $"Posisi saldo seluruh buku kas saat ini **{AiAnalystResponseParser.FormatRupiah(f.TotalSaldoKas)}** (Kantor **{AiAnalystResponseParser.FormatRupiah(f.SaldoKantor)}**, Bank **{AiAnalystResponseParser.FormatRupiah(f.SaldoBank)}**). Periode ini tercatat kas masuk **{AiAnalystResponseParser.FormatRupiah(f.TotalMasukPeriode)}** dan keluar **{AiAnalystResponseParser.FormatRupiah(f.TotalKeluarPeriode)}**, serta **{f.GiroAktifCount}** bilyet giro aktif.",
+            TableHeaders: rows.Count > 0 ? ["Akun / Giro", "Info", "Saldo / Nilai"] : [],
+            TableRows: rows,
+            Recommendation: f.GiroLewatTempoCount > 0
+                ? $"Ada {f.GiroLewatTempoCount} bilyet giro melewati tanggal jatuh tempo — periksa tab Bilyet Giro untuk pencairan."
+                : "Pantau setoran shift kasir dan mutasi kas berkala di menu Keuangan.",
+            SuggestedActions:
+            [
+                new AnalystActionLinkDto("Buka Buku Kas", "finance", "cash", "\uE8C7"),
+                new AnalystActionLinkDto("Buka Bilyet Giro", "finance", "giro", "\uE8A5")
+            ],
+            ToolsUsed: ["query_finance_and_cashflow"]);
+    }
+
+    private async Task<AnalystStructuredCardDto> BuildReorderFallbackAsync(int periodDays, int leadTimeDays, string? warehouse, string filterSummary, CancellationToken ct)
+    {
+        var r = await _tools.ComputeReorderRawAsync(periodDays, leadTimeDays, 12, warehouse, ct);
         var estTotal = r.NeedOrder.Sum(x => x.SaranQtyOrder * x.HrgBeli);
         var rows = r.NeedOrder.Take(12).Select(x => new AnalystTableRowDto(
             [x.Nama, $"Sisa {x.StokAkhir:0.##} (Min {x.StokMin:0.##})", $"Beli {x.SaranQtyOrder} {x.Satuan}"],
@@ -924,7 +1140,7 @@ public sealed class AiAnalystOrchestratorService
 
     private async Task<AnalystStructuredCardDto> BuildSearchFallbackAsync(string question, string filterSummary, CancellationToken ct)
     {
-        var keyword = Regex.Replace(question, @"\b(cari|temukan|cek|info|data|pelanggan|member|karyawan|staf|pemasok|supplier|barang|produk)\b", " ", RegexOptions.IgnoreCase).Trim();
+        var keyword = AiIntentRouter.ExtractEntityKeyword(question);
         var res = await _tools.SearchStoreDataRawAsync(keyword, "all", 10, ct);
         var rows = new List<AnalystTableRowDto>();
         foreach (dynamic it in res.Items.Take(6))
@@ -947,9 +1163,9 @@ public sealed class AiAnalystOrchestratorService
             ToolsUsed: ["search_store_data"]);
     }
 
-    private async Task<AnalystStructuredCardDto> BuildDataHealthFallbackAsync(string filterSummary, CancellationToken ct)
+    private async Task<AnalystStructuredCardDto> BuildDataHealthFallbackAsync(string? warehouse, string filterSummary, CancellationToken ct)
     {
-        var h = await _tools.GetDataHealthAuditRawAsync(10, ct);
+        var h = await _tools.GetDataHealthAuditRawAsync(10, warehouse, ct);
         var alerts = new List<string>();
         if (h.NegativeStockCount > 0) alerts.Add($"Ada {h.NegativeStockCount} barang dengan stok minus.");
         if (h.ZeroCostCount > 0) alerts.Add($"Ada {h.ZeroCostCount} barang dengan harga modal masih Rp 0.");
@@ -1013,12 +1229,19 @@ public sealed class AiAnalystOrchestratorService
                || q.Trim() is "tanggal" or "hari ini" or "jam" or "waktu";
     }
 
+    private static readonly HashSet<string> GreetingTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "halo", "hai", "hello", "hi", "pagi", "siang", "sore", "malam",
+        "selamat", "makasih", "terima", "kasih", "thanks", "thank", "you",
+        "tes", "test", "ping", "assalamualaikum", "permisi", "oke", "ok", "siap", "baik"
+    };
+
     public static bool IsGreetingQuestion(string q)
     {
-        var clean = Regex.Replace(q, @"[^a-zA-Z\s]", "").Trim().ToLowerInvariant();
-        return clean is "halo" or "hai" or "hello" or "hi" or "pagi" or "siang" or "sore" or "malam"
-            or "selamat pagi" or "selamat siang" or "selamat sore" or "selamat malam"
-            or "makasih" or "terima kasih" or "tes" or "test";
+        var clean = Regex.Replace(q ?? string.Empty, @"[^a-zA-Z\s]", " ").Trim().ToLowerInvariant();
+        if (clean.Length == 0) return false;
+        var words = clean.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return words.Length is >= 1 and <= 5 && words.All(w => GreetingTokens.Contains(w));
     }
 
     public static string? TryAnswerTradeArithmetic(string question)

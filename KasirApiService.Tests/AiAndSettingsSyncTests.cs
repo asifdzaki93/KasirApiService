@@ -169,5 +169,91 @@ public sealed class AiAndSettingsSyncTests : IDisposable
         Assert.Equal("0", iniAfter["blockBelowCost"]);
         Assert.Equal("1", iniAfter["aktifDualDisplay"]);
     }
+
+    [Fact]
+    public void JwtAuthService_GeneratesAndValidatesSupervisorOverrideToken()
+    {
+        var jwt = new KasirApiService.Host.Security.JwtAuthService(new KasirApiService.Host.Security.ApiSettings());
+        var sup = new KasirApiService.Core.Services.AuthUserDto
+        {
+            UsrId = "sup01",
+            KodeKaryawan = "K01",
+            NamaKaryawan = "Budi Supervisor",
+            UsrLevel = "Supervisor",
+            Aktif = 1
+        };
+
+        var token = jwt.GenerateSupervisorOverrideToken(sup);
+        Assert.True(jwt.TryValidateSupervisorOverrideToken(token, out var supId, out var supName));
+        Assert.Equal("sup01", supId);
+        Assert.Equal("Budi Supervisor", supName);
+
+        // Regular cashier login token must NOT validate as supervisor override token
+        var cashierToken = jwt.GenerateToken(new KasirApiService.Core.Services.AuthUserDto
+        {
+            UsrId = "kasir1",
+            KodeKaryawan = "K02",
+            NamaKaryawan = "Kasir Biasa",
+            UsrLevel = "Kasir",
+            Aktif = 1
+        });
+        Assert.False(jwt.TryValidateSupervisorOverrideToken(cashierToken, out _, out _));
+        Assert.False(jwt.TryValidateSupervisorOverrideToken("invalid.token", out _, out _));
+    }
+
+    [Fact]
+    public async Task AndroidAccessMiddleware_GatesAndroidClientsBasedOnAktifAndroidOnline()
+    {
+        var extPath = Path.Combine(_tempDir, "ext_android.json");
+        var store = new ExtendedSettingsStore(extPath);
+        store.MergeUpdate(new Dictionary<string, string?> { ["aktifAndroidOnline"] = "0" });
+
+        bool nextCalled = false;
+        var mw = new KasirApiService.Host.Security.AndroidAccessMiddleware(_ =>
+        {
+            nextCalled = true;
+            return Task.CompletedTask;
+        });
+
+        // 1. Android blocked on /api/pos/sales when aktifAndroidOnline=0
+        var ctx1 = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        ctx1.Request.Method = "POST";
+        ctx1.Request.Path = "/api/pos/sales";
+        ctx1.Request.Headers["X-Client-Platform"] = "Android";
+        ctx1.Response.Body = new MemoryStream();
+        await mw.InvokeAsync(ctx1, store);
+        Assert.False(nextCalled);
+        Assert.Equal(403, ctx1.Response.StatusCode);
+        ctx1.Response.Body.Seek(0, SeekOrigin.Begin);
+        var body1 = await new StreamReader(ctx1.Response.Body).ReadToEndAsync();
+        Assert.Contains("ANDROID_DISABLED", body1);
+
+        // 2. Android allowed on /api/app/health even when disabled
+        nextCalled = false;
+        var ctxHealth = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        ctxHealth.Request.Method = "GET";
+        ctxHealth.Request.Path = "/api/app/health";
+        ctxHealth.Request.Headers["X-Client-Platform"] = "Android";
+        await mw.InvokeAsync(ctxHealth, store);
+        Assert.True(nextCalled);
+
+        // 3. Desktop allowed when aktifAndroidOnline=0
+        nextCalled = false;
+        var ctxDesktop = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        ctxDesktop.Request.Method = "POST";
+        ctxDesktop.Request.Path = "/api/pos/sales";
+        await mw.InvokeAsync(ctxDesktop, store);
+        Assert.True(nextCalled);
+
+        // 4. Android allowed once aktifAndroidOnline=1
+        store.MergeUpdate(new Dictionary<string, string?> { ["aktifAndroidOnline"] = "1" });
+        nextCalled = false;
+        var ctxEnabled = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        ctxEnabled.Request.Method = "POST";
+        ctxEnabled.Request.Path = "/api/pos/sales";
+        ctxEnabled.Request.Headers["X-Client-Platform"] = "Android";
+        await mw.InvokeAsync(ctxEnabled, store);
+        Assert.True(nextCalled);
+    }
 }
 

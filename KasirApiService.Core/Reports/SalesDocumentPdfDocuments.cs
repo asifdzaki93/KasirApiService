@@ -47,7 +47,10 @@ public sealed record SalesInvoicePdfModel(
     string JenisKartu,
     decimal Kredit,
     decimal Kembalian,
-    string? Paper = "a4");
+    string? Paper = "a4",
+    decimal PpnPersen = 0m,
+    decimal PpnNominal = 0m,
+    decimal PembulatanNominal = 0m);
 
 public sealed class SalesInvoicePdfDocument(SalesInvoicePdfModel model) : IDocument
 {
@@ -213,6 +216,7 @@ public sealed class SalesInvoicePdfDocument(SalesInvoicePdfModel model) : IDocum
                         SumRow("Subtotal", Money(model.Subtotal));
                         if (model.Diskon > 0) SumRow("Diskon", $"-{Money(model.Diskon)}");
                         if (model.Potongan > 0) SumRow("Potongan", $"-{Money(model.Potongan)}");
+                        if (model.PpnNominal > 0) SumRow($"PPN ({model.PpnPersen:0.##}%)", Money(model.PpnNominal));
                         if (model.BiayaLain > 0) SumRow("Biaya Lain", Money(model.BiayaLain));
                         if (model.BiayaAdmin > 0) SumRow("Biaya Admin", Money(model.BiayaAdmin));
                         tot.Item().PaddingVertical(2).LineHorizontal(0.8f).LineColor(Accent);
@@ -591,8 +595,9 @@ public sealed class CashierDepositPdfDocument(CashierDepositPdfModel model) : ID
                         Kv("Modal Awal", $"Rp {Money(model.SaldoAwal)}");
                         Kv("Penjualan Total", $"Rp {Money(model.TotalTrans)}");
                         Kv("Retur Penjualan", $"Rp {Money(model.TotalRetur)}");
-                        Kv("Seharusnya di Laci", $"Rp {Money(model.ExpectedDrawer)}", true);
-                        Kv("Tunai + Pengeluaran", $"Rp {Money(model.TotalTunaiFisik + model.TotalPengeluaran)}", true);
+                        Kv("Pengeluaran Kasir", $"Rp {Money(model.TotalPengeluaran)}");
+                        Kv("Target Kas di Laci", $"Rp {Money(model.ExpectedDrawer)}", true);
+                        Kv("Uang Fisik Disetor", $"Rp {Money(model.TotalTunaiFisik)}", true);
                         Kv("Selisih", $"Rp {Money(model.Selisih)}", true);
 
                         right.Item().PaddingTop(10).PaddingBottom(4).Text("Pembayaran Non-Tunai").Bold().FontColor(Accent);

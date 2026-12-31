@@ -22,12 +22,14 @@ public sealed class PosController : ControllerBase
     private readonly PosService _pos;
     private readonly PricingPromoService _pricing;
     private readonly IFirebirdDbFactory _db;
+    private readonly JwtAuthService _jwt;
 
-    public PosController(PosService pos, PricingPromoService pricing, IFirebirdDbFactory db)
+    public PosController(PosService pos, PricingPromoService pricing, IFirebirdDbFactory db, JwtAuthService jwt)
     {
         _pos = pos;
         _pricing = pricing;
         _db = db;
+        _jwt = jwt;
     }
 
     [HttpGet("quote")]
@@ -52,11 +54,45 @@ public sealed class PosController : ControllerBase
         {
             var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
             var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-            return Ok(ApiResponse<object>.Ok(await _pos.CreateSaleAsync(req, kdKar, nmKar)));
+            var role = User.FindFirstValue(ClaimTypes.Role) ?? string.Empty;
+            bool callerPriv = role.Equals("Administrator", StringComparison.OrdinalIgnoreCase)
+                || role.Equals("Supervisor", StringComparison.OrdinalIgnoreCase);
+
+            string? supId = null;
+            string? supName = null;
+            if (!string.IsNullOrWhiteSpace(req.SupervisorOverrideToken)
+                && _jwt.TryValidateSupervisorOverrideToken(req.SupervisorOverrideToken, out var vId, out var vName))
+            {
+                supId = vId;
+                supName = vName;
+            }
+
+            return Ok(ApiResponse<object>.Ok(await _pos.CreateSaleAsync(req, kdKar, nmKar, callerPriv, supId, supName)));
         }
         catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
         catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
         catch (InvalidOperationException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
+    }
+
+    [HttpPost("audit-event")]
+    [RequireMenu("MN0012")]
+    public async Task<IActionResult> RecordPosAuditEvent([FromBody] PosAuditEventRequest req)
+    {
+        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+        var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+        string supNote = "";
+        if (!string.IsNullOrWhiteSpace(req.SupervisorOverrideToken)
+            && _jwt.TryValidateSupervisorOverrideToken(req.SupervisorOverrideToken, out var supId, out var supName))
+        {
+            supNote = $" · Supervisor: {supId} ({supName})";
+        }
+        string target = string.IsNullOrWhiteSpace(req.Target) ? "POS" : req.Target.Trim();
+        string ket = $"{(req.Keterangan ?? "Aktivitas POS").Trim()} · Kasir: {kdKar} ({nmKar}){supNote}";
+        await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+        {
+            await UserLogService.WriteAsync(conn, tx, kdKar, target, ket, string.IsNullOrWhiteSpace(req.Aksi) ? "OVERRIDE" : req.Aksi.Trim());
+        });
+        return Ok(ApiResponse<object>.Ok(new { Recorded = true }));
     }
 
     [HttpGet("sales")]
@@ -225,9 +261,26 @@ public sealed class PosController : ControllerBase
         DateTime? Dt(IDictionary<string, object?> d, string k) =>
             d.TryGetValue(k, out var v) && v is not null && v is not DBNull ? Convert.ToDateTime(v).Date : null;
 
+        var detailsList = details.ToList();
+        decimal subtotalItems = 0m;
+        foreach (var d in detailsList)
+        {
+            var ds = (IDictionary<string, object?>)d;
+            decimal sub = Dec(ds, "SUBTOTAL");
+            if (sub <= 0m)
+            {
+                decimal q = Dec(ds, "QTY");
+                if (q <= 0m) q = Dec(ds, "QTY_JUAL");
+                sub = q * Dec(ds, "HRG_JUAL");
+            }
+            subtotalItems += sub;
+        }
+
         var today = DateTime.Today;
         var enrichedInstallments = new List<Dictionary<string, object?>>(rawInstallments.Count);
         decimal totalTagihanCicilan = 0m;
+        decimal totalPotonganCicilan = 0m;
+        decimal totalDendaCicilan = 0m;
         decimal totalSudahDibayar = 0m;
         decimal totalSisaCicilan = 0m;
         int cicilanTerbayarCount = 0;
@@ -247,25 +300,29 @@ public sealed class PosController : ControllerBase
             decimal pot = Dec(src, "POTONGAN");
             decimal denda = Dec(src, "DENDA");
             bool isPaid = Int(src, "TERBAYAR") == 1;
-            if (isPaid && terbayarAmt <= 0m) terbayarAmt = Math.Max(0m, tagihan - pot);
-            decimal sisa = isPaid ? 0m : Math.Max(0m, tagihan - terbayarAmt - pot);
+            decimal kewajiban = tagihan + denda;
+            decimal maxCash = Math.Max(0m, kewajiban - pot);
+            decimal effPaid = isPaid ? maxCash : Math.Min(terbayarAmt, maxCash);
+            decimal sisa = isPaid ? 0m : Math.Max(0m, kewajiban - effPaid - pot);
             bool isOverdue = !isPaid && sisa > 0m && jth.HasValue && jth.Value < today;
 
             string ket = Str(src, "KETERANGAN");
             string? caraBayar = ExtractPaymentMethodFromNote(ket);
-            if (string.IsNullOrWhiteSpace(caraBayar) && (isPaid || terbayarAmt > 0m))
+            if (string.IsNullOrWhiteSpace(caraBayar) && (isPaid || effPaid > 0m))
                 caraBayar = "Tunai";
 
             string status = isPaid || sisa <= 0m
                 ? "Lunas"
-                : terbayarAmt > 0m
+                : effPaid > 0m
                     ? "Sebagian"
                     : isOverdue
                         ? "Jatuh Tempo"
                         : "Belum Bayar";
 
             totalTagihanCicilan += tagihan;
-            totalSudahDibayar += isPaid ? Math.Max(terbayarAmt, tagihan - pot) : terbayarAmt;
+            totalPotonganCicilan += pot;
+            totalDendaCicilan += denda;
+            totalSudahDibayar += effPaid;
             totalSisaCicilan += sisa;
             if (isPaid || sisa <= 0m) cicilanTerbayarCount++;
 
@@ -274,7 +331,7 @@ public sealed class PosController : ControllerBase
             item["tglJatuhTempo"] = jth?.ToString("yyyy-MM-dd");
             item["tglBayar"] = tglByr?.ToString("yyyy-MM-dd");
             item["jmlTagihan"] = tagihan;
-            item["jmlBayar"] = terbayarAmt;
+            item["jmlBayar"] = effPaid;
             item["sisa"] = sisa;
             item["potongan"] = pot;
             item["denda"] = denda;
@@ -294,8 +351,8 @@ public sealed class PosController : ControllerBase
                 """
                 SELECT COALESCE(SUM(
                     CASE WHEN COALESCE(c.TERBAYAR, 0) = 1 THEN 0
-                         WHEN (COALESCE(c.JMLBAYAR, 0) - COALESCE(c.JMLTERBAYAR, 0) - COALESCE(c.POTONGAN, 0)) > 0
-                              THEN (COALESCE(c.JMLBAYAR, 0) - COALESCE(c.JMLTERBAYAR, 0) - COALESCE(c.POTONGAN, 0))
+                         WHEN ((COALESCE(c.JMLBAYAR, 0) + COALESCE(c.DENDA, 0)) - COALESCE(c.JMLTERBAYAR, 0) - COALESCE(c.POTONGAN, 0)) > 0
+                              THEN ((COALESCE(c.JMLBAYAR, 0) + COALESCE(c.DENDA, 0)) - COALESCE(c.JMLTERBAYAR, 0) - COALESCE(c.POTONGAN, 0))
                          ELSE 0 END
                 ), 0)
                 FROM TRANS_JUAL j
@@ -308,30 +365,55 @@ public sealed class PosController : ControllerBase
         }
 
         decimal totalTrans = Dec(headerDict, "TOTAL_TRANS");
+        decimal diskonPersen = Dec(headerDict, "DISKON");
+        decimal potonganNota = Dec(headerDict, "POTONGAN");
+        decimal biayaLain = Dec(headerDict, "BIAYA_LAIN");
+        decimal adminKartuNilai = Dec(headerDict, "ADMIN_KARTU_NILAI");
+        decimal biayaAdminPersen = Dec(headerDict, "BIAYA_ADMIN_PERSEN");
+        decimal biayaAdminNilai = Dec(headerDict, "BIAYA_ADMIN");
         decimal nilaiTunai = Dec(headerDict, "JML_BAYAR");
+        decimal dibayarHeader = Dec(headerDict, "DIBAYAR");
         decimal nilaiKartu = Dec(headerDict, "NILAI_KARTU");
         decimal nilaiVoucher = Dec(headerDict, "NILAI_VOUCHER");
         decimal nilaiPoin = Dec(headerDict, "NILAI_POIN");
-        decimal biayaAdminPersen = Dec(headerDict, "BIAYA_ADMIN_PERSEN");
-        decimal biayaAdminNilai = Dec(headerDict, "BIAYA_ADMIN");
         decimal totalKredit = Dec(headerDict, "TOTAL_KREDIT");
         if (totalKredit <= 0m && totalTagihanCicilan > 0m) totalKredit = totalTagihanCicilan;
+        if (subtotalItems <= 0m)
+            subtotalItems = Math.Max(0m, totalTrans + potonganNota - biayaLain - adminKartuNilai - biayaAdminNilai);
+        decimal diskonNominal = (diskonPersen > 0m ? Math.Round(subtotalItems * (diskonPersen / 100m), 2, MidpointRounding.AwayFromZero) : 0m) + potonganNota;
+
         decimal kreditPokok = totalKredit > 0m
             ? Math.Max(0m, totalKredit - biayaAdminNilai)
-            : Math.Max(0m, totalTrans - nilaiTunai - nilaiKartu - nilaiVoucher - nilaiPoin);
+            : Math.Max(0m, totalTrans - dibayarHeader - nilaiKartu - nilaiVoucher - nilaiPoin);
         int jmlCicilan = Int(headerDict, "JML_CICILAN");
         if (jmlCicilan <= 0 && enrichedInstallments.Count > 0) jmlCicilan = enrichedInstallments.Count;
+        bool isCredit = Str(headerDict, "CARA_BAYAR").Equals("Kredit", StringComparison.OrdinalIgnoreCase) || totalKredit > 0m || jmlCicilan > 0;
         bool statusLunas = Int(headerDict, "STATUS_TERBAYAR") == 1;
         decimal sisaPiutang = statusLunas
             ? 0m
             : enrichedInstallments.Count > 0
                 ? totalSisaCicilan
                 : Math.Max(0m, totalKredit);
+        decimal dpPaid = dibayarHeader + nilaiKartu + nilaiVoucher + nilaiPoin;
+        decimal totalDibayarAll = isCredit
+            ? (dpPaid + totalSudahDibayar)
+            : (dpPaid > 0m ? dpPaid : nilaiTunai);
 
         string jenisJatuhTempo = Str(headerDict, "JNS_CICILAN");
         DateTime? tglJthTempo = Dt(headerDict, "TGL_JTH_TEMPO");
 
         // Tambahkan alias camelCase terstandar langsung di header (backward-compatible)
+        var (ppnPct, ppnNom, roundNom, pureBiaya) = await LoadSaleTaxMetaAsync(conn, no);
+        if (ppnNom > 0m)
+            biayaLain = pureBiaya;
+
+        headerDict["ppnPersen"] = ppnPct;
+        headerDict["ppnNominal"] = ppnNom;
+        headerDict["pembulatanNominal"] = roundNom;
+        headerDict["BIAYA_LAIN"] = biayaLain;
+        headerDict["subtotalItems"] = subtotalItems;
+        headerDict["diskonNominal"] = diskonNominal;
+        headerDict["totalDibayarAll"] = totalDibayarAll;
         headerDict["piutangLalu"] = piutangLalu;
         headerDict["kreditPokok"] = kreditPokok;
         headerDict["jenisJatuhTempo"] = string.IsNullOrWhiteSpace(jenisJatuhTempo) ? null : jenisJatuhTempo;
@@ -339,6 +421,8 @@ public sealed class PosController : ControllerBase
         headerDict["biayaAdminPersen"] = biayaAdminPersen;
         headerDict["biayaAdminNilai"] = biayaAdminNilai;
         headerDict["totalKredit"] = totalKredit;
+        headerDict["totalPotonganCicilan"] = totalPotonganCicilan;
+        headerDict["totalDendaCicilan"] = totalDendaCicilan;
         headerDict["jmlCicilan"] = jmlCicilan;
         headerDict["cicilanTerbayar"] = cicilanTerbayarCount;
         headerDict["sudahDibayar"] = totalSudahDibayar;
@@ -347,7 +431,7 @@ public sealed class PosController : ControllerBase
         headerDict["nilaiKartu"] = nilaiKartu;
         headerDict["jenisKartu"] = Str(headerDict, "JNS_KARTU");
         headerDict["adminKartuPersen"] = Dec(headerDict, "ADMIN_KARTU_PERSEN");
-        headerDict["adminKartuNilai"] = Dec(headerDict, "ADMIN_KARTU_NILAI");
+        headerDict["adminKartuNilai"] = adminKartuNilai;
         headerDict["nilaiVoucher"] = nilaiVoucher;
         headerDict["kodeVoucher"] = Str(headerDict, "KODE_VOUCHER");
         headerDict["nilaiPoin"] = nilaiPoin;
@@ -362,6 +446,8 @@ public sealed class PosController : ControllerBase
             BiayaAdminPersen = biayaAdminPersen,
             BiayaAdminNilai = biayaAdminNilai,
             TotalKredit = totalKredit,
+            TotalPotonganCicilan = totalPotonganCicilan,
+            TotalDendaCicilan = totalDendaCicilan,
             JmlCicilan = jmlCicilan,
             CicilanTerbayar = cicilanTerbayarCount,
             SudahDibayar = totalSudahDibayar,
@@ -372,7 +458,7 @@ public sealed class PosController : ControllerBase
         {
             Header = headerDict,
             CreditSummary = creditSummary,
-            Details = details,
+            Details = detailsList,
             Installments = enrichedInstallments
         }));
     }
@@ -414,11 +500,14 @@ public sealed class PosController : ControllerBase
         decimal total = header.TOTAL_TRANS is null or DBNull ? 0m : Convert.ToDecimal(header.TOTAL_TRANS);
         decimal disc = (header.POTONGAN is null or DBNull ? 0m : Convert.ToDecimal(header.POTONGAN)) + (header.DISKON is null or DBNull ? 0m : Convert.ToDecimal(header.DISKON));
         decimal biaya = header.BIAYA_LAIN is null or DBNull ? 0m : Convert.ToDecimal(header.BIAYA_LAIN);
+        var (ppnPct, ppnNom, _, pureBiaya) = await LoadSaleTaxMetaAsync(conn, no);
+        if (ppnNom > 0m)
+            biaya = pureBiaya;
         decimal vch = header.NILAI_VOUCHER is null or DBNull ? 0m : Convert.ToDecimal(header.NILAI_VOUCHER);
         decimal poinNil = header.NILAI_POIN is null or DBNull ? 0m : Convert.ToDecimal(header.NILAI_POIN);
         decimal dibayar = header.DIBAYAR is null or DBNull ? 0m : Convert.ToDecimal(header.DIBAYAR);
         if (dibayar == 0) dibayar = header.JML_BAYAR is null or DBNull ? 0m : Convert.ToDecimal(header.JML_BAYAR);
-        decimal subtotal = total + disc - biaya + vch + poinNil;
+        decimal subtotal = total + disc - biaya - ppnNom + vch + poinNil;
 
         QuestPDF.Settings.License = LicenseType.Community;
         var doc = Document.Create(c =>
@@ -471,6 +560,7 @@ public sealed class PosController : ControllerBase
                     if (disc > 0) Line("Diskon", $"-Rp {disc.ToString("N0", id)}");
                     if (vch > 0) Line("Voucher", $"-Rp {vch.ToString("N0", id)}");
                     if (poinNil > 0) Line("Poin Tukar", $"-Rp {poinNil.ToString("N0", id)}");
+                    if (ppnNom > 0) Line($"PPN ({ppnPct:0.##}%)", $"Rp {ppnNom.ToString("N0", id)}");
                     if (biaya > 0) Line("Biaya Lain", $"Rp {biaya.ToString("N0", id)}");
                     Line("TOTAL", $"Rp {total.ToString("N0", id)}", true);
                     Line("Dibayar", $"Rp {dibayar.ToString("N0", id)}");
@@ -487,7 +577,9 @@ public sealed class PosController : ControllerBase
     }
 
     [HttpGet("sales/{notrans}/receipt-payload")]
-    public async Task<IActionResult> GetReceiptPayload(string notrans)
+    public async Task<IActionResult> GetReceiptPayload(
+        string notrans,
+        [FromServices] KasirApiService.Host.Services.ExtendedSettingsStore extStore)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -503,6 +595,7 @@ public sealed class PosController : ControllerBase
                 TRIM(COALESCE(FAKTUR_FOOTER1, '')) AS FAKTUR_FOOTER1,
                 TRIM(COALESCE(FAKTUR_FOOTER2, '')) AS FAKTUR_FOOTER2,
                 TRIM(COALESCE(FAKTUR_FOOTER3, '')) AS FAKTUR_FOOTER3,
+                TRIM(COALESCE(PROMO_NOTE, '')) AS PROMO_NOTE,
                 COALESCE(FIELDNAMASTRUK, 0) AS FIELDNAMASTRUK,
                 COALESCE(PROMOVCR_NOMINAL, 0) AS PROMOVCR_NOMINAL,
                 COALESCE(PROMOVCR_MASA, 30) AS PROMOVCR_MASA,
@@ -539,13 +632,24 @@ public sealed class PosController : ControllerBase
                 new { Kv = getVcrKode });
         }
 
+        var (ppnPct, ppnNom, roundNom, pureBiaya) = await LoadSaleTaxMetaAsync(conn, no);
+        if (ppnNom > 0m && header is IDictionary<string, object> hDict)
+            hDict["BIAYA_LAIN"] = pureBiaya;
+
         return Ok(ApiResponse<object>.Ok(new
         {
             Store = seting,
+            HeaderStruk3 = extStore.GetString("headerStruk3"),
+            CetakLogoStruk = extStore.GetBool("cetakLogoStruk", false),
+            AutoCetakStruk = extStore.GetBool("autoCetakStruk", false),
+            UkuranKertasStruk = extStore.GetString("ukuranKertasStruk", "58"),
             Transaction = header,
             Items = details,
             TotalPoinPelanggan = totalPoinPelanggan,
-            PromoVoucher = promoVoucher
+            PromoVoucher = promoVoucher,
+            PpnPersen = ppnPct,
+            PpnNominal = ppnNom,
+            PembulatanNominal = roundNom
         }));
     }
 
@@ -736,7 +840,7 @@ public sealed class PosController : ControllerBase
 
     [HttpGet("receivables")]
     [RequireMenu("MN0054")]
-    public async Task<IActionResult> GetReceivables([FromQuery] string? customer = null, [FromQuery] string? status = "unpaid")
+    public async Task<IActionResult> GetReceivables([FromQuery] string? customer = null, [FromQuery] string? status = "unpaid", [FromQuery] string? aging = null)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -766,21 +870,28 @@ public sealed class PosController : ControllerBase
             """;
 
         var headers = (await conn.QueryAsync<dynamic>(sql, new { Cust = customer?.Trim() })).ToList();
-        var allInstallments = (await conn.QueryAsync<dynamic>("""
-            SELECT TRIM(NOTRANS) AS NOTRANS, SETORANKE, TGLSETOR,
-                   COALESCE(JMLBAYAR, 0) AS JMLBAYAR,
-                   COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR,
-                   COALESCE(POTONGAN, 0) AS POTONGAN,
-                   COALESCE(TERBAYAR, 0) AS TERBAYAR
-            FROM TRANS_JUAL_CICILAN
-            ORDER BY NOTRANS, SETORANKE
-            """)).ToList();
+        var instWhere = string.IsNullOrWhiteSpace(customer)
+            ? "EXISTS (SELECT 1 FROM TRANS_JUAL j WHERE TRIM(j.NOTRANS) = TRIM(c.NOTRANS) AND UPPER(TRIM(COALESCE(j.CARA_BAYAR, ''))) = 'KREDIT')"
+            : "EXISTS (SELECT 1 FROM TRANS_JUAL j WHERE TRIM(j.NOTRANS) = TRIM(c.NOTRANS) AND UPPER(TRIM(COALESCE(j.CARA_BAYAR, ''))) = 'KREDIT' AND UPPER(TRIM(COALESCE(j.KODE_PELANGGAN, ''))) = UPPER(@Cust))";
+
+        var allInstallments = (await conn.QueryAsync<dynamic>($"""
+            SELECT TRIM(c.NOTRANS) AS NOTRANS, c.SETORANKE, c.TGLSETOR,
+                   COALESCE(c.JMLBAYAR, 0) AS JMLBAYAR,
+                   COALESCE(c.JMLTERBAYAR, 0) AS JMLTERBAYAR,
+                   COALESCE(c.POTONGAN, 0) AS POTONGAN,
+                   COALESCE(c.DENDA, 0) AS DENDA,
+                   COALESCE(c.TERBAYAR, 0) AS TERBAYAR
+            FROM TRANS_JUAL_CICILAN c
+            WHERE {instWhere}
+            ORDER BY c.NOTRANS, c.SETORANKE
+            """, new { Cust = customer?.Trim() })).ToList();
 
         var instByNo = allInstallments
             .GroupBy(x => (string)x.NOTRANS, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
 
         var st = string.IsNullOrWhiteSpace(status) ? "unpaid" : status.Trim().ToLowerInvariant();
+        var ag = string.IsNullOrWhiteSpace(aging) ? "all" : aging.Trim().ToLowerInvariant();
         var today = DateTime.Today;
         var results = new List<Dictionary<string, object?>>();
 
@@ -802,14 +913,15 @@ public sealed class PosController : ControllerBase
             foreach (var c in list)
             {
                 decimal tagihan = Convert.ToDecimal(c.JMLBAYAR);
+                decimal denda = Convert.ToDecimal(c.DENDA);
                 decimal terbayarAmt = Convert.ToDecimal(c.JMLTERBAYAR);
                 decimal pot = Convert.ToDecimal(c.POTONGAN);
                 bool paid = Convert.ToInt32(c.TERBAYAR) == 1;
-                if (paid && terbayarAmt <= 0m) terbayarAmt = Math.Max(0m, tagihan - pot);
-                decimal sisa = paid ? 0m : Math.Max(0m, tagihan - terbayarAmt - pot);
+                if (paid && terbayarAmt <= 0m) terbayarAmt = Math.Max(0m, tagihan + denda - pot);
+                decimal sisa = paid ? 0m : Math.Max(0m, (tagihan + denda) - terbayarAmt - pot);
 
-                jmlPiutang += tagihan;
-                jmlBayar += paid ? Math.Max(terbayarAmt, tagihan - pot) : terbayarAmt;
+                jmlPiutang += tagihan + denda;
+                jmlBayar += paid ? Math.Max(terbayarAmt, tagihan + denda - pot) : terbayarAmt;
                 jmlSaldo += sisa;
                 if (paid || sisa <= 0m)
                 {
@@ -834,6 +946,12 @@ public sealed class PosController : ControllerBase
             DateTime? tglJth = h.TGL_JTH_TEMPO is null or DBNull ? null : Convert.ToDateTime(h.TGL_JTH_TEMPO).Date;
             DateTime? effectiveDue = nextDueDate ?? tglJth;
             bool isOverdue = jmlSaldo > 0m && effectiveDue.HasValue && effectiveDue.Value < today;
+            int overdueDays = isOverdue && effectiveDue.HasValue ? (today - effectiveDue.Value).Days : 0;
+
+            if (ag == "overdue_1_30" && !(overdueDays >= 1 && overdueDays <= 30)) continue;
+            if (ag == "overdue_31_60" && !(overdueDays >= 31 && overdueDays <= 60)) continue;
+            if (ag == "overdue_60_plus" && !(overdueDays > 60)) continue;
+            if (ag == "due" && !(jmlSaldo > 0m && effectiveDue.HasValue && effectiveDue.Value <= today.AddDays(7))) continue;
 
             results.Add(new Dictionary<string, object?>
             {
@@ -851,7 +969,6 @@ public sealed class PosController : ControllerBase
                 ["JML_SALDO"] = jmlSaldo,
                 ["SISA_PIUTANG"] = jmlSaldo,
                 ["NEXT_SETORAN_KE"] = nextSetoranKe,
-                // Metadata tambahan untuk Android & Desktop
                 ["jmlCicilan"] = jmlCicilan,
                 ["cicilanTerbayar"] = cicilanTerbayar,
                 ["totalKredit"] = totalKredit,
@@ -861,11 +978,181 @@ public sealed class PosController : ControllerBase
                 ["nextDueDate"] = effectiveDue?.ToString("yyyy-MM-dd"),
                 ["nextInstallmentAmount"] = nextInstallmentAmount,
                 ["nextSetoranKe"] = nextSetoranKe,
-                ["isOverdue"] = isOverdue
+                ["isOverdue"] = isOverdue,
+                ["overdueDays"] = overdueDays
             });
         }
 
         return Ok(ApiResponse<object>.Ok(results));
+    }
+
+    [HttpGet("receivables/by-customer/{kodePelanggan}")]
+    [RequireMenu("MN0054")]
+    public async Task<IActionResult> GetReceivablesByCustomer(string kodePelanggan)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var rows = await conn.QueryAsync("""
+            SELECT TRIM(c.NOTRANS) AS NOTRANS,
+                   j.TGL_TRANS,
+                   c.SETORANKE,
+                   c.TGLSETOR,
+                   COALESCE(c.JMLBAYAR, 0) AS JMLBAYAR,
+                   COALESCE(c.JMLTERBAYAR, 0) AS JMLTERBAYAR,
+                   COALESCE(c.POTONGAN, 0) AS POTONGAN,
+                   COALESCE(c.DENDA, 0) AS DENDA,
+                   ((COALESCE(c.JMLBAYAR, 0) + COALESCE(c.DENDA, 0)) - (COALESCE(c.JMLTERBAYAR, 0) + COALESCE(c.POTONGAN, 0))) AS KEKURANGAN
+            FROM TRANS_JUAL_CICILAN c
+            INNER JOIN TRANS_JUAL j ON UPPER(TRIM(j.NOTRANS)) = UPPER(TRIM(c.NOTRANS))
+            WHERE COALESCE(c.TERBAYAR, 0) = 0
+              AND UPPER(TRIM(COALESCE(j.KODE_PELANGGAN, ''))) = UPPER(@Cust)
+            ORDER BY c.TGLSETOR ASC, c.NOTRANS ASC, c.SETORANKE ASC
+            """, new { Cust = kodePelanggan.Trim() });
+        return Ok(ApiResponse<object>.Ok(rows));
+    }
+
+    [HttpGet("receivables/{notrans}/receipt-pdf")]
+    [RequireMenu("MN0054")]
+    public async Task<IActionResult> GetReceivableReceiptPdf(
+        string notrans,
+        [FromServices] CompanyProfileService profileSvc)
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        var company = await profileSvc.LoadCompanyProfileAsync(conn);
+        var noTrim = notrans.Trim();
+
+        var header = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 TRIM(NOTRANS) AS NOTRANS, TGL_TRANS, TRIM(COALESCE(KODE_PELANGGAN, '')) AS KODE_PELANGGAN, TRIM(COALESCE(NAMA_PELANGGAN, '')) AS NAMA_PELANGGAN, TRIM(COALESCE(CARA_BAYAR, 'Kredit')) AS CARA_BAYAR FROM TRANS_JUAL WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",
+            new { N = noTrim });
+        if (header is null)
+            return NotFound(ApiResponse<object>.Fail($"Nota penjualan '{noTrim}' tidak ditemukan."));
+
+        string no = Convert.ToString(header.NOTRANS)?.Trim() ?? noTrim;
+        string cust = Convert.ToString(header.NAMA_PELANGGAN)?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(cust)) cust = Convert.ToString(header.KODE_PELANGGAN)?.Trim() ?? "-";
+        string tglStr = header.TGL_TRANS is null or DBNull ? "-" : PdfDocumentStyles.FormatDateLong(Convert.ToDateTime(header.TGL_TRANS));
+        string cara = Convert.ToString(header.CARA_BAYAR)?.Trim() ?? "Kredit";
+
+        var rows = (await conn.QueryAsync<dynamic>("""
+            SELECT SETORANKE, TGLSETOR, TGLBAYAR,
+                   COALESCE(JMLBAYAR, 0) AS JMLBAYAR,
+                   COALESCE(JMLTERBAYAR, 0) AS JMLTERBAYAR,
+                   COALESCE(POTONGAN, 0) AS POTONGAN,
+                   COALESCE(DENDA, 0) AS DENDA,
+                   COALESCE(TERBAYAR, 0) AS TERBAYAR,
+                   TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN
+            FROM TRANS_JUAL_CICILAN
+            WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)
+            ORDER BY SETORANKE
+            """, new { N = no })).ToList();
+
+        decimal totTagihan = 0m, totPot = 0m, totDenda = 0m, totBayar = 0m;
+        foreach (var r in rows)
+        {
+            totTagihan += Convert.ToDecimal(r.JMLBAYAR ?? 0m);
+            totPot += Convert.ToDecimal(r.POTONGAN ?? 0m);
+            totDenda += Convert.ToDecimal(r.DENDA ?? 0m);
+            totBayar += Convert.ToDecimal(r.JMLTERBAYAR ?? 0m);
+        }
+        decimal totSisa = Math.Max(0m, (totTagihan + totDenda) - (totBayar + totPot));
+
+        string printedBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "Admin";
+        PdfDocumentStyles.EnsureLicenseConfigured();
+
+        var doc = Document.Create(c =>
+        {
+            c.Page(p =>
+            {
+                p.Size(PageSizes.A4);
+                p.Margin(24);
+                p.DefaultTextStyle(t => t.FontFamily("Arial").FontSize(8f).FontColor(PdfDocumentStyles.TextDark));
+                p.Header().Element(h =>
+                    PdfDocumentStyles.ComposeHeader(
+                        h, company, "KARTU & BUKTI PEMBAYARAN PIUTANG PENJUALAN",
+                        $"No. Nota {no}",
+                        $"Pelanggan: {cust} · Tgl Transaksi: {tglStr} · Cara Bayar: {cara}"));
+
+                p.Content().Column(col =>
+                {
+                    col.Item().Table(t =>
+                    {
+                        t.ColumnsDefinition(cd =>
+                        {
+                            cd.ConstantColumn(26);
+                            cd.ConstantColumn(64);
+                            cd.ConstantColumn(68);
+                            cd.ConstantColumn(60);
+                            cd.ConstantColumn(56);
+                            cd.ConstantColumn(68);
+                            cd.ConstantColumn(66);
+                            cd.ConstantColumn(62);
+                            cd.RelativeColumn();
+                        });
+
+                        t.Header(h =>
+                        {
+                            static IContainer HdrCell(IContainer cc) =>
+                                cc.Background(PdfDocumentStyles.PrimaryColor)
+                                  .PaddingVertical(5).PaddingHorizontal(3.5f);
+
+                            h.Cell().Element(HdrCell).AlignCenter().Text("Ke").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignCenter().Text("Jth Tempo").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Tagihan").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Potongan").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Denda").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Terbayar").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignRight().Text("Sisa").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignCenter().Text("Tgl Bayar").FontColor(Colors.White).Bold().FontSize(7.3f);
+                            h.Cell().Element(HdrCell).AlignCenter().Text("Status").FontColor(Colors.White).Bold().FontSize(7.3f);
+                        });
+
+                        for (int i = 0; i < rows.Count; i++)
+                        {
+                            var r = rows[i];
+                            var bg = i % 2 == 1 ? PdfDocumentStyles.ZebraBg : PdfDocumentStyles.White;
+                            IContainer BodyCell(IContainer cc) =>
+                                cc.Background(bg).BorderBottom(0.4f).BorderColor(PdfDocumentStyles.BorderLight)
+                                  .PaddingVertical(4).PaddingHorizontal(3.5f);
+
+                            int ke = Convert.ToInt32(r.SETORANKE ?? (i + 1));
+                            string jth = r.TGLSETOR is null or DBNull ? "-" : Convert.ToDateTime(r.TGLSETOR).ToString("dd/MM/yyyy");
+                            string tglB = r.TGLBAYAR is null or DBNull ? "-" : Convert.ToDateTime(r.TGLBAYAR).ToString("dd/MM/yyyy");
+                            decimal tag = Convert.ToDecimal(r.JMLBAYAR ?? 0m);
+                            decimal pot = Convert.ToDecimal(r.POTONGAN ?? 0m);
+                            decimal den = Convert.ToDecimal(r.DENDA ?? 0m);
+                            decimal bay = Convert.ToDecimal(r.JMLTERBAYAR ?? 0m);
+                            decimal sisa = Math.Max(0m, (tag + den) - (bay + pot));
+                            bool lunas = Convert.ToInt32(r.TERBAYAR ?? 0) == 1 || sisa <= 0m;
+
+                            t.Cell().Element(BodyCell).AlignCenter().Text(ke.ToString());
+                            t.Cell().Element(BodyCell).AlignCenter().Text(jth);
+                            t.Cell().Element(BodyCell).AlignRight().Text(PdfDocumentStyles.FormatRupiah(tag));
+                            t.Cell().Element(BodyCell).AlignRight().Text(PdfDocumentStyles.FormatRupiah(pot));
+                            t.Cell().Element(BodyCell).AlignRight().Text(PdfDocumentStyles.FormatRupiah(den));
+                            t.Cell().Element(BodyCell).AlignRight().Text(PdfDocumentStyles.FormatRupiah(bay));
+                            t.Cell().Element(BodyCell).AlignRight().Text(PdfDocumentStyles.FormatRupiah(sisa));
+                            t.Cell().Element(BodyCell).AlignCenter().Text(tglB);
+                            t.Cell().Element(BodyCell).AlignCenter().Text(lunas ? "LUNAS" : "BELUM").Bold().FontColor(lunas ? "#15803D" : "#B91C1C");
+                        }
+                    });
+
+                    col.Item().PaddingTop(10).AlignRight().Column(tot =>
+                    {
+                        tot.Item().Text($"Total Tagihan : {PdfDocumentStyles.FormatRupiah(totTagihan)}").FontSize(8.5f);
+                        if (totPot > 0m) tot.Item().Text($"Total Potongan: {PdfDocumentStyles.FormatRupiah(totPot)}").FontSize(8.5f);
+                        if (totDenda > 0m) tot.Item().Text($"Total Denda   : {PdfDocumentStyles.FormatRupiah(totDenda)}").FontSize(8.5f);
+                        tot.Item().Text($"Total Terbayar: {PdfDocumentStyles.FormatRupiah(totBayar)}").FontSize(8.5f).Bold();
+                        tot.Item().Text($"Sisa Piutang  : {PdfDocumentStyles.FormatRupiah(totSisa)}").FontSize(9.5f).Bold().FontColor(totSisa > 0m ? "#B91C1C" : "#15803D");
+                    });
+                });
+
+                p.Footer().Element(f => PdfDocumentStyles.ComposeFooter(f, printedBy, DateTime.Now));
+            });
+        });
+
+        var bytes = doc.GeneratePdf();
+        return File(bytes, "application/pdf", $"kartu_piutang_{no}.pdf");
     }
 
     [HttpPost("receivables/{notrans}/pay")]
@@ -874,7 +1161,13 @@ public sealed class PosController : ControllerBase
     {
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        return Ok(ApiResponse<object>.Ok(await _pos.PayReceivableAsync(notrans, req, kdKar, nmKar)));
+        try
+        {
+            return Ok(ApiResponse<object>.Ok(await _pos.PayReceivableAsync(notrans, req, kdKar, nmKar)));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
+        catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return Conflict(ApiResponse<object>.Fail(ex.Message)); }
     }
 
     [HttpPost("receivables/batch-pay")]
@@ -886,25 +1179,15 @@ public sealed class PosController : ControllerBase
 
         var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
         var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
-        var results = new List<object>();
-        foreach (var item in req.Items)
+        try
         {
-            var res = await _pos.PayReceivableAsync(item.Notrans, new InstallmentPayRequest
-            {
-                SetoranKe = item.SetoranKe,
-                JmlBayar = item.JmlBayar,
-                Potongan = item.Potongan,
-                Denda = item.Denda,
-                CaraBayar = item.CaraBayar,
-                TglBayar = item.TglBayar,
-                KodeBank = item.KodeBank,
-                NoRef = item.NoRef,
-                Keterangan = item.Keterangan
-            }, kdKar, nmKar);
-            results.Add(res);
+            var res = await _pos.BatchPayReceivablesAsync(req, kdKar, nmKar);
+            MasterCatalogService.InvalidateGlobal();
+            return Ok(ApiResponse<object>.Ok(res));
         }
-
-        return Ok(ApiResponse<object>.Ok(new { Count = results.Count, Results = results }));
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
+        catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return Conflict(ApiResponse<object>.Fail(ex.Message)); }
     }
 
     [HttpPost("points/redeem")]
@@ -1434,6 +1717,9 @@ public sealed class PosController : ControllerBase
         decimal diskonPersen = Dec(header.DISKON); // NUMERIC(15,2) persentase diskon faktur sesuai PosService
         decimal potongan = Dec(header.POTONGAN);
         decimal biayaLain = Dec(header.BIAYA_LAIN);
+        var (ppnPct, ppnNom, roundNom, pureBiaya) = await LoadSaleTaxMetaAsync(conn, no);
+        if (ppnNom > 0m)
+            biayaLain = pureBiaya;
         decimal biayaAdmin = Dec(header.BIAYA_ADMIN) + Dec(header.ADMIN_KARTU_NILAI);
         decimal vch = Dec(header.NILAI_VOUCHER);
         decimal poin = Dec(header.NILAI_POIN);
@@ -1443,7 +1729,7 @@ public sealed class PosController : ControllerBase
         if (dibayar == 0m) dibayar = Dec(header.JML_BAYAR);
         decimal subtotal = details.Sum(x => x.Subtotal);
         decimal diskonNominal = diskonPersen > 0m ? Math.Round(subtotal * (diskonPersen / 100m), 2) : 0m;
-        if (subtotal == 0m) subtotal = total + potongan - biayaLain - biayaAdmin;
+        if (subtotal == 0m) subtotal = total + potongan - biayaLain - ppnNom - biayaAdmin;
         decimal kembalian = Math.Max(0m, (dibayar + vch + poin + kartu) - total);
 
         string jamText = header.JAM_TRANS switch
@@ -1468,7 +1754,8 @@ public sealed class PosController : ControllerBase
             dibayar, vch, poin, kartu,
             Convert.ToString(header.JNS_KARTU)?.Trim() ?? "",
             kredit, kembalian,
-            paper);
+            paper,
+            ppnPct, ppnNom, roundNom);
 
         QuestPDF.Settings.License = LicenseType.Community;
         var bytes = new SalesInvoicePdfDocument(model).GeneratePdf();
@@ -1533,6 +1820,34 @@ public sealed class PosController : ControllerBase
     }
 
     private static decimal Dec(object? v) => v is null or DBNull ? 0m : Convert.ToDecimal(v);
+
+    private static async Task<(decimal PpnPersen, decimal PpnNominal, decimal PembulatanNominal, decimal PureBiayaLain)>
+        LoadSaleTaxMetaAsync(System.Data.Common.DbConnection conn, string notrans)
+    {
+        try
+        {
+            var hasTable = await conn.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'API_TRANS_JUAL_EXT'");
+            if (hasTable == 0)
+                return (0m, 0m, 0m, 0m);
+
+            var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                "SELECT FIRST 1 COALESCE(PPN_PERSEN, 0) AS PPN_PERSEN, COALESCE(PPN_NOMINAL, 0) AS PPN_NOMINAL, COALESCE(PEMBULATAN_NOMINAL, 0) AS PEMBULATAN_NOMINAL, COALESCE(BIAYA_LAIN_MURNI, 0) AS BIAYA_LAIN_MURNI FROM API_TRANS_JUAL_EXT WHERE UPPER(TRIM(NOTRANS)) = UPPER(@N)",
+                new { N = notrans });
+            if (row is null)
+                return (0m, 0m, 0m, 0m);
+
+            return (
+                Dec(row.PPN_PERSEN),
+                Dec(row.PPN_NOMINAL),
+                Dec(row.PEMBULATAN_NOMINAL),
+                Dec(row.BIAYA_LAIN_MURNI));
+        }
+        catch
+        {
+            return (0m, 0m, 0m, 0m);
+        }
+    }
 
     private async Task<(DocStoreInfo Store, dynamic? Header, List<DocLineItem> Items, string CustAddr, string CustPhone)>
         LoadSaleDocDataAsync(System.Data.Common.DbConnection conn, string notrans)
