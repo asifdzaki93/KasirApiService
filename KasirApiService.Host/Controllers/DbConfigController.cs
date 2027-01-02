@@ -45,7 +45,7 @@ public sealed class DbConfigController : ControllerBase
     public async Task<IActionResult> GetConfig()
     {
         if (!IsLocalLoopbackRequest(HttpContext))
-            return StatusCode(403, ApiResponse<object>.Fail("Endpoint konfigurasi database hanya dapat diakses dari komputer lokal (localhost)."));
+            return StatusCode(403, ApiResponse<object>.Fail("Pengaturan database hanya dapat diubah langsung dari komputer server."));
 
         var ov = _overrideStore.Load();
         var s = _db.Settings;
@@ -71,7 +71,7 @@ public sealed class DbConfigController : ControllerBase
     public async Task<IActionResult> TestConfig([FromBody] DbConfigUpdateRequest req)
     {
         if (!IsLocalLoopbackRequest(HttpContext))
-            return StatusCode(403, ApiResponse<object>.Fail("Endpoint konfigurasi database hanya dapat diakses dari komputer lokal (localhost)."));
+            return StatusCode(403, ApiResponse<object>.Fail("Pengaturan database hanya dapat diubah langsung dari komputer server."));
 
         var candidate = BuildCandidate(req);
         var testFactory = new FirebirdDbFactory(candidate);
@@ -93,7 +93,7 @@ public sealed class DbConfigController : ControllerBase
     public async Task<IActionResult> UpdateConfig([FromBody] DbConfigUpdateRequest req)
     {
         if (!IsLocalLoopbackRequest(HttpContext))
-            return StatusCode(403, ApiResponse<object>.Fail("Endpoint konfigurasi database hanya dapat diakses dari komputer lokal (localhost)."));
+            return StatusCode(403, ApiResponse<object>.Fail("Pengaturan database hanya dapat diubah langsung dari komputer server."));
 
         var candidate = BuildCandidate(req);
         _overrideStore.Save(new DbPathOverride(
@@ -133,7 +133,7 @@ public sealed class DbConfigController : ControllerBase
     public async Task<IActionResult> AutoDetect()
     {
         if (!IsLocalLoopbackRequest(HttpContext))
-            return StatusCode(403, ApiResponse<object>.Fail("Endpoint konfigurasi database hanya dapat diakses dari komputer lokal (localhost)."));
+            return StatusCode(403, ApiResponse<object>.Fail("Pengaturan database hanya dapat diubah langsung dari komputer server."));
 
         _overrideStore.Clear();
         var detected = _overrideStore.ResolveEffectiveSettings(_config);

@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using KasirApiService.Core.Config;
 
@@ -28,6 +30,9 @@ public sealed class ExtendedSettingsStore : IExtendedSettingsProvider
         "tampilHrgGrosir",
         "ppnPersen",
         "modePembulatan",
+        "bulatkanAdminBank",
+        "pembulatanAdminBank",
+        "modePembulatanAdminBank",
         "masaAktifMemberBulan",
         "posisiCabang",
         "proteksiDeleteKasir",
@@ -38,15 +43,49 @@ public sealed class ExtendedSettingsStore : IExtendedSettingsProvider
         "aktifDualDisplay",
         "aktifAndroidOnline",
         "maxCari",
-        "companyLogoFile"
+        "companyLogoFile",
+        "financialCutoffDay",
+        "fiscalYearStartMonth",
+        "productApiBaseUrl",
+        "productApiKey",
+        "googleCseApiKey",
+        "googleCseCx"
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
+    private static readonly byte[] SecretEntropy = Encoding.UTF8.GetBytes("SIMPOS-KasirApiService-Ext-v1");
+    public const string DpapiPrefix = "dpapi:";
     private readonly string _filePath;
     private readonly string? _settingIniPath;
     private readonly bool _syncWithSettingIni;
     private readonly object _lock = new();
     private Dictionary<string, string>? _cache;
+    private DateTime _lastLoadedWriteUtc = DateTime.MinValue;
+
+    public static string ProtectSecret(string plain)
+    {
+        if (string.IsNullOrEmpty(plain)) return string.Empty;
+        if (plain.StartsWith(DpapiPrefix, StringComparison.Ordinal)) return plain;
+        var bytes = Encoding.UTF8.GetBytes(plain);
+        var enc = ProtectedData.Protect(bytes, SecretEntropy, DataProtectionScope.LocalMachine);
+        return DpapiPrefix + Convert.ToBase64String(enc);
+    }
+
+    public static string UnprotectSecret(string stored)
+    {
+        if (string.IsNullOrEmpty(stored)) return string.Empty;
+        if (!stored.StartsWith(DpapiPrefix, StringComparison.Ordinal)) return stored;
+        try
+        {
+            var enc = Convert.FromBase64String(stored[DpapiPrefix.Length..]);
+            var plain = ProtectedData.Unprotect(enc, SecretEntropy, DataProtectionScope.LocalMachine);
+            return Encoding.UTF8.GetString(plain);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
 
     public bool SettingIniSynced => _syncWithSettingIni && SettingIniSyncHelper.FindSettingIniPath(_settingIniPath) is not null;
     public string? SettingIniPath => _syncWithSettingIni ? SettingIniSyncHelper.FindSettingIniPath(_settingIniPath) : null;
@@ -91,6 +130,12 @@ public sealed class ExtendedSettingsStore : IExtendedSettingsProvider
         return decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out var d) ? d : fallback;
     }
 
+    public int GetInt(string key, int fallback = 0)
+    {
+        var raw = GetString(key, string.Empty);
+        return int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : fallback;
+    }
+
     public string GetString(string key, string fallback = "")
     {
         lock (_lock)
@@ -119,9 +164,28 @@ public sealed class ExtendedSettingsStore : IExtendedSettingsProvider
         }
     }
 
+    public void RemoveKeys(IEnumerable<string> keys)
+    {
+        lock (_lock)
+        {
+            EnsureLoaded();
+            bool changed = false;
+            foreach (var key in keys)
+            {
+                if (_cache!.Remove(key))
+                    changed = true;
+            }
+            if (changed) SaveLocked();
+        }
+    }
+
     private void EnsureLoaded()
     {
-        if (_cache is not null) return;
+        bool fileExists = File.Exists(_filePath);
+        var currentWriteUtc = fileExists ? File.GetLastWriteTimeUtc(_filePath) : DateTime.MinValue;
+        if (_cache is not null && currentWriteUtc == _lastLoadedWriteUtc)
+            return;
+
         _cache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["ukuranKertasStruk"] = "58",
@@ -143,7 +207,9 @@ public sealed class ExtendedSettingsStore : IExtendedSettingsProvider
             ["aktifHargaBertingkat"] = "0",
             ["aktifDualDisplay"] = "0",
             ["aktifAndroidOnline"] = "0",
-            ["maxCari"] = "100"
+            ["maxCari"] = "100",
+            ["financialCutoffDay"] = "1",
+            ["fiscalYearStartMonth"] = "1"
         };
 
         // 1. Seed 7 flag [Application] langsung dari Setting.ini milik KASIR.exe jika tersedia
@@ -159,20 +225,25 @@ public sealed class ExtendedSettingsStore : IExtendedSettingsProvider
         // 2. Overlay nilai tersimpan di store_ext_settings.json (non-INI & override yang sudah disimpan)
         try
         {
-            if (!File.Exists(_filePath)) return;
-            var raw = File.ReadAllText(_filePath);
-            var parsed = JsonSerializer.Deserialize<Dictionary<string, string>>(raw);
-            if (parsed is null) return;
-            foreach (var (k, v) in parsed)
+            if (fileExists)
             {
-                if (ExtendedKeys.Contains(k))
-                    _cache[k] = v ?? string.Empty;
+                var raw = File.ReadAllText(_filePath);
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, string>>(raw);
+                if (parsed is not null)
+                {
+                    foreach (var (k, v) in parsed)
+                    {
+                        if (ExtendedKeys.Contains(k))
+                            _cache[k] = v ?? string.Empty;
+                    }
+                }
             }
         }
         catch
         {
             // Pertahankan default aman jika file korup / belum siap.
         }
+        _lastLoadedWriteUtc = currentWriteUtc;
     }
 
     private void SaveLocked()
@@ -183,5 +254,6 @@ public sealed class ExtendedSettingsStore : IExtendedSettingsProvider
         var tmp = _filePath + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(_cache, JsonOpts));
         File.Move(tmp, _filePath, overwrite: true);
+        _lastLoadedWriteUtc = File.Exists(_filePath) ? File.GetLastWriteTimeUtc(_filePath) : DateTime.MinValue;
     }
 }

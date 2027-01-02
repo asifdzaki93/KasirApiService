@@ -247,7 +247,8 @@ public sealed record ScannedItemResponse(
     List<PriceTierDto> Tiers,
     List<UnitConversionDto> Units,
     int Konsinyasi = 0,
-    string Pemasok = "");
+    string Pemasok = "",
+    string Barcode = "");
 
 public sealed class UnitConversionRequest
 {
@@ -650,6 +651,16 @@ public sealed class SetoranDenomItem
     public decimal Nominal { get; set; }
     public int Jml { get; set; }
     public string? Keterangan { get; set; }
+}
+
+public sealed class SettleDepositBankRequest
+{
+    public decimal? TotalBruto { get; set; }
+    public decimal? TotalAdminDitagih { get; set; }
+    public decimal MdrBank { get; set; }
+    public DateTime? TglSettlement { get; set; }
+    public string? BankGroup { get; set; } = "Bank";
+    public string? Catatan { get; set; }
 }
 
 public sealed class UserCreateUpdateRequest

@@ -15,10 +15,39 @@ public sealed class MasterCatalogService
     private static long _globalEpoch = 1;
 
     private readonly IFirebirdDbFactory _db;
+    private readonly ProductImageService? _productImages;
     private readonly SemaphoreSlim _reloadLock = new(1, 1);
     private CatalogSnapshot? _snapshot;
 
-    public MasterCatalogService(IFirebirdDbFactory db) => _db = db;
+    public MasterCatalogService(IFirebirdDbFactory db, ProductImageService? productImages = null)
+    {
+        _db = db;
+        _productImages = productImages;
+    }
+
+    private string? ResolveCatalogImageUrl(string kodeBarang, string barcode, string barcode2, bool hasBlob)
+    {
+        bool hasCustom = _productImages?.HasCustomImage(kodeBarang) == true;
+        bool hasBarcode = ProductImageService.IsCandidateFactoryBarcode(barcode, kodeBarang)
+            || ProductImageService.IsCandidateFactoryBarcode(barcode2, kodeBarang);
+
+        if (!hasCustom && !hasBlob && !hasBarcode)
+            return null;
+
+        long ver = 0;
+        if (hasCustom)
+            ver = _productImages!.GetCustomImageVersion(kodeBarang);
+        else if (hasBarcode && _productImages is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(barcode2))
+                ver = _productImages.GetCatalogCacheVersion(barcode2);
+            if (ver == 0 && !string.IsNullOrWhiteSpace(barcode))
+                ver = _productImages.GetCatalogCacheVersion(barcode);
+        }
+        return ver > 0
+            ? $"/api/master/items/{Uri.EscapeDataString(kodeBarang)}/image?fallback=none&v={ver}"
+            : $"/api/master/items/{Uri.EscapeDataString(kodeBarang)}/image?fallback=none";
+    }
 
     public static void InvalidateGlobal() => Interlocked.Increment(ref _globalEpoch);
 
@@ -292,7 +321,7 @@ public sealed class MasterCatalogService
                 TglOpnameLalu = Date(r.TGLOPNAME_LALU),
                 TglOpnameAkhir = Date(r.TGLOPNAME_AKHIR),
                 Aktif = Int(r.AKTIF, 1),
-                Gambar = hasGambar ? $"/api/master/items/{Uri.EscapeDataString(kb)}/image" : null,
+                Gambar = ResolveCatalogImageUrl(kb, bc, bc2, hasGambar),
                 ExpDate = Date(r.EXP_DATE),
                 Levels =
                 [
@@ -596,6 +625,25 @@ public sealed class MasterCatalogService
     public async Task<MasterEnumsResponse> GetEnumsAsync(bool forceRefresh = false) =>
         (await GetSnapshotAsync(forceRefresh)).Lookups.Enums!;
 
+    public async Task<string?> GetItemImageUrlAsync(string kodeBarang)
+    {
+        if (string.IsNullOrWhiteSpace(kodeBarang)) return null;
+        var snap = await GetSnapshotAsync();
+        return snap.ByKode.TryGetValue(kodeBarang.Trim(), out var item) ? item.Gambar : null;
+    }
+
+    public async Task<Dictionary<string, string?>> GetItemImageMapAsync()
+    {
+        var snap = await GetSnapshotAsync();
+        var map = new Dictionary<string, string?>(snap.ByKode.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in snap.ByKode)
+        {
+            if (!string.IsNullOrWhiteSpace(kv.Value.Gambar))
+                map[kv.Key] = kv.Value.Gambar;
+        }
+        return map;
+    }
+
     public async Task<ScannedItemResponse?> ScanByCodeAsync(string code, bool forceRefresh = false)
     {
         var key = code?.Trim();
@@ -651,7 +699,8 @@ public sealed class MasterCatalogService
         Tiers: item.Tiers,
         Units: item.Units,
         Konsinyasi: item.Konsinyasi,
-        Pemasok: item.Pemasok);
+        Pemasok: item.Pemasok,
+        Barcode: item.Barcode);
 
     public async Task<(List<LabelRenderItem> Items, string CompanyName)> GetLabelItemsAsync(IEnumerable<BarcodePdfItem> requests, bool forceRefresh = false)
     {
@@ -1010,7 +1059,8 @@ public sealed class MasterCatalogService
             ["EXP_DATE"] = item.ExpDate,
             ["KODE_DIVISI"] = item.Divisi,
             ["KODE_KELOMPOK"] = item.Kelompok,
-            ["STATUS_STOK"] = status
+            ["STATUS_STOK"] = status,
+            ["GAMBAR"] = item.Gambar
         };
 
     public async Task<List<Dictionary<string, object?>>> GetAllFilteredInventoryStockAsync(

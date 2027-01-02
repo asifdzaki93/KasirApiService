@@ -10,5 +10,7 @@ publish/
 TestResults/
 _releases/
 .wrangler/
+secrets.defaults.json
+**/secrets.defaults.json
 
 

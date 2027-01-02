@@ -2,7 +2,9 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using Dapper;
 using FirebirdSql.Data.FirebirdClient;
+using KasirApiService.Core.Config;
 using KasirApiService.Core.Data;
+using KasirApiService.Core.Helpers;
 using KasirApiService.Core.Models;
 
 namespace KasirApiService.Core.Services;
@@ -16,8 +18,20 @@ public sealed class ReportService
         new(StringComparer.OrdinalIgnoreCase);
 
     private readonly IFirebirdDbFactory _db;
+    private readonly IExtendedSettingsProvider? _extSettings;
 
-    public ReportService(IFirebirdDbFactory db) => _db = db;
+    public ReportService(IFirebirdDbFactory db, IExtendedSettingsProvider? extSettings = null)
+    {
+        _db = db;
+        _extSettings = extSettings;
+    }
+
+    private (int CutoffDay, int FiscalStartMonth) GetPeriodConfig()
+    {
+        int cutoff = FinancialPeriodHelper.NormalizeCutoffDay(_extSettings?.GetInt("financialCutoffDay", 1) ?? 1);
+        int startMonth = FinancialPeriodHelper.NormalizeFiscalStartMonth(_extSettings?.GetInt("fiscalYearStartMonth", 1) ?? 1);
+        return (cutoff, startMonth);
+    }
 
     public async Task<ReportDataset> GetCachedOrComputeAsync(
         string cacheKey,
@@ -131,11 +145,20 @@ public sealed class ReportService
             return PemasokMap.TryGetValue(k, out var nm) && !string.IsNullOrWhiteSpace(nm) ? nm : k;
         }
 
+        public Dictionary<string, decimal> BankAdminRateMap { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         public string BankName(string? kode)
         {
             var k = (kode ?? string.Empty).Trim();
             if (string.IsNullOrEmpty(k)) return "Lainnya";
             return BankMap.TryGetValue(k, out var nm) && !string.IsNullOrWhiteSpace(nm) ? nm : k;
+        }
+
+        public decimal BankAdminRate(string? kode)
+        {
+            var k = (kode ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(k)) return 0m;
+            return BankAdminRateMap.TryGetValue(k, out var rate) ? rate : 0m;
         }
 
         public static bool MatchesDivisi(string? itemDivisi, string? divFilter) =>
@@ -226,10 +249,14 @@ public sealed class ReportService
                 string k = Convert.ToString(p.KODE)?.Trim() ?? string.Empty;
                 if (!string.IsNullOrEmpty(k)) cache.PemasokMap[k] = Convert.ToString(p.NAMA)?.Trim() ?? k;
             }
-            foreach (var b in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_BANK) AS KODE, TRIM(NAMA_BANK) AS NAMA FROM BANK"))
+            foreach (var b in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_BANK) AS KODE, TRIM(NAMA_BANK) AS NAMA, COALESCE(BIAYA_ADMIN, 0) AS BIAYA_ADMIN FROM BANK"))
             {
                 string k = Convert.ToString(b.KODE)?.Trim() ?? string.Empty;
-                if (!string.IsNullOrEmpty(k)) cache.BankMap[k] = Convert.ToString(b.NAMA)?.Trim() ?? k;
+                if (!string.IsNullOrEmpty(k))
+                {
+                    cache.BankMap[k] = Convert.ToString(b.NAMA)?.Trim() ?? k;
+                    cache.BankAdminRateMap[k] = Convert.ToDecimal(b.BIAYA_ADMIN);
+                }
             }
         }
 
@@ -612,10 +639,11 @@ public sealed class ReportService
             return dt.Date.AddDays(-diff);
         }
 
+        var (cutoffDay, fiscalStartMonth) = GetPeriodConfig();
         string FormatBucket(DateTime dt) => granularity.Trim().ToLowerInvariant() switch
         {
-            "yearly" => dt.ToString("yyyy"),
-            "monthly" => dt.ToString("yyyy-MM"),
+            "yearly" => FinancialPeriodHelper.ResolveFiscalYear(dt, cutoffDay, fiscalStartMonth).ToString("D4"),
+            "monthly" => FinancialPeriodHelper.ResolveClosingMonthKey(dt, cutoffDay),
             "weekly" => StartOfWeekMonday(dt).ToString("yyyy-MM-dd"),
             _ => dt.ToString("yyyy-MM-dd")
         };
@@ -910,13 +938,15 @@ public sealed class ReportService
         var kelTotals = new Dictionary<string, (string Label, decimal Omzet)>(StringComparer.OrdinalIgnoreCase);
         var map = new SortedDictionary<DateTime, (int Tx, int Ret, decimal Pot, decimal Omzet, decimal Hpp)>();
 
+        decimal sumAdminKartu = 0m;
         if (!isScoped)
         {
             var headerRows = await conn.QueryAsync<dynamic>("""
                 SELECT CAST(TGL_TRANS AS DATE) AS TGL,
                        COUNT(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN 1 END) AS JML_TX,
                        COUNT(CASE WHEN UPPER(TRIM(KODE)) = 'TR' THEN 1 END) AS JML_RET,
-                       COALESCE(SUM(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN COALESCE(POTONGAN, 0) ELSE 0 END), 0) AS POTONGAN
+                       COALESCE(SUM(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN COALESCE(POTONGAN, 0) ELSE 0 END), 0) AS POTONGAN,
+                       COALESCE(SUM(CASE WHEN UPPER(TRIM(KODE)) = 'TS' THEN COALESCE(ADMIN_KARTU_NILAI, 0) ELSE 0 END), 0) AS ADMIN_KARTU
                 FROM TRANS_JUAL
                 WHERE TGL_TRANS >= @From AND TGL_TRANS < @ToNext
                 GROUP BY 1
@@ -967,6 +997,7 @@ public sealed class ReportService
                 DateTime dt = Convert.ToDateTime(h.TGL).Date;
                 map.TryGetValue(dt, out var cur);
                 map[dt] = (cur.Tx + Convert.ToInt32(h.JML_TX), cur.Ret + Convert.ToInt32(h.JML_RET), cur.Pot + Convert.ToDecimal(h.POTONGAN), cur.Omzet, cur.Hpp);
+                sumAdminKartu += Convert.ToDecimal(h.ADMIN_KARTU);
             }
             foreach (var d in detailRows)
             {
@@ -1129,9 +1160,9 @@ public sealed class ReportService
             Kpi4Value = isScoped ? Rp(avgStruk) : Rp(labaBersih),
             Kpi4Sub = isScoped
                 ? $"{Num(rows.Count)} hari aktif · {Num(sumRet)} retur"
-                : $"Margin bersih {Pct(netMargin)} · Beban {Rp(bebanOps)}{(pendNonOps > 0 ? $" · Non-Ops +{Rp(pendNonOps)}" : "")}",
+                : $"Margin bersih {Pct(netMargin)} · Beban {Rp(bebanOps)}{(pendNonOps > 0 ? $" · Pendapatan Lain +{Rp(pendNonOps)}" : "")}",
             ChartTitle = "Tren Laba / Rugi Harian",
-            ChartSubtitle = "Perbandingan Omzet Bersih (batang) & Laba Kotor (garis) — penjualan TS dikurangi retur TR",
+            ChartSubtitle = "Perbandingan Omzet Bersih (batang) & Laba Kotor (garis) setelah dikurangi retur",
             PrimarySeriesLabel = "Omzet Bersih",
             SecondarySeriesLabel = "Laba Kotor",
             ShowLineSeries = true,
@@ -1143,7 +1174,8 @@ public sealed class ReportService
             CategoryPie = BuildCategoryPie(kelTotals.Select(x => (x.Key, x.Value.Label, x.Value.Omzet)), "currency"),
             Footnote = isScoped
                 ? "Saat filter Divisi/Kelompok aktif, omzet & HPP dihitung dari baris produk yang sesuai tanpa potongan nota header."
-                : $"Rumus: Laba Kotor = Omzet Bersih − HPP. Laba Bersih = Laba Kotor + Pend. Non-Ops ({Rp(pendNonOps)}) − Beban Ops Petty Cash ({Rp(bebanOps)})."
+                : $"Rumus: Laba Kotor = Omzet Bersih − HPP. Laba Bersih = Laba Kotor + Pendapatan Lain ({Rp(pendNonOps)}) − Beban Operasional ({Rp(bebanOps)})."
+                  + (sumAdminKartu > 0m ? $" Admin Bank periode ini: {Rp(sumAdminKartu)} (tercatat otomatis di Laba Bersih saat settlement diposting ke Buku Bank)." : "")
         };
 
         return new ReportDataset(rows, meta);
@@ -1235,7 +1267,7 @@ public sealed class ReportService
             Breakdowns = BuildDivisionBreakdowns(divUnits.Select(x => (x.Key, x.Value.Qty, $"{Num(x.Value.Sku)} SKU")), 6, isCurrency: false),
             CategoryPieTitle = "Unit Fisik per Kelompok Kategori",
             CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Qty)), "unit"),
-            Footnote = "Status Kritis khusus 0 < Stok ≤ Min (Min > 0). Habis = 0. Minus < 0."
+            Footnote = "Stok Kritis menampilkan barang dengan stok lebih dari 0 namun di bawah batas minimum."
         };
 
         return new ReportDataset(rows, meta);
@@ -1340,7 +1372,7 @@ public sealed class ReportService
             ChartPoints = chart,
             BreakdownTitle = "Distribusi per Segmen Waktu",
             Breakdowns = BuildDivisionBreakdowns(segTotals.Select(x => (x.Key, x.Value.Omzet, $"{Num(x.Value.Tx)} struk")), 6, true),
-            Footnote = "Khusus transaksi penjualan (TS) yang memiliki jam transaksi (JAM_TRANS)."
+            Footnote = "Hanya menghitung transaksi penjualan yang memiliki catatan waktu transaksi."
         };
 
         return new ReportDataset(rows, meta);
@@ -1463,7 +1495,7 @@ public sealed class ReportService
             Kpi4Value = Num(totalQty),
             Kpi4Sub = $"{Num(ordered.Count)} divisi aktif",
             ChartTitle = "Omzet vs Laba Kotor per Divisi",
-            ChartSubtitle = "Perbandingan kontribusi hingga 10 divisi terbesar (bersih setelah retur TR)",
+            ChartSubtitle = "Perbandingan kontribusi hingga 10 divisi terbesar setelah dikurangi retur",
             PrimarySeriesLabel = "Omzet Bersih",
             SecondarySeriesLabel = "Laba Kotor",
             ShowLineSeries = true,
@@ -1474,7 +1506,7 @@ public sealed class ReportService
                 x.Laba)).ToList(),
             BreakdownTitle = "Peringkat Kontribusi Divisi",
             Breakdowns = BuildDivisionBreakdowns(ordered.Select(x => (x.Nama, x.Omzet, $"{Num(x.Qty)} unit · {Num(x.JmlTx)} struk")), 8, true),
-            Footnote = "Dihitung dari detail transaksi (TS − TR) dengan diskon baris nominal Rupiah."
+            Footnote = "Dihitung dari rincian penjualan bersih setelah diskon dan retur."
         };
 
         return new ReportDataset(rows, meta);
@@ -1493,8 +1525,10 @@ public sealed class ReportService
                 TRIM(CARA_BAYAR) AS CARA_BAYAR,
                 TRIM(JNS_KARTU) AS JNS_KARTU,
                 TRIM(KODE_BANK) AS KODE_BANK,
+                COALESCE(TOTAL_TRANS, 0) AS TOTAL_TRANS,
                 COALESCE(JML_BAYAR, 0) AS JML_BAYAR,
                 COALESCE(NILAI_KARTU, 0) AS NILAI_KARTU,
+                COALESCE(ADMIN_KARTU_NILAI, 0) AS ADMIN_KARTU_NILAI,
                 COALESCE(TOTAL_KREDIT, 0) AS TOTAL_KREDIT,
                 COALESCE(NILAI_VOUCHER, 0) AS NILAI_VOUCHER,
                 COALESCE(NILAI_POIN, 0) AS NILAI_POIN
@@ -1512,6 +1546,7 @@ public sealed class ReportService
         }
 
         int totalNotas = 0;
+        decimal totalAdminKartu = 0m;
         foreach (var r in raw)
         {
             totalNotas++;
@@ -1519,16 +1554,24 @@ public sealed class ReportService
             string jk = (Convert.ToString(r.JNS_KARTU) ?? string.Empty).Trim();
             string kb = (Convert.ToString(r.KODE_BANK) ?? string.Empty).Trim();
 
+            decimal totalTrans = Convert.ToDecimal(r.TOTAL_TRANS);
             decimal jmlBayar = Convert.ToDecimal(r.JML_BAYAR);
             decimal nilaiKartu = Convert.ToDecimal(r.NILAI_KARTU);
             decimal totalKredit = Convert.ToDecimal(r.TOTAL_KREDIT);
             decimal nilaiVoucher = Convert.ToDecimal(r.NILAI_VOUCHER);
             decimal nilaiPoin = Convert.ToDecimal(r.NILAI_POIN);
+            totalAdminKartu += Convert.ToDecimal(r.ADMIN_KARTU_NILAI);
 
-            if (string.Equals(cb, "Retur", StringComparison.OrdinalIgnoreCase) && jmlBayar > 0)
-                AddBucket("Potongan Retur / Tukar", "Non-Cash", jmlBayar);
-            else if (jmlBayar > 0)
-                AddBucket("Tunai (Cash)", "Cash", jmlBayar);
+            if (string.Equals(cb, "Retur", StringComparison.OrdinalIgnoreCase))
+            {
+                decimal retAmt = jmlBayar > 0 ? jmlBayar : totalTrans;
+                if (retAmt > 0) AddBucket("Potongan Retur / Tukar", "Non-Cash", retAmt);
+            }
+            else
+            {
+                decimal cashPortion = Math.Max(0m, totalTrans - totalKredit - nilaiKartu - nilaiVoucher - nilaiPoin);
+                if (cashPortion > 0) AddBucket("Tunai (Cash)", "Cash", cashPortion);
+            }
 
             if (nilaiKartu > 0)
             {
@@ -1575,7 +1618,7 @@ public sealed class ReportService
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = "Penjualan per Cara Bayar",
-            Subtitle = $"Komposisi pembayaran aktual (termasuk split payment) · {FormatRange(dFrom, dTo)}",
+            Subtitle = $"Komposisi pembayaran aktual (termasuk pembayaran campuran) · {FormatRange(dFrom, dTo)}",
             Kpi1Title = "Total Pembayaran",
             Kpi1Value = Rp(grandTotal),
             Kpi1Sub = $"{Num(totalNotas)} struk penjualan",
@@ -1584,7 +1627,7 @@ public sealed class ReportService
             Kpi2Sub = grandTotal > 0 ? $"{Pct(cashTotal / grandTotal * 100m)} dari total" : "0%",
             Kpi3Title = "Non-Tunai & Digital",
             Kpi3Value = Rp(nonCashTotal),
-            Kpi3Sub = $"Porsi non-tunai {Pct(nonCashPct)}",
+            Kpi3Sub = $"Porsi non-tunai {Pct(nonCashPct)}{(totalAdminKartu > 0m ? $" · Admin Bank {Rp(totalAdminKartu)}" : "")}",
             Kpi3Progress = Math.Clamp((double)nonCashPct, 0, 100),
             ShowKpi3Progress = true,
             Kpi4Title = "Metode Aktif",
@@ -1592,7 +1635,7 @@ public sealed class ReportService
             Kpi4Sub = ordered.FirstOrDefault() is { } top ? $"Utama: {top.Metode}" : "-",
             BreakdownTitle = "Komposisi Cara Bayar",
             Breakdowns = BuildDivisionBreakdowns(ordered.Select(x => (x.Metode, x.Total, $"{x.Kategori} · {Num(x.Tx)} trx")), 8, true),
-            Footnote = "Dipecah per kolom nominal aktual (JML_BAYAR, NILAI_KARTU, TOTAL_KREDIT, NILAI_VOUCHER, NILAI_POIN) — bukan hanya label CARA_BAYAR header."
+            Footnote = "Dipecah berdasarkan nominal pembayaran aktual masing-masing metode (tunai, QRIS, kartu, kredit, voucher, dan poin)."
         };
 
         return new ReportDataset(rows, meta);
@@ -1613,7 +1656,8 @@ public sealed class ReportService
                 TRIM(JNS_KARTU) AS JNS_KARTU,
                 COUNT(*) AS JML_TX,
                 COALESCE(SUM(COALESCE(NILAI_KARTU, 0)), 0) AS TOTAL_NILAI,
-                COALESCE(SUM(COALESCE(ADMIN_KARTU_NILAI, 0)), 0) AS BIAYA_ADMIN
+                COALESCE(SUM(COALESCE(ADMIN_KARTU_NILAI, 0)), 0) AS BIAYA_ADMIN,
+                COALESCE(AVG(NULLIF(ADMIN_KARTU_PERSEN, 0)), 0) AS AVG_ADMIN_PCT
             FROM TRANS_JUAL
             WHERE TGL_TRANS >= @From AND TGL_TRANS < @ToNext
               AND UPPER(TRIM(KODE)) = 'TS'
@@ -1621,33 +1665,63 @@ public sealed class ReportService
             GROUP BY 1, 2
             """, new { From = dFrom, ToNext = dToNext });
 
-        var grouped = new Dictionary<string, (string KodeBank, string NamaBank, string Jenis, int Tx, decimal Admin, decimal Total)>(StringComparer.OrdinalIgnoreCase);
+        var grouped = new Dictionary<string, (string KodeBank, string NamaBank, string Jenis, int Tx, decimal Admin, decimal Total, decimal AvgPct)>(StringComparer.OrdinalIgnoreCase);
         foreach (var r in raw)
         {
             string kb = (Convert.ToString(r.KODE_BANK) ?? string.Empty).Trim();
             string jkRaw = (Convert.ToString(r.JNS_KARTU) ?? string.Empty).Trim();
             string namaBank = master.BankName(kb);
-            string jenis = string.Equals(kb, "QRIS", StringComparison.OrdinalIgnoreCase)
+            string jenis = string.Equals(kb, "QRIS", StringComparison.OrdinalIgnoreCase) || string.Equals(jkRaw, "QRIS", StringComparison.OrdinalIgnoreCase)
                 ? "QRIS"
                 : (string.IsNullOrEmpty(jkRaw) ? "Debet" : jkRaw);
+            int tx = Convert.ToInt32(r.JML_TX);
+            decimal avgPct = Convert.ToDecimal(r.AVG_ADMIN_PCT);
 
             string key = $"{kb}|{jenis}";
             if (!grouped.TryGetValue(key, out var cur))
-                cur = (string.IsNullOrEmpty(kb) ? "-" : kb, namaBank, jenis, 0, 0m, 0m);
+                cur = (string.IsNullOrEmpty(kb) ? "-" : kb, namaBank, jenis, 0, 0m, 0m, 0m);
 
+            decimal newTx = cur.Tx + tx;
+            decimal weightedPct = newTx > 0 ? ((cur.AvgPct * cur.Tx) + (avgPct * tx)) / newTx : 0m;
             grouped[key] = (cur.KodeBank, cur.NamaBank, cur.Jenis,
-                cur.Tx + Convert.ToInt32(r.JML_TX),
+                (int)newTx,
                 cur.Admin + Convert.ToDecimal(r.BIAYA_ADMIN),
-                cur.Total + Convert.ToDecimal(r.TOTAL_NILAI));
+                cur.Total + Convert.ToDecimal(r.TOTAL_NILAI),
+                weightedPct);
         }
 
-        var ordered = grouped.Values.OrderByDescending(x => x.Total).ToList();
-        decimal grandTotal = ordered.Sum(x => x.Total);
-        decimal totalAdmin = ordered.Sum(x => x.Admin);
-        int totalTx = ordered.Sum(x => x.Tx);
-        var top = ordered.FirstOrDefault();
+        var computed = grouped.Values
+            .OrderByDescending(x => x.Total)
+            .Select(x =>
+            {
+                decimal pokok = Math.Max(0m, x.Total - x.Admin);
+                decimal tarifMdr = master.BankAdminRate(x.KodeBank);
+                if (tarifMdr <= 0m && x.Admin > 0m) tarifMdr = x.AvgPct;
+                decimal estMdr = Math.Round(x.Total * tarifMdr / 100m, 0, MidpointRounding.AwayFromZero);
+                decimal estMasukBank = Math.Max(0m, x.Total - estMdr);
+                return (x.KodeBank, x.NamaBank, x.Jenis, x.Tx, x.Admin, x.Total, pokok, tarifMdr, estMdr, estMasukBank);
+            })
+            .ToList();
 
-        var rows = ordered.Select(x =>
+        decimal grandTotal = computed.Sum(x => x.Total);
+        decimal totalAdmin = computed.Sum(x => x.Admin);
+        decimal totalPokok = computed.Sum(x => x.pokok);
+        decimal totalEstMdr = computed.Sum(x => x.estMdr);
+        decimal totalEstMasuk = computed.Sum(x => x.estMasukBank);
+        int totalTx = computed.Sum(x => x.Tx);
+
+        decimal qrisTotal = computed.Where(x => string.Equals(x.Jenis, "QRIS", StringComparison.OrdinalIgnoreCase)).Sum(x => x.Total);
+        int qrisTx = computed.Where(x => string.Equals(x.Jenis, "QRIS", StringComparison.OrdinalIgnoreCase)).Sum(x => x.Tx);
+        decimal edcTotal = grandTotal - qrisTotal;
+        int edcTx = totalTx - qrisTx;
+        decimal qrisPct = grandTotal > 0 ? Math.Round(qrisTotal / grandTotal * 100m, 1) : 0m;
+        decimal edcPct = grandTotal > 0 ? Math.Round(edcTotal / grandTotal * 100m, 1) : 0m;
+        decimal effAdminPct = grandTotal > 0 ? Math.Round(totalAdmin / grandTotal * 100m, 2) : 0m;
+
+        var top = computed.FirstOrDefault();
+        decimal topShare = grandTotal > 0 && totalTx > 0 ? Math.Round(top.Total / grandTotal * 100m, 1) : 0m;
+
+        var rows = computed.Select(x =>
         {
             decimal share = grandTotal > 0 ? Math.Round(x.Total / grandTotal * 100m, 1) : 0m;
             return new Dictionary<string, object?>
@@ -1656,7 +1730,11 @@ public sealed class ReportService
                 ["NAMA_BANK"] = x.NamaBank,
                 ["JENIS_KARTU"] = x.Jenis,
                 ["JML_TRANSAKSI"] = x.Tx,
+                ["POKOK_BELANJA"] = x.pokok,
                 ["BIAYA_ADMIN"] = x.Admin,
+                ["TARIF_MDR"] = x.tarifMdr,
+                ["EST_MDR"] = x.estMdr,
+                ["EST_MASUK_BANK"] = x.estMasukBank,
                 ["TOTAL_NILAI"] = x.Total,
                 ["PORSI_PERSEN"] = share
             };
@@ -1668,21 +1746,21 @@ public sealed class ReportService
             Displayed = rows.Count,
             ReportTitle = "Penjualan per Kartu",
             Subtitle = $"Rekap transaksi EDC, Debit, Kredit & QRIS · {FormatRange(dFrom, dTo)}",
-            Kpi1Title = "Total Kartu & QRIS",
+            Kpi1Title = "Total Bruto (Gesek/Scan)",
             Kpi1Value = Rp(grandTotal),
-            Kpi1Sub = "Hanya transaksi NILAI_KARTU > 0",
-            Kpi2Title = "Transaksi Kartu",
-            Kpi2Value = $"{Num(totalTx)} trx",
-            Kpi2Sub = $"{Num(ordered.Count)} kanal aktif",
-            Kpi3Title = "Total Biaya Admin",
+            Kpi1Sub = $"{Num(totalTx)} trx · Pokok {Rp(totalPokok)}",
+            Kpi2Title = "Komposisi QRIS vs EDC",
+            Kpi2Value = grandTotal > 0 ? (qrisTotal >= edcTotal ? $"QRIS {Pct(qrisPct)}" : $"EDC {Pct(edcPct)}") : "Rp 0",
+            Kpi2Sub = $"QRIS {Rp(qrisTotal)} ({Num(qrisTx)}) · EDC {Rp(edcTotal)} ({Num(edcTx)})",
+            Kpi3Title = "Admin Bank (Ditagih)",
             Kpi3Value = Rp(totalAdmin),
-            Kpi3Sub = grandTotal > 0 ? $"{Pct(totalAdmin / grandTotal * 100m)} dari nilai kartu" : "0%",
-            Kpi4Title = "Kanal Terbesar",
-            Kpi4Value = totalTx > 0 ? $"{top.NamaBank} ({top.Jenis})" : "-",
-            Kpi4Sub = totalTx > 0 ? Rp(top.Total) : "Belum ada transaksi kartu",
+            Kpi3Sub = grandTotal > 0 ? $"{Pct(effAdminPct)} efektif · Est. MDR {Rp(totalEstMdr)}" : "0%",
+            Kpi4Title = "Est. Masuk Rekening",
+            Kpi4Value = Rp(totalEstMasuk),
+            Kpi4Sub = totalTx > 0 ? $"Utama: {top.NamaBank} ({Pct(topShare)})" : "Belum ada transaksi kartu",
             BreakdownTitle = "Peringkat Bank / EDC / QRIS",
-            Breakdowns = BuildDivisionBreakdowns(ordered.Select(x => ($"{x.NamaBank} · {x.Jenis}", x.Total, $"{Num(x.Tx)} trx · Admin {Rp(x.Admin)}")), 8, true),
-            Footnote = "Transaksi tunai murni (NILAI_KARTU = 0) dikeluarkan dari laporan ini sehingga tidak tercampur dengan BCA/default bank."
+            Breakdowns = BuildDivisionBreakdowns(computed.Select(x => ($"{x.NamaBank} · {x.Jenis}", x.Total, $"{Num(x.Tx)} trx · Admin {Rp(x.Admin)} · Est. Bank {Rp(x.estMasukBank)}")), 8, true),
+            Footnote = "Bruto = total yang dibayar pelanggan. Pokok = Bruto − Admin Bank. Est. Masuk Rekening = Bruto − Estimasi MDR sesuai tarif bank."
         };
 
         return new ReportDataset(rows, meta);
@@ -1834,7 +1912,7 @@ public sealed class ReportService
                     0m)).ToList(),
                 BreakdownTitle = "Top 8 Produk (Qty)",
                 Breakdowns = BuildDivisionBreakdowns(list.Select(x => (x.Nama, x.Qty, Rp(x.Omzet))), 8, isCurrency: false),
-                Footnote = "Mengikuti filter tanggal & dikurangi retur (TR). Tidak lagi bergantung pada tabel PERIODE."
+                Footnote = "Mengikuti rentang tanggal terpilih dan sudah dikurangi retur penjualan."
             };
             return new ReportDataset(rows, meta);
         }
@@ -1872,7 +1950,7 @@ public sealed class ReportService
                     x.Laba)).ToList(),
                 BreakdownTitle = "Top 8 Produk (Omzet)",
                 Breakdowns = BuildDivisionBreakdowns(list.Select(x => (x.Nama, x.Omzet, $"{Num(x.Qty)} unit · Laba {Rp(x.Laba)}")), 8, true),
-                Footnote = "Rumus baris bersih: (QTY × HRG_JUAL) − DISKON nominal Rupiah, dikurangi retur (TR)."
+                Footnote = "Rumus bersih: (Jumlah × Harga Jual) − Diskon, dikurangi retur penjualan."
             };
             return new ReportDataset(rows, meta);
         }
@@ -2055,7 +2133,7 @@ public sealed class ReportService
             Breakdowns = BuildDivisionBreakdowns(divTotals.Select(x => (x.Key, x.Value, string.Empty)), 6, true),
             CategoryPieTitle = "Omzet per Kelompok Kategori",
             CategoryPie = BuildCategoryPie(kelTotals.Select(x => (x.Key, x.Value.Label, x.Value.Omzet)), "currency"),
-            Footnote = "Klik baris produk untuk melihat rincian struk jual & retur. Data dihitung langsung dari TRANS_JUAL_DETIL (TS − TR)."
+            Footnote = "Klik baris produk untuk melihat rincian struk penjualan dan retur."
         };
 
         return new ReportDataset(rows, meta);
@@ -2451,7 +2529,7 @@ public sealed class ReportService
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = "Over Stok",
-            Subtitle = $"Item melebihi batas stok maksimum (STOK_MAKS > 0) · {BuildScopeLabel(master, divisi, kelompok)}",
+            Subtitle = $"Barang yang melebihi batas stok maksimum · {BuildScopeLabel(master, divisi, kelompok)}",
             Kpi1Title = "Total SKU Over",
             Kpi1Value = Num(items.Count),
             Kpi1Sub = "Stok akhir > stok maks",
@@ -2555,7 +2633,7 @@ public sealed class ReportService
             Breakdowns = BuildDivisionBreakdowns(byDiv, 8, isCurrency: false),
             CategoryPieTitle = "SKU Kosong per Kelompok Kategori",
             CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Sku)), "sku"),
-            Footnote = "Tanggal terakhir terjual dihitung langsung dari riwayat transaksi TS di TRANS_JUAL_DETIL."
+            Footnote = "Tanggal terjual terakhir diambil langsung dari riwayat penjualan barang."
         };
 
         return new ReportDataset(rows, meta);
@@ -2649,7 +2727,7 @@ public sealed class ReportService
             Breakdowns = BuildDivisionBreakdowns(byDiv, 8, isCurrency: true),
             CategoryPieTitle = "Modal Mengendap per Kelompok",
             CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Nilai)), "currency"),
-            Footnote = "Tanggal jual terakhir dihitung langsung dari transaksi TS pada TRANS_JUAL_DETIL (bukan kolom cache TGL_JUAL_AKHIR)."
+            Footnote = "Tanggal terjual terakhir diambil langsung dari riwayat penjualan barang."
         };
 
         return new ReportDataset(rows, meta);
@@ -2728,7 +2806,7 @@ public sealed class ReportService
             Subtitle = $"Valuasi stok fisik (> 0) berdasarkan Harga Beli Terakhir · {BuildScopeLabel(master, divisi, kelompok)}",
             Kpi1Title = "Total Nilai Persediaan",
             Kpi1Value = Rp(totalModal),
-            Kpi1Sub = "Stok fisik × HRG_BELI terakhir",
+            Kpi1Sub = "Stok fisik × Harga Beli terakhir",
             Kpi2Title = "Estimasi Nilai Jual",
             Kpi2Value = Rp(totalJual),
             Kpi2Sub = "Jika seluruh stok terjual",
@@ -2744,7 +2822,7 @@ public sealed class ReportService
             Breakdowns = BuildDivisionBreakdowns(byDiv, 8, isCurrency: true),
             CategoryPieTitle = "Nilai Persediaan per Kelompok",
             CategoryPie = BuildCategoryPie(pieSource.Select(x => (x.Key, x.Value.Label, x.Value.Nilai)), "currency"),
-            Footnote = "Valuasi dihitung berdasarkan Harga Beli Terakhir pada Master Barang (bukan FIFO) untuk menjaga akurasi terhadap data."
+            Footnote = "Nilai persediaan dihitung berdasarkan Harga Beli terakhir pada Master Barang."
         };
 
         return new ReportDataset(rows, meta);
@@ -3337,7 +3415,7 @@ public sealed class ReportService
             Kpi3Sub = "Total unit disarankan",
             Kpi4Title = "Est. Biaya Order",
             Kpi4Value = Rp(totBiaya),
-            Kpi4Sub = "Berdasarkan HRG_BELI terakhir",
+            Kpi4Sub = "Berdasarkan Harga Beli terakhir",
             Footnote = $"Kesimpulan: Sebanyak {Num(needReorder)} SKU perlu segera di-reorder dengan total {Num(totSaran)} unit (estimasi anggaran belanja {Rp(totBiaya)})."
         };
         return new ReportDataset(rows, meta);
@@ -3442,11 +3520,11 @@ public sealed class ReportService
             Kpi2Sub = "Penjualan bersih periode",
             Kpi3Title = "Hak Pemasok (Modal)",
             Kpi3Value = Rp(totHak),
-            Kpi3Sub = "Qty terjual × HRG_BELI",
+            Kpi3Sub = "Qty terjual × Harga Beli",
             Kpi4Title = "Sudah Dibayar / Sisa",
             Kpi4Value = Rp(sisa),
             Kpi4Sub = $"Dibayar: {Rp(totalPaid)}",
-            Footnote = $"Kesimpulan: Dari total hak pemasok {Rp(totHak)}, telah dibayarkan {Rp(totalPaid)} melalui Petty Cash (Konsinyasi) sehingga sisa yang belum diselesaikan sebesar {Rp(sisa)}."
+            Footnote = $"Kesimpulan: Dari total hak pemasok {Rp(totHak)}, telah dibayarkan {Rp(totalPaid)} melalui Buku Kas (Konsinyasi) sehingga sisa yang belum diselesaikan sebesar {Rp(sisa)}."
         };
         return new ReportDataset(rows, meta);
     }
@@ -3457,12 +3535,22 @@ public sealed class ReportService
         string? divisi = null,
         string? kelompok = null)
     {
+        var (cutoffDay, _) = GetPeriodConfig();
         var daily = await GetProfitLossReportAsync(from, to, divisi, kelompok);
         var groups = new SortedDictionary<string, (int Tx, int Ret, decimal Omzet, decimal Hpp, decimal Laba)>(StringComparer.Ordinal);
         foreach (var r in daily.Rows)
         {
             string tgl = r.TryGetValue("TGL_TRANS", out var t) ? Convert.ToString(t) ?? "" : "";
-            string monthKey = tgl.Length >= 7 ? tgl[..7] : "Lainnya";
+            string monthKey;
+            if (DateTime.TryParseExact(tgl, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dtExact) ||
+                DateTime.TryParse(tgl, CultureInfo.InvariantCulture, DateTimeStyles.None, out dtExact))
+            {
+                monthKey = FinancialPeriodHelper.ResolveClosingMonthKey(dtExact, cutoffDay);
+            }
+            else
+            {
+                monthKey = tgl.Length >= 7 ? tgl[..7] : "Lainnya";
+            }
             groups.TryGetValue(monthKey, out var cur);
             int tx = r.TryGetValue("JML_TRANSAKSI", out var txv) && txv is not null ? Convert.ToInt32(txv) : 0;
             int ret = r.TryGetValue("JML_RETUR", out var rtv) && rtv is not null ? Convert.ToInt32(rtv) : 0;
@@ -3478,7 +3566,7 @@ public sealed class ReportService
         {
             decimal margin = kv.Value.Omzet > 0 ? Math.Round(kv.Value.Laba / kv.Value.Omzet * 100m, 1) : 0m;
             string label = DateTime.TryParseExact(kv.Key + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var mdt)
-                ? mdt.ToString("MMM yyyy", IdCulture)
+                ? FinancialPeriodHelper.FormatClosingMonthLabel(mdt.Year, mdt.Month, cutoffDay)
                 : kv.Key;
             rows.Add(new Dictionary<string, object?>
             {
@@ -3495,12 +3583,13 @@ public sealed class ReportService
         }
 
         var dm = daily.Meta;
+        var cutoffNote = cutoffDay > 1 ? $"Cutoff Tgl {cutoffDay} • {dm.Subtitle}" : dm.Subtitle;
         var meta = new ReportSummaryMeta
         {
             Total = rows.Count,
             Displayed = rows.Count,
             ReportTitle = "Laba / Rugi Bulanan",
-            Subtitle = dm.Subtitle,
+            Subtitle = cutoffNote,
             Kpi1Title = dm.Kpi1Title,
             Kpi1Value = dm.Kpi1Value,
             Kpi1Sub = dm.Kpi1Sub,
@@ -3516,6 +3605,106 @@ public sealed class ReportService
             Kpi4Value = dm.Kpi4Value,
             Kpi4Sub = dm.Kpi4Sub,
             ChartTitle = "Tren Omzet & Laba Bulanan",
+            ChartSubtitle = dm.ChartSubtitle,
+            PrimarySeriesLabel = dm.PrimarySeriesLabel,
+            SecondarySeriesLabel = dm.SecondarySeriesLabel,
+            ShowLineSeries = dm.ShowLineSeries,
+            IsCurrencyChart = true,
+            ChartPoints = chartPoints,
+            BreakdownTitle = dm.BreakdownTitle,
+            Breakdowns = dm.Breakdowns,
+            CategoryPieTitle = dm.CategoryPieTitle,
+            CategoryPie = dm.CategoryPie,
+            Footnote = dm.Footnote
+        };
+        return new ReportDataset(rows, meta);
+    }
+
+    public async Task<ReportDataset> GetProfitLossYearlyReportAsync(
+        DateTime? from = null,
+        DateTime? to = null,
+        string? divisi = null,
+        string? kelompok = null)
+    {
+        var (cutoffDay, fiscalStartMonth) = GetPeriodConfig();
+        var effectiveFrom = from ?? new DateTime(2015, 1, 1);
+        var effectiveTo = to ?? DateTime.Today;
+        var daily = await GetProfitLossReportAsync(effectiveFrom, effectiveTo, divisi, kelompok);
+        var groups = new SortedDictionary<int, (int Tx, int Ret, decimal Omzet, decimal Hpp, decimal Laba)>();
+
+        foreach (var r in daily.Rows)
+        {
+            string tgl = r.TryGetValue("TGL_TRANS", out var t) ? Convert.ToString(t) ?? "" : "";
+            int fy;
+            if (DateTime.TryParseExact(tgl, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dtExact) ||
+                DateTime.TryParse(tgl, CultureInfo.InvariantCulture, DateTimeStyles.None, out dtExact))
+            {
+                fy = FinancialPeriodHelper.ResolveFiscalYear(dtExact, cutoffDay, fiscalStartMonth);
+            }
+            else if (tgl.Length >= 4 && int.TryParse(tgl[..4], out var parsedYear))
+            {
+                fy = parsedYear;
+            }
+            else
+            {
+                continue;
+            }
+
+            groups.TryGetValue(fy, out var cur);
+            int tx = r.TryGetValue("JML_TRANSAKSI", out var txv) && txv is not null ? Convert.ToInt32(txv) : 0;
+            int ret = r.TryGetValue("JML_RETUR", out var rtv) && rtv is not null ? Convert.ToInt32(rtv) : 0;
+            decimal omz = r.TryGetValue("OMZET_BERSIH", out var ov) && ov is not null ? Convert.ToDecimal(ov) : 0m;
+            decimal hpp = r.TryGetValue("TOTAL_HPP", out var hv) && hv is not null ? Convert.ToDecimal(hv) : 0m;
+            decimal laba = r.TryGetValue("LABA_KOTOR", out var lv) && lv is not null ? Convert.ToDecimal(lv) : (omz - hpp);
+            groups[fy] = (cur.Tx + tx, cur.Ret + ret, cur.Omzet + omz, cur.Hpp + hpp, cur.Laba + laba);
+        }
+
+        var rows = new List<Dictionary<string, object?>>();
+        var chartPoints = new List<ReportChartPointDto>();
+        foreach (var kv in groups)
+        {
+            decimal margin = kv.Value.Omzet > 0 ? Math.Round(kv.Value.Laba / kv.Value.Omzet * 100m, 1) : 0m;
+            string label = FinancialPeriodHelper.FormatFiscalYearLabel(kv.Key, fiscalStartMonth);
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["TGL_TRANS"] = label,
+                ["YEAR_KEY"] = kv.Key.ToString("D4"),
+                ["JML_TRANSAKSI"] = kv.Value.Tx,
+                ["JML_RETUR"] = kv.Value.Ret,
+                ["MARGIN_PERSEN"] = margin,
+                ["OMZET_BERSIH"] = kv.Value.Omzet,
+                ["TOTAL_HPP"] = kv.Value.Hpp,
+                ["LABA_KOTOR"] = kv.Value.Laba
+            });
+            chartPoints.Add(new ReportChartPointDto(label, kv.Value.Omzet, kv.Value.Laba));
+        }
+
+        var dm = daily.Meta;
+        var extraNote = (cutoffDay > 1 || fiscalStartMonth > 1)
+            ? $"Cutoff Tgl {cutoffDay} (Awal Tahun Buku: {new DateTime(2026, fiscalStartMonth, 1).ToString("MMM", IdCulture)}) • {dm.Subtitle}"
+            : dm.Subtitle;
+
+        var meta = new ReportSummaryMeta
+        {
+            Total = rows.Count,
+            Displayed = rows.Count,
+            ReportTitle = "Laba / Rugi Tahunan",
+            Subtitle = extraNote,
+            Kpi1Title = dm.Kpi1Title,
+            Kpi1Value = dm.Kpi1Value,
+            Kpi1Sub = dm.Kpi1Sub,
+            Kpi2Title = dm.Kpi2Title,
+            Kpi2Value = dm.Kpi2Value,
+            Kpi2Sub = dm.Kpi2Sub,
+            Kpi3Title = dm.Kpi3Title,
+            Kpi3Value = dm.Kpi3Value,
+            Kpi3Sub = dm.Kpi3Sub,
+            Kpi3Progress = dm.Kpi3Progress,
+            ShowKpi3Progress = dm.ShowKpi3Progress,
+            Kpi4Title = dm.Kpi4Title,
+            Kpi4Value = dm.Kpi4Value,
+            Kpi4Sub = dm.Kpi4Sub,
+            ChartTitle = "Tren Omzet & Laba Tahunan",
             ChartSubtitle = dm.ChartSubtitle,
             PrimarySeriesLabel = dm.PrimarySeriesLabel,
             SecondarySeriesLabel = dm.SecondarySeriesLabel,

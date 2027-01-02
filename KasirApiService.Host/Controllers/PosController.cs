@@ -33,10 +33,26 @@ public sealed class PosController : ControllerBase
     }
 
     [HttpGet("quote")]
-    public async Task<IActionResult> QuoteItem([FromQuery] string code, [FromQuery] decimal qty = 1, [FromQuery] string? customer = null, [FromQuery] string? unit = null)
+    public async Task<IActionResult> QuoteItem(
+        [FromQuery] string code,
+        [FromQuery] decimal qty = 1,
+        [FromQuery] string? customer = null,
+        [FromQuery] string? unit = null,
+        [FromServices] MasterCatalogService catalog = null!)
     {
         var quote = await _pricing.QuoteItemAsync(code, qty, customer, unit);
-        return quote is null ? NotFound(ApiResponse<object>.Fail("Barang tidak ditemukan.")) : Ok(ApiResponse<object>.Ok(quote));
+        if (quote is null)
+            return NotFound(ApiResponse<object>.Fail("Barang tidak ditemukan."));
+
+        if (catalog is not null)
+        {
+            var imgUrl = await catalog.GetItemImageUrlAsync(quote.KodeBarang);
+            if (!string.IsNullOrWhiteSpace(imgUrl))
+                quote.ImageUrl = imgUrl.Contains("size=", StringComparison.OrdinalIgnoreCase)
+                    ? imgUrl
+                    : $"{imgUrl}&size=thumb";
+        }
+        return Ok(ApiResponse<object>.Ok(quote));
     }
 
     [HttpGet("cart-promo")]
@@ -170,12 +186,37 @@ public sealed class PosController : ControllerBase
         var summary = await conn.QueryFirstAsync<dynamic>($"""
             SELECT
                 COALESCE(SUM(TOTAL_TRANS), 0) AS TOTAL_PENJUALAN,
-                COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) = 0 AND COALESCE(NILAI_VOUCHER, 0) = 0 AND COALESCE(NILAI_POIN, 0) = 0 AND COALESCE(STATUS_TERBAYAR, 1) = 1 THEN COALESCE(TOTAL_TRANS, 0) ELSE 0 END), 0) AS TOTAL_TUNAI,
-                SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) = 0 AND COALESCE(NILAI_VOUCHER, 0) = 0 AND COALESCE(NILAI_POIN, 0) = 0 AND COALESCE(STATUS_TERBAYAR, 1) = 1 THEN 1 ELSE 0 END) AS CNT_TUNAI,
-                COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 OR COALESCE(NILAI_VOUCHER, 0) > 0 OR COALESCE(NILAI_POIN, 0) > 0 THEN COALESCE(TOTAL_TRANS, 0) ELSE 0 END), 0) AS TOTAL_NON_TUNAI,
+                COALESCE(SUM(CASE
+                    WHEN COALESCE(STATUS_TERBAYAR, 1) = 1
+                     AND (COALESCE(TOTAL_TRANS, 0) - COALESCE(NILAI_KARTU, 0) - COALESCE(NILAI_VOUCHER, 0) - COALESCE(NILAI_POIN, 0)) > 0
+                    THEN (COALESCE(TOTAL_TRANS, 0) - COALESCE(NILAI_KARTU, 0) - COALESCE(NILAI_VOUCHER, 0) - COALESCE(NILAI_POIN, 0))
+                    ELSE 0
+                END), 0) AS TOTAL_TUNAI,
+                SUM(CASE
+                    WHEN COALESCE(STATUS_TERBAYAR, 1) = 1
+                     AND (COALESCE(TOTAL_TRANS, 0) - COALESCE(NILAI_KARTU, 0) - COALESCE(NILAI_VOUCHER, 0) - COALESCE(NILAI_POIN, 0)) > 0
+                    THEN 1 ELSE 0
+                END) AS CNT_TUNAI,
+                COALESCE(SUM(COALESCE(NILAI_KARTU, 0) + COALESCE(NILAI_VOUCHER, 0) + COALESCE(NILAI_POIN, 0)), 0) AS TOTAL_NON_TUNAI,
                 SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 OR COALESCE(NILAI_VOUCHER, 0) > 0 OR COALESCE(NILAI_POIN, 0) > 0 THEN 1 ELSE 0 END) AS CNT_NON_TUNAI,
                 COALESCE(SUM(CASE WHEN COALESCE(STATUS_TERBAYAR, 1) = 0 THEN COALESCE(TOTAL_TRANS, 0) ELSE 0 END), 0) AS TOTAL_KREDIT,
-                SUM(CASE WHEN COALESCE(STATUS_TERBAYAR, 1) = 0 THEN 1 ELSE 0 END) AS CNT_KREDIT
+                SUM(CASE WHEN COALESCE(STATUS_TERBAYAR, 1) = 0 THEN 1 ELSE 0 END) AS CNT_KREDIT,
+                COALESCE(SUM(COALESCE(NILAI_KARTU, 0)), 0) AS TOTAL_KARTU,
+                COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND (UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' OR UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'QRIS') THEN COALESCE(NILAI_KARTU, 0) ELSE 0 END), 0) AS TOTAL_QRIS,
+                SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND (UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' OR UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'QRIS') THEN 1 ELSE 0 END) AS CNT_QRIS,
+                COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' AND UPPER(TRIM(COALESCE(JNS_KARTU, ''))) <> 'QRIS' THEN COALESCE(NILAI_KARTU, 0) ELSE 0 END), 0) AS TOTAL_EDC,
+                SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' AND UPPER(TRIM(COALESCE(JNS_KARTU, ''))) <> 'QRIS' THEN 1 ELSE 0 END) AS CNT_EDC,
+                COALESCE(SUM(COALESCE(NILAI_VOUCHER, 0)), 0) AS TOTAL_VOUCHER,
+                COALESCE(SUM(COALESCE(NILAI_POIN, 0)), 0) AS TOTAL_POIN,
+                COALESCE(SUM(COALESCE(ADMIN_KARTU_NILAI, 0)), 0) AS TOTAL_ADMIN_KARTU,
+                COALESCE(SUM(CASE
+                    WHEN COALESCE(NILAI_KARTU, 0) > 0 THEN
+                        COALESCE(NILAI_KARTU, 0) * COALESCE(
+                            NULLIF((SELECT FIRST 1 COALESCE(b.BIAYA_ADMIN, 0) FROM BANK b WHERE UPPER(TRIM(b.KODE_BANK)) = UPPER(TRIM(TRANS_JUAL.KODE_BANK))), 0),
+                            COALESCE(ADMIN_KARTU_PERSEN, 0)
+                        ) / 100.0
+                    ELSE 0
+                END), 0) AS EST_MDR_KARTU
             FROM TRANS_JUAL
             WHERE {where}
             """, param);
@@ -207,6 +248,10 @@ public sealed class PosController : ControllerBase
                 COALESCE(NILAI_VOUCHER, 0) AS NILAI_VOUCHER,
                 COALESCE(NILAI_KARTU, 0) AS NILAI_KARTU,
                 COALESCE(NILAI_POIN, 0) AS NILAI_POIN,
+                COALESCE(ADMIN_KARTU_NILAI, 0) AS ADMIN_KARTU_NILAI,
+                COALESCE(ADMIN_KARTU_PERSEN, 0) AS ADMIN_KARTU_PERSEN,
+                TRIM(COALESCE(KODE_BANK, '')) AS KODE_BANK,
+                TRIM(COALESCE(JNS_KARTU, '')) AS JNS_KARTU,
                 CASE
                     WHEN COALESCE(STATUS_TERBAYAR, 1) = 1 THEN 0
                     WHEN COALESCE(TOTAL_KREDIT, 0) > 0 THEN COALESCE(TOTAL_KREDIT, 0)
@@ -219,6 +264,9 @@ public sealed class PosController : ControllerBase
             WHERE {where}
             ORDER BY {orderBy}
             """, param);
+        decimal totalKartu = Convert.ToDecimal(summary.TOTAL_KARTU);
+        decimal totalAdminKartu = Convert.ToDecimal(summary.TOTAL_ADMIN_KARTU);
+        decimal estMdrKartu = Math.Round(Convert.ToDecimal(summary.EST_MDR_KARTU), 0, MidpointRounding.AwayFromZero);
         return Ok(ApiResponse<object>.Ok(rows, new
         {
             Total = total,
@@ -232,7 +280,18 @@ public sealed class PosController : ControllerBase
             TotalNonTunai = Convert.ToDecimal(summary.TOTAL_NON_TUNAI),
             CountNonTunai = Convert.ToInt32(summary.CNT_NON_TUNAI),
             TotalKredit = Convert.ToDecimal(summary.TOTAL_KREDIT),
-            CountKredit = Convert.ToInt32(summary.CNT_KREDIT)
+            CountKredit = Convert.ToInt32(summary.CNT_KREDIT),
+            TotalKartu = totalKartu,
+            TotalQris = Convert.ToDecimal(summary.TOTAL_QRIS),
+            CountQris = Convert.ToInt32(summary.CNT_QRIS),
+            TotalEdc = Convert.ToDecimal(summary.TOTAL_EDC),
+            CountEdc = Convert.ToInt32(summary.CNT_EDC),
+            TotalVoucher = Convert.ToDecimal(summary.TOTAL_VOUCHER),
+            TotalPoin = Convert.ToDecimal(summary.TOTAL_POIN),
+            TotalAdminKartu = totalAdminKartu,
+            TotalPokokKartu = Math.Max(0m, totalKartu - totalAdminKartu),
+            EstMdrKartu = estMdrKartu,
+            EstMasukBank = Math.Max(0m, totalKartu - estMdrKartu)
         }));
     }
 
@@ -636,6 +695,15 @@ public sealed class PosController : ControllerBase
         if (ppnNom > 0m && header is IDictionary<string, object> hDict)
             hDict["BIAYA_LAIN"] = pureBiaya;
 
+        string? kdBank = header.KODE_BANK is null or DBNull ? null : Convert.ToString(header.KODE_BANK)?.Trim();
+        string? namaBank = null;
+        if (!string.IsNullOrWhiteSpace(kdBank))
+        {
+            namaBank = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(NAMA_BANK) FROM BANK WHERE UPPER(TRIM(KODE_BANK)) = UPPER(@Kb)",
+                new { Kb = kdBank });
+        }
+
         return Ok(ApiResponse<object>.Ok(new
         {
             Store = seting,
@@ -649,7 +717,8 @@ public sealed class PosController : ControllerBase
             PromoVoucher = promoVoucher,
             PpnPersen = ppnPct,
             PpnNominal = ppnNom,
-            PembulatanNominal = roundNom
+            PembulatanNominal = roundNom,
+            NamaBank = namaBank
         }));
     }
 
@@ -1300,7 +1369,8 @@ public sealed class PosController : ControllerBase
         [FromQuery] int limit = 40,
         [FromQuery] int days = 30,
         [FromQuery] string? konsinyasi = null,
-        [FromQuery] string? pemasok = null)
+        [FromQuery] string? pemasok = null,
+        [FromServices] MasterCatalogService? catalog = null)
     {
         limit = Math.Clamp(limit, 1, 100);
         days = Math.Clamp(days, 1, 365);
@@ -1344,6 +1414,7 @@ public sealed class PosController : ControllerBase
         {
             string kb = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
             if (string.IsNullOrEmpty(kb) || !seen.Add(kb)) continue;
+            var imgUrl = catalog is not null ? await catalog.GetItemImageUrlAsync(kb) : null;
             result.Add(new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
                 ["KODE_BARANG"] = kb,
@@ -1355,7 +1426,7 @@ public sealed class PosController : ControllerBase
                 ["KONSINYASI"] = Convert.ToInt32(r.KONSINYASI ?? 0),
                 ["PEMASOK"] = Convert.ToString(r.PEMASOK)?.Trim() ?? string.Empty,
                 ["QTY_TERJUAL"] = Convert.ToDecimal(r.QTY_TERJUAL ?? 0m),
-                ["GAMBAR"] = $"/api/master/items/{Uri.EscapeDataString(kb)}/image"
+                ["GAMBAR"] = imgUrl
             });
         }
 
@@ -1382,6 +1453,7 @@ public sealed class PosController : ControllerBase
                 if (result.Count >= limit) break;
                 string kb = Convert.ToString(r.KODE_BARANG)?.Trim() ?? string.Empty;
                 if (string.IsNullOrEmpty(kb) || !seen.Add(kb)) continue;
+                var imgUrl = catalog is not null ? await catalog.GetItemImageUrlAsync(kb) : null;
                 result.Add(new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["KODE_BARANG"] = kb,
@@ -1393,7 +1465,7 @@ public sealed class PosController : ControllerBase
                     ["KONSINYASI"] = Convert.ToInt32(r.KONSINYASI ?? 0),
                     ["PEMASOK"] = Convert.ToString(r.PEMASOK)?.Trim() ?? string.Empty,
                     ["QTY_TERJUAL"] = 0m,
-                    ["GAMBAR"] = $"/api/master/items/{Uri.EscapeDataString(kb)}/image"
+                    ["GAMBAR"] = imgUrl
                 });
             }
         }
@@ -1720,7 +1792,17 @@ public sealed class PosController : ControllerBase
         var (ppnPct, ppnNom, roundNom, pureBiaya) = await LoadSaleTaxMetaAsync(conn, no);
         if (ppnNom > 0m)
             biayaLain = pureBiaya;
-        decimal biayaAdmin = Dec(header.BIAYA_ADMIN) + Dec(header.ADMIN_KARTU_NILAI);
+        decimal biayaAdminKredit = Dec(header.BIAYA_ADMIN);
+        decimal adminKartuNilai = Dec(header.ADMIN_KARTU_NILAI);
+        decimal adminKartuPersen = Dec(header.ADMIN_KARTU_PERSEN);
+        string? kdBankPdf = header.KODE_BANK is null or DBNull ? null : Convert.ToString(header.KODE_BANK)?.Trim();
+        string? namaBankPdf = null;
+        if (!string.IsNullOrWhiteSpace(kdBankPdf))
+        {
+            namaBankPdf = await conn.ExecuteScalarAsync<string?>(
+                "SELECT FIRST 1 TRIM(NAMA_BANK) FROM BANK WHERE UPPER(TRIM(KODE_BANK)) = UPPER(@Kb)",
+                new { Kb = kdBankPdf }) ?? kdBankPdf;
+        }
         decimal vch = Dec(header.NILAI_VOUCHER);
         decimal poin = Dec(header.NILAI_POIN);
         decimal kartu = Dec(header.NILAI_KARTU);
@@ -1729,7 +1811,7 @@ public sealed class PosController : ControllerBase
         if (dibayar == 0m) dibayar = Dec(header.JML_BAYAR);
         decimal subtotal = details.Sum(x => x.Subtotal);
         decimal diskonNominal = diskonPersen > 0m ? Math.Round(subtotal * (diskonPersen / 100m), 2) : 0m;
-        if (subtotal == 0m) subtotal = total + potongan - biayaLain - ppnNom - biayaAdmin;
+        if (subtotal == 0m) subtotal = total + potongan - biayaLain - ppnNom - biayaAdminKredit - adminKartuNilai;
         decimal kembalian = Math.Max(0m, (dibayar + vch + poin + kartu) - total);
 
         string jamText = header.JAM_TRANS switch
@@ -1750,12 +1832,13 @@ public sealed class PosController : ControllerBase
             custAddr,
             Convert.ToString(header.CARA_BAYAR)?.Trim() ?? "Tunai",
             details,
-            subtotal, diskonNominal, potongan, biayaLain, biayaAdmin, total,
+            subtotal, diskonNominal, potongan, biayaLain, biayaAdminKredit, total,
             dibayar, vch, poin, kartu,
             Convert.ToString(header.JNS_KARTU)?.Trim() ?? "",
             kredit, kembalian,
             paper,
-            ppnPct, ppnNom, roundNom);
+            ppnPct, ppnNom, roundNom,
+            adminKartuNilai, adminKartuPersen, namaBankPdf);
 
         QuestPDF.Settings.License = LicenseType.Community;
         var bytes = new SalesInvoicePdfDocument(model).GeneratePdf();

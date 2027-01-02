@@ -17,12 +17,16 @@ public sealed class MasterController : ControllerBase
 {
     private readonly IFirebirdDbFactory _db;
     private readonly MasterCatalogService _catalog;
+    private readonly ProductImageService _productImages;
 
-    public MasterController(IFirebirdDbFactory db, MasterCatalogService catalog)
+    public MasterController(IFirebirdDbFactory db, MasterCatalogService catalog, ProductImageService productImages)
     {
         _db = db;
         _catalog = catalog;
+        _productImages = productImages;
     }
+
+    public sealed record ImageFromUrlRequest(string ImageUrl, string? Barcode = null);
 
     private sealed class BarcodeConflictException(string message) : Exception(message);
 
@@ -453,11 +457,26 @@ public sealed class MasterController : ControllerBase
         if (raw is null) return NotFound(ApiResponse<object>.Fail("Barang tidak ditemukan."));
         var dict = new Dictionary<string, object?>((IDictionary<string, object?>)raw, StringComparer.OrdinalIgnoreCase);
         string kb = Convert.ToString(dict.GetValueOrDefault("KODE_BARANG"))?.Trim() ?? kode.Trim();
+        string bc = Convert.ToString(dict.GetValueOrDefault("BARCODE"))?.Trim() ?? string.Empty;
+        string bc2 = Convert.ToString(dict.GetValueOrDefault("BARCODE2"))?.Trim() ?? string.Empty;
         // Hindari serialisasi BLOB binary mentah ke JSON string (ItemDto.Gambar bertipe string?)
         bool hasGambar = dict.TryGetValue("GAMBAR", out var gbrVal) && gbrVal is not null && gbrVal is not DBNull
             && (gbrVal is not byte[] b || b.Length > 0)
             && (gbrVal is not string s || !string.IsNullOrWhiteSpace(s));
-        dict["GAMBAR"] = hasGambar ? $"/api/master/items/{Uri.EscapeDataString(kb)}/image" : null;
+        bool hasCustom = _productImages.HasCustomImage(kb);
+        bool hasBarcode = ProductImageService.IsCandidateFactoryBarcode(bc, kb)
+            || ProductImageService.IsCandidateFactoryBarcode(bc2, kb);
+        if (hasCustom || hasGambar || hasBarcode)
+        {
+            long ver = hasCustom ? _productImages.GetCustomImageVersion(kb) : 0;
+            dict["GAMBAR"] = ver > 0
+                ? $"/api/master/items/{Uri.EscapeDataString(kb)}/image?fallback=none&v={ver}"
+                : $"/api/master/items/{Uri.EscapeDataString(kb)}/image?fallback=none";
+        }
+        else
+        {
+            dict["GAMBAR"] = null;
+        }
 
         var konversi = await conn.QueryAsync("""
             SELECT TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(KODE_SATUAN) AS KODE_SATUAN,
@@ -912,13 +931,20 @@ public sealed class MasterController : ControllerBase
     [RequireMenu("MN0066")]
     public async Task<IActionResult> DeleteItemImage(string kode)
     {
+        string cleanKode = kode.Trim();
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
+        var barcode = await conn.ExecuteScalarAsync<string?>(
+            "SELECT FIRST 1 TRIM(BARCODE) FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+            new { K = cleanKode });
+
+        bool fileDeleted = _productImages.DeleteCustomImage(cleanKode, barcode);
         await conn.ExecuteAsync(
             "UPDATE BARANG SET GAMBAR = NULL, TGLUPDATE = CURRENT_DATE, JAMUPDATE = CURRENT_TIME WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
-            new { K = kode.Trim() });
+            new { K = cleanKode });
         _catalog.Invalidate();
-        return Ok(ApiResponse<object>.Ok(new { KodeBarang = kode.Trim(), Deleted = true }));
+        bool fallbackAvailable = ProductImageService.IsCandidateFactoryBarcode(barcode, cleanKode);
+        return Ok(ApiResponse<object>.Ok(new { KodeBarang = cleanKode, Deleted = true, CustomFileDeleted = fileDeleted, FallbackAvailable = fallbackAvailable }));
     }
 
     private static (string Where, object Param) BuildItemFilter(
@@ -1132,7 +1158,7 @@ public sealed class MasterController : ControllerBase
 
     [HttpPost("items/{kode}/image")]
     [RequireMenu("MN0066")]
-    public async Task<IActionResult> UploadItemImage(string kode, IFormFile file)
+    public async Task<IActionResult> UploadItemImage(string kode, IFormFile file, CancellationToken ct)
     {
         if (file is null || file.Length == 0)
             return BadRequest(ApiResponse<object>.Fail("File gambar kosong."));
@@ -1141,7 +1167,7 @@ public sealed class MasterController : ControllerBase
 
         string cleanKode = kode.Trim();
         await using var ms = new MemoryStream();
-        await file.CopyToAsync(ms);
+        await file.CopyToAsync(ms, ct);
         var bytes = ms.ToArray();
 
         string? contentType = DetectImageContentType(bytes);
@@ -1149,47 +1175,383 @@ public sealed class MasterController : ControllerBase
             return BadRequest(ApiResponse<object>.Fail("Format gambar tidak didukung (gunakan JPG, PNG, GIF, BMP, atau WEBP)."));
 
         await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        int updated = await conn.ExecuteAsync(
-            "UPDATE BARANG SET GAMBAR = @Img WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
-            new { Img = bytes, K = cleanKode });
-        if (updated == 0)
+        await conn.OpenAsync(ct);
+        var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(COALESCE(BARCODE, '')) AS BARCODE FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+            new { K = cleanKode });
+        if (row is null)
             return NotFound(ApiResponse<object>.Fail("Barang tidak ditemukan."));
 
+        string barcode = (string?)row.BARCODE ?? string.Empty;
+        ResolvedProductImage saved;
+        try
+        {
+            saved = await _productImages.SaveCustomImageAsync(cleanKode, barcode, bytes, ct);
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(ApiResponse<object>.Fail($"Gagal memproses gambar: {ex.Message}"));
+        }
+
         _catalog.Invalidate();
+        long ver = _productImages.GetCustomImageVersion(cleanKode);
         return Ok(ApiResponse<object>.Ok(new
         {
             KodeBarang = cleanKode,
-            Bytes = bytes.Length,
-            ContentType = contentType,
-            ImageUrl = $"/api/master/items/{Uri.EscapeDataString(cleanKode)}/image"
+            Bytes = saved.Bytes.Length,
+            ContentType = saved.ContentType,
+            Source = saved.Source,
+            ImageUrl = $"/api/master/items/{Uri.EscapeDataString(cleanKode)}/image?fallback=none&v={ver}"
         }));
+    }
+
+    [HttpPost("items/{kode}/image-from-url")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> UploadItemImageFromUrl(string kode, [FromBody] ImageFromUrlRequest body, CancellationToken ct)
+    {
+        if (body is null || string.IsNullOrWhiteSpace(body.ImageUrl))
+            return BadRequest(ApiResponse<object>.Fail("URL gambar wajib diisi."));
+
+        string cleanKode = kode.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct);
+        var row = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 TRIM(KODE_BARANG) AS KODE_BARANG, TRIM(COALESCE(BARCODE, '')) AS BARCODE FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+            new { K = cleanKode });
+        if (row is null)
+            return NotFound(ApiResponse<object>.Fail("Barang tidak ditemukan."));
+
+        string barcode = !string.IsNullOrWhiteSpace(body.Barcode)
+            ? body.Barcode.Trim()
+            : ((string?)row.BARCODE ?? string.Empty);
+
+        try
+        {
+            var saved = await _productImages.DownloadAndSaveCustomImageFromUrlAsync(cleanKode, barcode, body.ImageUrl, ct);
+            _catalog.Invalidate();
+            long ver = _productImages.GetCustomImageVersion(cleanKode);
+            return Ok(ApiResponse<object>.Ok(new
+            {
+                KodeBarang = cleanKode,
+                Bytes = saved.Bytes.Length,
+                ContentType = saved.ContentType,
+                Source = saved.Source,
+                ImageUrl = $"/api/master/items/{Uri.EscapeDataString(cleanKode)}/image?fallback=none&v={ver}"
+            }));
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(ApiResponse<object>.Fail($"Gagal menyimpan gambar dari URL: {ex.Message}"));
+        }
+    }
+
+    [HttpGet("items/barcode-lookup/{barcode}")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> LookupBarcodeCatalog(string barcode, [FromQuery] string? kodeBarang = null, CancellationToken ct = default)
+    {
+        var result = await _productImages.LookupProductByBarcodeAsync(barcode, kodeBarang, ct);
+        return Ok(ApiResponse<BarcodeCatalogLookupResult>.Ok(result));
+    }
+
+    [HttpGet("items/image-search")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> SearchProductImages(
+        [FromQuery] string? barcode = null,
+        [FromQuery] string? name = null,
+        [FromQuery] string provider = "catalog",
+        CancellationToken ct = default)
+    {
+        var result = await _productImages.SearchImagesAsync(barcode, name, provider, ct);
+        return Ok(ApiResponse<ProductImageSearchResult>.Ok(result));
+    }
+
+    [HttpGet("items/image-by-barcode/{barcode}")]
+    [AllowAnonymous]
+    public async Task<IActionResult> GetItemImageByBarcode(string barcode, [FromQuery] string? size = null, CancellationToken ct = default)
+    {
+        var resolved = await _productImages.GetOrFetchCachedBarcodeImageAsync(barcode, ct);
+        if (resolved is null)
+            return NotFound();
+
+        if (string.Equals(size, "thumb", StringComparison.OrdinalIgnoreCase))
+            resolved = await _productImages.GetThumbnailVariantAsync(resolved, $"bc_{barcode}", ct);
+
+        Response.Headers.ETag = resolved.ETag;
+        Response.Headers.CacheControl = "public, max-age=86400";
+        Response.Headers["X-Image-Source"] = resolved.Source;
+        if (Request.Headers.IfNoneMatch.Any(v => string.Equals(v?.Trim(), resolved.ETag, StringComparison.Ordinal)))
+            return StatusCode(StatusCodes.Status304NotModified);
+        return File(resolved.Bytes, resolved.ContentType);
+    }
+
+    [HttpGet("items/cse-embed")]
+    [AllowAnonymous]
+    public IActionResult GetGoogleCseEmbedPage([FromQuery] string? q, [FromQuery] string? fallback = null)
+    {
+        var rawCx = _productImages.GetEffectiveConfig().GoogleCseCx;
+        var cx = !string.IsNullOrWhiteSpace(rawCx) && rawCx.All(c => char.IsLetterOrDigit(c) || c is '-' or '_')
+            ? rawCx.Trim()
+            : KasirApiService.Core.Config.ProductImageDefaultConstants.DefaultGoogleCseCx;
+
+        var primaryQuery = (q ?? string.Empty).Trim();
+        var fallbackQuery = ProductImageService.CleanProductSearchName(fallback);
+        if (!string.IsNullOrEmpty(primaryQuery) && !ProductImageService.IsAllAsciiDigits(primaryQuery))
+            primaryQuery = ProductImageService.CleanProductSearchName(primaryQuery);
+        if (string.IsNullOrEmpty(primaryQuery))
+        {
+            primaryQuery = fallbackQuery;
+            fallbackQuery = string.Empty;
+        }
+
+        var primaryJson = System.Text.Json.JsonSerializer.Serialize(primaryQuery);
+        var fallbackJson = System.Text.Json.JsonSerializer.Serialize(fallbackQuery);
+        var cxEscaped = Uri.EscapeDataString(cx);
+
+        var html = $$"""
+            <!DOCTYPE html>
+            <html lang="id">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+              <link rel="icon" href="data:," />
+              <title>Google CSE Image Picker</title>
+              <style>
+                html, body { margin: 0; padding: 4px; background: #181818; color: #eee; font-family: system-ui, sans-serif; font-size: 12px; }
+                #cse-host { min-height: 120px; }
+              </style>
+              <script>
+                (function () {
+                  var primaryQuery = {{primaryJson}};
+                  var fallbackQuery = {{fallbackJson}};
+                  var currentQuery = primaryQuery;
+                  var didFallback = false;
+                  var gotResultsForCurrent = false;
+                  var finished = false;
+                  var observer = null;
+
+                  function sendPayload(payload) {
+                    if (finished) return;
+                    finished = true;
+                    try { if (observer) observer.disconnect(); } catch (e) {}
+                    var json = JSON.stringify(payload);
+                    try {
+                      if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+                        window.chrome.webview.postMessage(json);
+                      }
+                    } catch (e) {}
+                    try {
+                      if (window.AndroidCseBridge && window.AndroidCseBridge.onResults) {
+                        window.AndroidCseBridge.onResults(json);
+                      }
+                    } catch (e) {}
+                  }
+
+                  function triggerFallbackOrFinish(qLabel) {
+                    if (finished) return;
+                    var effectiveQ = String(qLabel || currentQuery || '').trim();
+                    if (!didFallback && fallbackQuery && fallbackQuery.toLowerCase() !== effectiveQ.toLowerCase()) {
+                      didFallback = true;
+                      gotResultsForCurrent = false;
+                      currentQuery = fallbackQuery;
+                      try {
+                        var el = google.search.cse.element.getElement('imgpicker');
+                        if (el) {
+                          el.execute(fallbackQuery);
+                          return true;
+                        }
+                      } catch (e) {}
+                    }
+                    sendPayload({
+                      type: 'cse-results',
+                      query: effectiveQ,
+                      fallbackUsed: didFallback,
+                      items: []
+                    });
+                    return true;
+                  }
+
+                  setTimeout(function () {
+                    if (!finished) {
+                      sendPayload({ type: 'cse-error', message: 'Waktu pencarian Google CSE habis (12 detik). Coba ubah kata kunci atau gunakan Katalog Global.' });
+                    }
+                  }, 12000);
+
+                  function handleReady(gname, query, promos, results, div) {
+                    try {
+                      var mapped = [];
+                      if (Array.isArray(results)) {
+                        for (var i = 0; i < results.length && mapped.length < 3; i++) {
+                          var r = results[i] || {};
+                          var src = r.url || r.unescapedUrl || '';
+                          var thumbObj = r.thumbnailImage || r.image || {};
+                          var thumb = r.tbLargeUrl || r.tbMedUrl || r.tbUrl || thumbObj.url || thumbObj.thumbnailLink || src;
+                          if (!src) continue;
+                          mapped.push({
+                            title: String(r.titleNoFormatting || r.title || query || 'Produk').replace(/<[^>]+>/g, '').trim(),
+                            thumbnailUrl: thumb,
+                            sourceUrl: src,
+                            provider: 'google',
+                            width: Number(r.width || thumbObj.width || 0) || null,
+                            height: Number(r.height || thumbObj.height || 0) || null
+                          });
+                        }
+                      }
+
+                      if (mapped.length === 0) {
+                        return triggerFallbackOrFinish(query);
+                      }
+
+                      gotResultsForCurrent = true;
+                      sendPayload({
+                        type: 'cse-results',
+                        query: query || currentQuery,
+                        fallbackUsed: didFallback,
+                        items: mapped
+                      });
+                    } catch (err) {
+                      sendPayload({ type: 'cse-error', message: 'Gagal memproses hasil Google CSE: ' + (err && err.message ? err.message : String(err)) });
+                    }
+                    return true;
+                  }
+
+                  function handleRendered(gname, query, promoElts, resultElts) {
+                    if (finished || gotResultsForCurrent) return;
+                    if (!resultElts || resultElts.length === 0) {
+                      triggerFallbackOrFinish(query);
+                    }
+                  }
+
+                  function watchNoResults() {
+                    var host = document.getElementById('cse-host');
+                    if (!host || !window.MutationObserver) return;
+                    observer = new MutationObserver(function () {
+                      if (finished || gotResultsForCurrent) return;
+                      if (host.querySelector('.gs-no-results-result')) {
+                        triggerFallbackOrFinish(currentQuery);
+                      }
+                    });
+                    observer.observe(host, { childList: true, subtree: true });
+                  }
+
+                  function renderAndRun() {
+                    try {
+                      if (!primaryQuery) {
+                        sendPayload({ type: 'cse-results', query: '', fallbackUsed: false, items: [] });
+                        return;
+                      }
+                      watchNoResults();
+                      google.search.cse.element.render({
+                        div: 'cse-host',
+                        tag: 'searchresults-only',
+                        gname: 'imgpicker',
+                        attributes: {
+                          disableWebSearch: true,
+                          defaultToImageSearch: true
+                        }
+                      });
+                      var el = google.search.cse.element.getElement('imgpicker');
+                      if (el) el.execute(primaryQuery);
+                      else sendPayload({ type: 'cse-error', message: 'Elemen Google CSE gagal diinisialisasi.' });
+                    } catch (err) {
+                      sendPayload({ type: 'cse-error', message: 'Inisialisasi Google CSE gagal: ' + (err && err.message ? err.message : String(err)) });
+                    }
+                  }
+
+                  function initCse() {
+                    if (document.readyState !== 'complete' && window.google && google.setOnLoadCallback) {
+                      google.setOnLoadCallback(renderAndRun, true);
+                    } else {
+                      renderAndRun();
+                    }
+                  }
+
+                  window.__gcse = {
+                    parsetags: 'explicit',
+                    initializationCallback: initCse,
+                    searchCallbacks: {
+                      image: {
+                        ready: handleReady,
+                        rendered: handleRendered
+                      }
+                    }
+                  };
+                })();
+              </script>
+              <script async src="https://cse.google.com/cse.js?cx={{cxEscaped}}"></script>
+            </head>
+            <body>
+              <div id="cse-host"></div>
+            </body>
+            </html>
+            """;
+
+        return Content(html, "text/html; charset=utf-8");
+    }
+
+    [HttpGet("items/proxy-preview")]
+    [AllowAnonymous]
+    public async Task<IActionResult> ProxyExternalProductImage([FromQuery] string path, CancellationToken ct = default)
+    {
+        var proxied = await _productImages.DownloadExternalProxyImageAsync(path, ct);
+        if (proxied is null)
+            return NotFound();
+        Response.Headers.CacheControl = "public, max-age=3600";
+        return File(proxied.Value.Bytes, proxied.Value.ContentType);
     }
 
     [HttpGet("items/{kode}/image")]
     [AllowAnonymous]
-    public async Task<IActionResult> GetItemImage(string kode)
+    public async Task<IActionResult> GetItemImage(
+        string kode,
+        [FromQuery] string? fallback = null,
+        [FromQuery] string? size = null,
+        CancellationToken ct = default)
     {
         string cleanKode = kode.Trim();
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
+        bool wantsThumb = string.Equals(size, "thumb", StringComparison.OrdinalIgnoreCase);
+        bool isVersioned = Request.Query.ContainsKey("v");
+        string cacheHeader = isVersioned ? "public, max-age=604800" : "public, max-age=86400";
 
-        // Baca BARANG.GAMBAR sebagai BLOB binary mentah (tanpa TRIM agar tidak merusak data gambar)
-        var blob = await conn.ExecuteScalarAsync<byte[]?>(
-            "SELECT FIRST 1 GAMBAR FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
+        // 1. Prioritas tertinggi: foto custom di disk (_image/products/{kode}.jpg)
+        var custom = _productImages.TryGetCustomImage(cleanKode);
+        if (custom is not null)
+        {
+            if (wantsThumb)
+                custom = await _productImages.GetThumbnailVariantAsync(custom, cleanKode, ct);
+            Response.Headers.ETag = custom.ETag;
+            Response.Headers.CacheControl = cacheHeader;
+            Response.Headers["X-Image-Source"] = custom.Source;
+            if (Request.Headers.IfNoneMatch.Any(v => string.Equals(v?.Trim(), custom.ETag, StringComparison.Ordinal)))
+                return StatusCode(StatusCodes.Status304NotModified);
+            return File(custom.Bytes, custom.ContentType);
+        }
+
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync(ct);
+
+        // 2. Fallback BLOB BARANG.GAMBAR lama (read-only backward compatibility)
+        var meta = await conn.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT FIRST 1 GAMBAR, TRIM(COALESCE(BARCODE, '')) AS BARCODE, TRIM(COALESCE(BARCODE2, '')) AS BARCODE2 FROM BARANG WHERE UPPER(TRIM(KODE_BARANG)) = UPPER(@K)",
             new { K = cleanKode });
+
+        byte[]? blob = meta?.GAMBAR as byte[];
+        string barcode = (string?)meta?.BARCODE ?? string.Empty;
+        string barcode2 = (string?)meta?.BARCODE2 ?? string.Empty;
 
         if (blob is { Length: > 0 })
         {
             var detected = DetectImageContentType(blob);
             if (detected is not null)
             {
-                string etag = ComputeETag(blob);
-                Response.Headers.ETag = etag;
-                Response.Headers.CacheControl = "public, max-age=60";
-                if (Request.Headers.IfNoneMatch.Any(v => string.Equals(v?.Trim(), etag, StringComparison.Ordinal)))
+                var blobImg = new ResolvedProductImage(blob, detected, "blob", ComputeETag(blob));
+                if (wantsThumb)
+                    blobImg = await _productImages.GetThumbnailVariantAsync(blobImg, cleanKode, ct);
+                Response.Headers.ETag = blobImg.ETag;
+                Response.Headers.CacheControl = cacheHeader;
+                Response.Headers["X-Image-Source"] = blobImg.Source;
+                if (Request.Headers.IfNoneMatch.Any(v => string.Equals(v?.Trim(), blobImg.ETag, StringComparison.Ordinal)))
                     return StatusCode(StatusCodes.Status304NotModified);
-                return File(blob, detected);
+                return File(blobImg.Bytes, blobImg.ContentType);
             }
 
             // Kompatibilitas mundur jika baris lama berisi teks nama file
@@ -1206,7 +1568,35 @@ public sealed class MasterController : ControllerBase
             }
         }
 
-        // Fallback file di folder _image berdasarkan kode barang
+        // 3. Fallback pos-product-api: prioritaskan BARCODE2 (EAN/UPC pabrik) sebelum BARCODE/KODE_BARANG (skip PLU internal 10 digit)
+        var seenBc = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawBc in new[] { barcode2, barcode, cleanKode })
+        {
+            var candidateBc = (rawBc ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(candidateBc) || !seenBc.Add(candidateBc))
+                continue;
+
+            bool isValidCandidate = string.Equals(candidateBc, cleanKode, StringComparison.OrdinalIgnoreCase)
+                ? ProductImageService.IsStandardRetailBarcode(cleanKode)
+                : ProductImageService.IsCandidateFactoryBarcode(candidateBc, cleanKode);
+            if (!isValidCandidate)
+                continue;
+
+            var fetched = await _productImages.GetOrFetchCachedBarcodeImageAsync(candidateBc, ct);
+            if (fetched is not null)
+            {
+                if (wantsThumb)
+                    fetched = await _productImages.GetThumbnailVariantAsync(fetched, candidateBc, ct);
+                Response.Headers.ETag = fetched.ETag;
+                Response.Headers.CacheControl = cacheHeader;
+                Response.Headers["X-Image-Source"] = fetched.Source;
+                if (Request.Headers.IfNoneMatch.Any(v => string.Equals(v?.Trim(), fetched.ETag, StringComparison.Ordinal)))
+                    return StatusCode(StatusCodes.Status304NotModified);
+                return File(fetched.Bytes, fetched.ContentType);
+            }
+        }
+
+        // 4. Fallback file di folder _image berdasarkan kode barang
         foreach (var ext in new[] { ".jpg", ".jpeg", ".png", ".webp", ".bmp" })
         {
             var byCode = FindImageFile($"{cleanKode}{ext}");
@@ -1214,9 +1604,12 @@ public sealed class MasterController : ControllerBase
                 return PhysicalFile(byCode, GetContentTypeByExtension(byCode));
         }
 
-        var noPic = FindImageFile("NoPic.JPG") ?? FindImageFile("NoPic.jpg") ?? FindImageFile("nopic.png");
-        if (noPic is not null)
-            return PhysicalFile(noPic, GetContentTypeByExtension(noPic));
+        if (string.Equals(fallback, "nopic", StringComparison.OrdinalIgnoreCase))
+        {
+            var noPic = FindImageFile("NoPic.JPG") ?? FindImageFile("NoPic.jpg") ?? FindImageFile("nopic.png");
+            if (noPic is not null)
+                return PhysicalFile(noPic, GetContentTypeByExtension(noPic));
+        }
 
         return NotFound();
     }
@@ -2580,10 +2973,60 @@ public sealed class MasterController : ControllerBase
         return Ok(ApiResponse<BulkOperationResult>.Ok(new BulkOperationResult(Affected: affected)));
     }
 
+    // ==================== HELPER JSON BODY REFERENSI (terima string / angka / bool) ====================
+    private static string GetBodyStr(Dictionary<string, System.Text.Json.JsonElement> body, string key, int maxLen = 0)
+    {
+        foreach (var kv in body)
+        {
+            if (!kv.Key.Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
+            var s = kv.Value.ValueKind switch
+            {
+                System.Text.Json.JsonValueKind.Null or System.Text.Json.JsonValueKind.Undefined => string.Empty,
+                System.Text.Json.JsonValueKind.String => kv.Value.GetString()?.Trim() ?? string.Empty,
+                _ => kv.Value.ToString().Trim()
+            };
+            if (maxLen > 0 && s.Length > maxLen)
+                s = s[..maxLen];
+            return s;
+        }
+        return string.Empty;
+    }
+
+    private static decimal GetBodyDec(Dictionary<string, System.Text.Json.JsonElement> body, string key, decimal fallback = 0m)
+    {
+        foreach (var kv in body)
+        {
+            if (!kv.Key.Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
+            if (kv.Value.ValueKind == System.Text.Json.JsonValueKind.Number && kv.Value.TryGetDecimal(out var d))
+                return d;
+            var s = kv.Value.ValueKind == System.Text.Json.JsonValueKind.String ? kv.Value.GetString()?.Trim() : kv.Value.ToString().Trim();
+            if (!string.IsNullOrWhiteSpace(s) && decimal.TryParse(s.Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var ds))
+                return ds;
+            return fallback;
+        }
+        return fallback;
+    }
+
+    private static int GetBodyInt(Dictionary<string, System.Text.Json.JsonElement> body, string key, int fallback = 0)
+    {
+        foreach (var kv in body)
+        {
+            if (!kv.Key.Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
+            if (kv.Value.ValueKind == System.Text.Json.JsonValueKind.True) return 1;
+            if (kv.Value.ValueKind == System.Text.Json.JsonValueKind.False) return 0;
+            if (kv.Value.ValueKind == System.Text.Json.JsonValueKind.Number && kv.Value.TryGetInt32(out var iv)) return iv;
+            var s = kv.Value.ValueKind == System.Text.Json.JsonValueKind.String ? kv.Value.GetString()?.Trim() : kv.Value.ToString().Trim();
+            if (int.TryParse(s, out var si)) return si;
+            if (bool.TryParse(s, out var sb)) return sb ? 1 : 0;
+            return fallback;
+        }
+        return fallback;
+    }
+
     // ==================== SERVICE (MN0070) ====================
     [HttpGet("services")]
     public async Task<IActionResult> GetServices() =>
-        await QueryLookupAsync("SELECT TRIM(KODE_SERVICE) AS KODE_SERVICE, TRIM(NAMA_SERVICE) AS NAMA_SERVICE, BIAYA, AKTIF FROM SERVICE ORDER BY NAMA_SERVICE", null);
+        await QueryLookupAsync("SELECT TRIM(KODE_SERVICE) AS KODE_SERVICE, TRIM(NAMA_SERVICE) AS NAMA_SERVICE, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN, COALESCE(BIAYA, 0) AS BIAYA, COALESCE(AKTIF, 1) AS AKTIF FROM SERVICE ORDER BY NAMA_SERVICE", null);
 
     [HttpGet("services/next-code")]
     public async Task<IActionResult> GetNextServiceCode()
@@ -2595,20 +3038,31 @@ public sealed class MasterController : ControllerBase
 
     [HttpPost("services")]
     [RequireMenu("MN0070")]
-    public async Task<IActionResult> UpsertService([FromBody] Dictionary<string, string?> body)
+    public async Task<IActionResult> UpsertService([FromBody] Dictionary<string, System.Text.Json.JsonElement> body)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        string kode = (body.GetValueOrDefault("kodeService") ?? "").Trim();
+        string kode = GetBodyStr(body, "kodeService", 30);
         if (string.IsNullOrEmpty(kode))
             kode = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextServiceCodeAsync(conn);
-        decimal.TryParse(body.GetValueOrDefault("biaya") ?? "0", out decimal biaya);
-        await conn.ExecuteAsync("""
-            UPDATE OR INSERT INTO SERVICE (KODE_SERVICE, NAMA_SERVICE, BIAYA, AKTIF)
-            VALUES (@K, @Nm, @Biaya, 1)
-            MATCHING (KODE_SERVICE)
-            """, new { K = kode, Nm = body.GetValueOrDefault("namaService") ?? kode, Biaya = biaya });
-        return Ok(ApiResponse<object>.Ok(new { KodeService = kode }));
+        string nama = GetBodyStr(body, "namaService", 300);
+        if (string.IsNullOrEmpty(nama)) nama = kode;
+        string ket = GetBodyStr(body, "keterangan", 300);
+        decimal biaya = Math.Max(0m, GetBodyDec(body, "biaya", 0m));
+        int aktif = GetBodyInt(body, "aktif", 1) == 0 ? 0 : 1;
+        var userId = User.Identity?.Name ?? "API";
+
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync("""
+                UPDATE OR INSERT INTO SERVICE (KODE_SERVICE, NAMA_SERVICE, KETERANGAN, BIAYA, AKTIF)
+                VALUES (@K, @Nm, @Ket, @Biaya, @Aktif)
+                MATCHING (KODE_SERVICE)
+                """, new { K = kode, Nm = nama, Ket = ket, Biaya = biaya, Aktif = aktif }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, kode, $"Simpan Jasa : {kode} ({nama})", "Update");
+        });
+        _catalog.Invalidate();
+        return Ok(ApiResponse<object>.Ok(new { KodeService = kode, Saved = true }));
     }
 
     // ==================== REFERENSI LAINNYA (MN0071–MN0077) ====================
@@ -2622,21 +3076,31 @@ public sealed class MasterController : ControllerBase
 
     [HttpGet("divisions")]
     public async Task<IActionResult> GetDivisions() =>
-        await QueryLookupAsync("SELECT TRIM(KODE_DIVISI) AS KODE_DIVISI, TRIM(NAMA_DIVISI) AS NAMA_DIVISI FROM DIVISI ORDER BY NAMA_DIVISI", null);
+        await QueryLookupAsync("SELECT TRIM(KODE_DIVISI) AS KODE_DIVISI, TRIM(NAMA_DIVISI) AS NAMA_DIVISI, TRIM(COALESCE(KODE_INDEX, '')) AS KODE_INDEX FROM DIVISI ORDER BY NAMA_DIVISI", null);
 
     [HttpPost("divisions")]
     [RequireMenu("MN0071")]
-    public async Task<IActionResult> UpsertDivision([FromBody] Dictionary<string, string?> body)
+    public async Task<IActionResult> UpsertDivision([FromBody] Dictionary<string, System.Text.Json.JsonElement> body)
     {
-        string? k = body.GetValueOrDefault("kodeDivisi")?.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        string k = GetBodyStr(body, "kodeDivisi", 20);
         if (string.IsNullOrEmpty(k))
-        {
-            await using var conn = _db.CreateConnection();
-            await conn.OpenAsync();
             k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextDivisionCodeAsync(conn);
-        }
-        return await ExecUpsertAsync("UPDATE OR INSERT INTO DIVISI (KODE_DIVISI, NAMA_DIVISI, KODE_INDEX) VALUES (@K, @Nm, @K) MATCHING (KODE_DIVISI)",
-            k, body.GetValueOrDefault("namaDivisi"));
+        string nm = GetBodyStr(body, "namaDivisi", 50);
+        if (string.IsNullOrEmpty(nm)) nm = k;
+        string idx = GetBodyStr(body, "kodeIndex", 10);
+        if (string.IsNullOrEmpty(idx)) idx = k.Length > 10 ? k[..10] : k;
+        var userId = User.Identity?.Name ?? "API";
+
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync("UPDATE OR INSERT INTO DIVISI (KODE_DIVISI, NAMA_DIVISI, KODE_INDEX) VALUES (@K, @Nm, @Idx) MATCHING (KODE_DIVISI)",
+                new { K = k, Nm = nm, Idx = idx }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Simpan Divisi : {k} ({nm})", "Update");
+        });
+        _catalog.Invalidate();
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Saved = true }));
     }
 
     [HttpDelete("divisions/{kode}")]
@@ -2654,21 +3118,41 @@ public sealed class MasterController : ControllerBase
 
     [HttpGet("groups")]
     public async Task<IActionResult> GetGroups() =>
-        await QueryLookupAsync("SELECT TRIM(KODE_KELOMPOK) AS KODE_KELOMPOK, TRIM(NAMA_KELOMPOK) AS NAMA_KELOMPOK, TRIM(KODE_DIVISI) AS KODE_DIVISI FROM KELOMPOK ORDER BY NAMA_KELOMPOK", null);
+        await QueryLookupAsync("""
+            SELECT TRIM(k.KODE_KELOMPOK) AS KODE_KELOMPOK,
+                   TRIM(k.NAMA_KELOMPOK) AS NAMA_KELOMPOK,
+                   TRIM(COALESCE(k.KODE_INDEX, '')) AS KODE_INDEX,
+                   TRIM(COALESCE(k.KODE_DIVISI, '')) AS KODE_DIVISI,
+                   TRIM(COALESCE(d.NAMA_DIVISI, '')) AS NAMA_DIVISI
+            FROM KELOMPOK k
+            LEFT JOIN DIVISI d ON UPPER(TRIM(d.KODE_DIVISI)) = UPPER(TRIM(k.KODE_DIVISI))
+            ORDER BY k.NAMA_KELOMPOK
+            """, null);
 
     [HttpPost("groups")]
     [RequireMenu("MN0072")]
-    public async Task<IActionResult> UpsertGroup([FromBody] Dictionary<string, string?> body)
+    public async Task<IActionResult> UpsertGroup([FromBody] Dictionary<string, System.Text.Json.JsonElement> body)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
-        string k = (body.GetValueOrDefault("kodeKelompok") ?? "").Trim();
+        string k = GetBodyStr(body, "kodeKelompok", 20);
         if (string.IsNullOrEmpty(k))
             k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextGroupCodeAsync(conn);
-        await conn.ExecuteAsync("UPDATE OR INSERT INTO KELOMPOK (KODE_KELOMPOK, NAMA_KELOMPOK, KODE_INDEX, KODE_DIVISI) VALUES (@K, @Nm, @K, @Div) MATCHING (KODE_KELOMPOK)",
-            new { K = k, Nm = body.GetValueOrDefault("namaKelompok") ?? k, Div = body.GetValueOrDefault("kodeDivisi") ?? "" });
+        string nm = GetBodyStr(body, "namaKelompok", 50);
+        if (string.IsNullOrEmpty(nm)) nm = k;
+        string div = GetBodyStr(body, "kodeDivisi", 20);
+        string idx = GetBodyStr(body, "kodeIndex", 10);
+        if (string.IsNullOrEmpty(idx)) idx = k.Length > 10 ? k[..10] : k;
+        var userId = User.Identity?.Name ?? "API";
+
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync("UPDATE OR INSERT INTO KELOMPOK (KODE_KELOMPOK, NAMA_KELOMPOK, KODE_INDEX, KODE_DIVISI) VALUES (@K, @Nm, @Idx, @Div) MATCHING (KODE_KELOMPOK)",
+                new { K = k, Nm = nm, Idx = idx, Div = div }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Simpan Kelompok : {k} ({nm})", "Update");
+        });
         _catalog.Invalidate();
-        return Ok(ApiResponse<object>.Ok(new { Kode = k }));
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Saved = true }));
     }
 
     [HttpDelete("groups/{kode}")]
@@ -2682,9 +3166,12 @@ public sealed class MasterController : ControllerBase
 
     [HttpPost("units")]
     [RequireMenu("MN0073")]
-    public async Task<IActionResult> UpsertUnit([FromBody] Dictionary<string, string?> body) =>
-        await ExecUpsertAsync("UPDATE OR INSERT INTO SATUAN (KODE_SATUAN, NAMA_SATUAN) VALUES (@K, @Nm) MATCHING (KODE_SATUAN)",
-            body.GetValueOrDefault("kodeSatuan"), body.GetValueOrDefault("namaSatuan"));
+    public async Task<IActionResult> UpsertUnit([FromBody] Dictionary<string, System.Text.Json.JsonElement> body)
+    {
+        string k = GetBodyStr(body, "kodeSatuan", 20);
+        string nm = GetBodyStr(body, "namaSatuan", 50);
+        return await ExecUpsertAsync("UPDATE OR INSERT INTO SATUAN (KODE_SATUAN, NAMA_SATUAN) VALUES (@K, @Nm) MATCHING (KODE_SATUAN)", k, nm);
+    }
 
     [HttpDelete("units/{kode}")]
     [RequireMenu("MN0073")]
@@ -2701,21 +3188,32 @@ public sealed class MasterController : ControllerBase
 
     [HttpGet("warehouses")]
     public async Task<IActionResult> GetWarehouses() =>
-        await QueryLookupAsync("SELECT TRIM(KODE_GUDANG) AS KODE_GUDANG, TRIM(NAMA_GUDANG) AS NAMA_GUDANG, GUDANG_JUAL FROM GUDANG ORDER BY NAMA_GUDANG", null);
+        await QueryLookupAsync("SELECT TRIM(KODE_GUDANG) AS KODE_GUDANG, TRIM(NAMA_GUDANG) AS NAMA_GUDANG, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN, COALESCE(GUDANG_JUAL, 1) AS GUDANG_JUAL FROM GUDANG ORDER BY NAMA_GUDANG", null);
 
     [HttpPost("warehouses")]
     [RequireMenu("MN0074")]
-    public async Task<IActionResult> UpsertWarehouse([FromBody] Dictionary<string, string?> body)
+    public async Task<IActionResult> UpsertWarehouse([FromBody] Dictionary<string, System.Text.Json.JsonElement> body)
     {
-        string? k = body.GetValueOrDefault("kodeGudang")?.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        string k = GetBodyStr(body, "kodeGudang", 10);
         if (string.IsNullOrEmpty(k))
-        {
-            await using var conn = _db.CreateConnection();
-            await conn.OpenAsync();
             k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextWarehouseCodeAsync(conn);
-        }
-        return await ExecUpsertAsync("UPDATE OR INSERT INTO GUDANG (KODE_GUDANG, NAMA_GUDANG, GUDANG_JUAL) VALUES (@K, @Nm, 1) MATCHING (KODE_GUDANG)",
-            k, body.GetValueOrDefault("namaGudang"));
+        if (k.Length > 10) k = k[..10];
+        string nm = GetBodyStr(body, "namaGudang", 50);
+        if (string.IsNullOrEmpty(nm)) nm = k;
+        string ket = GetBodyStr(body, "keterangan", 100);
+        int jual = GetBodyInt(body, "gudangJual", 1) == 0 ? 0 : 1;
+        var userId = User.Identity?.Name ?? "API";
+
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync("UPDATE OR INSERT INTO GUDANG (KODE_GUDANG, NAMA_GUDANG, KETERANGAN, GUDANG_JUAL) VALUES (@K, @Nm, @Ket, @Jual) MATCHING (KODE_GUDANG)",
+                new { K = k, Nm = nm, Ket = ket, Jual = jual }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Simpan Gudang : {k} ({nm})", "Update");
+        });
+        _catalog.Invalidate();
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Saved = true }));
     }
 
     [HttpGet("racks/next-code")]
@@ -2728,21 +3226,31 @@ public sealed class MasterController : ControllerBase
 
     [HttpGet("racks")]
     public async Task<IActionResult> GetRacks() =>
-        await QueryLookupAsync("SELECT TRIM(KODE_RAK) AS KODE_RAK, TRIM(NAMA_RAK) AS NAMA_RAK FROM RAK ORDER BY NAMA_RAK", null);
+        await QueryLookupAsync("SELECT TRIM(KODE_RAK) AS KODE_RAK, TRIM(NAMA_RAK) AS NAMA_RAK, TRIM(COALESCE(KETERANGAN, '')) AS KETERANGAN FROM RAK ORDER BY NAMA_RAK", null);
 
     [HttpPost("racks")]
     [RequireMenu("MN0075")]
-    public async Task<IActionResult> UpsertRack([FromBody] Dictionary<string, string?> body)
+    public async Task<IActionResult> UpsertRack([FromBody] Dictionary<string, System.Text.Json.JsonElement> body)
     {
-        string? k = body.GetValueOrDefault("kodeRak")?.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        string k = GetBodyStr(body, "kodeRak", 10);
         if (string.IsNullOrEmpty(k))
-        {
-            await using var conn = _db.CreateConnection();
-            await conn.OpenAsync();
             k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextRackCodeAsync(conn);
-        }
-        return await ExecUpsertAsync("UPDATE OR INSERT INTO RAK (KODE_RAK, NAMA_RAK) VALUES (@K, @Nm) MATCHING (KODE_RAK)",
-            k, body.GetValueOrDefault("namaRak"));
+        if (k.Length > 10) k = k[..10];
+        string nm = GetBodyStr(body, "namaRak", 50);
+        if (string.IsNullOrEmpty(nm)) nm = k;
+        string ket = GetBodyStr(body, "keterangan", 100);
+        var userId = User.Identity?.Name ?? "API";
+
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync("UPDATE OR INSERT INTO RAK (KODE_RAK, NAMA_RAK, KETERANGAN) VALUES (@K, @Nm, @Ket) MATCHING (KODE_RAK)",
+                new { K = k, Nm = nm, Ket = ket }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Simpan Rak : {k} ({nm})", "Update");
+        });
+        _catalog.Invalidate();
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Saved = true }));
     }
 
     [HttpDelete("racks/{kode}")]
@@ -2751,27 +3259,52 @@ public sealed class MasterController : ControllerBase
         await DeleteRefWithBarangGuardAsync("RAK", "KODE_RAK", "KODE_RAK", "Rak", kode);
 
     [HttpGet("banks")]
-    public async Task<IActionResult> GetBanks() =>
-        await QueryLookupAsync("SELECT TRIM(KODE_BANK) AS KODE_BANK, TRIM(NAMA_BANK) AS NAMA_BANK, BIAYA_ADMIN FROM BANK ORDER BY NAMA_BANK", null);
+    public async Task<IActionResult> GetBanks()
+    {
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        await EnsureDefaultQrisBankAsync(conn);
+        var rows = await conn.QueryAsync("SELECT TRIM(KODE_BANK) AS KODE_BANK, TRIM(NAMA_BANK) AS NAMA_BANK, COALESCE(BIAYA_ADMIN, 0) AS BIAYA_ADMIN FROM BANK ORDER BY NAMA_BANK");
+        return Ok(ApiResponse<object>.Ok(rows));
+    }
+
+    private static async Task EnsureDefaultQrisBankAsync(System.Data.Common.DbConnection conn)
+    {
+        var count = await conn.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM BANK WHERE UPPER(TRIM(KODE_BANK)) = 'QRIS' OR UPPER(TRIM(NAMA_BANK)) CONTAINING 'QRIS'");
+        if (count > 0) return;
+        try
+        {
+            await conn.ExecuteAsync(
+                "INSERT INTO BANK (KODE_BANK, NAMA_BANK, BIAYA_ADMIN) VALUES ('QRIS', 'QRIS', 0.7)");
+            MasterCatalogService.InvalidateGlobal();
+        }
+        catch
+        {
+            // Abaikan race condition bila terminal lain sudah membuat baris QRIS bersamaan
+        }
+    }
 
     [HttpPost("banks")]
     [RequireMenu("MN0076")]
-    public async Task<IActionResult> UpsertBank([FromBody] Dictionary<string, string?> body)
+    public async Task<IActionResult> UpsertBank([FromBody] Dictionary<string, System.Text.Json.JsonElement> body)
     {
-        var k = body.GetValueOrDefault("kodeBank")?.Trim();
-        var nm = body.GetValueOrDefault("namaBank")?.Trim();
+        var k = GetBodyStr(body, "kodeBank", 20);
+        var nm = GetBodyStr(body, "namaBank", 50);
         if (string.IsNullOrWhiteSpace(k) || string.IsNullOrWhiteSpace(nm))
             return BadRequest(ApiResponse<object>.Fail("Kode Bank dan Nama Bank wajib diisi."));
-        decimal biayaAdmin = 0m;
-        if (body.TryGetValue("biayaAdmin", out var baStr) && !string.IsNullOrWhiteSpace(baStr))
-            decimal.TryParse(baStr.Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out biayaAdmin);
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync();
-        await conn.ExecuteAsync(
-            "UPDATE OR INSERT INTO BANK (KODE_BANK, NAMA_BANK, BIAYA_ADMIN) VALUES (@K, @Nm, @Ba) MATCHING (KODE_BANK)",
-            new { K = k, Nm = nm, Ba = Math.Max(0m, biayaAdmin) });
+        decimal biayaAdmin = Math.Max(0m, GetBodyDec(body, "biayaAdmin", 0m));
+        var userId = User.Identity?.Name ?? "API";
+
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync(
+                "UPDATE OR INSERT INTO BANK (KODE_BANK, NAMA_BANK, BIAYA_ADMIN) VALUES (@K, @Nm, @Ba) MATCHING (KODE_BANK)",
+                new { K = k, Nm = nm, Ba = biayaAdmin }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Simpan Bank : {k} ({nm}, Admin {biayaAdmin:0.##}%)", "Update");
+        });
         MasterCatalogService.InvalidateGlobal();
-        return Ok(ApiResponse<object>.Ok(new { Kode = k, Nama = nm, BiayaAdmin = Math.Max(0m, biayaAdmin) }));
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Nama = nm, BiayaAdmin = biayaAdmin }));
     }
 
     [HttpGet("branches/next-code")]
@@ -2784,21 +3317,31 @@ public sealed class MasterController : ControllerBase
 
     [HttpGet("branches")]
     public async Task<IActionResult> GetBranches() =>
-        await QueryLookupAsync("SELECT TRIM(KODE_CABANG) AS KODE_CABANG, TRIM(NAMA_CABANG) AS NAMA_CABANG, ALAMAT, AKTIF FROM CABANG ORDER BY NAMA_CABANG", null);
+        await QueryLookupAsync("SELECT TRIM(KODE_CABANG) AS KODE_CABANG, TRIM(NAMA_CABANG) AS NAMA_CABANG, TRIM(COALESCE(ALAMAT, '')) AS ALAMAT, COALESCE(AKTIF, 1) AS AKTIF FROM CABANG ORDER BY NAMA_CABANG", null);
 
     [HttpPost("branches")]
     [RequireMenu("MN0077")]
-    public async Task<IActionResult> UpsertBranch([FromBody] Dictionary<string, string?> body)
+    public async Task<IActionResult> UpsertBranch([FromBody] Dictionary<string, System.Text.Json.JsonElement> body)
     {
-        string? k = body.GetValueOrDefault("kodeCabang")?.Trim();
+        await using var conn = _db.CreateConnection();
+        await conn.OpenAsync();
+        string k = GetBodyStr(body, "kodeCabang", 20);
         if (string.IsNullOrEmpty(k))
-        {
-            await using var conn = _db.CreateConnection();
-            await conn.OpenAsync();
             k = await KasirApiService.Core.Services.MasterCodeGenerator.ComputeNextBranchCodeAsync(conn);
-        }
-        return await ExecUpsertAsync("UPDATE OR INSERT INTO CABANG (KODE_CABANG, NAMA_CABANG, AKTIF) VALUES (@K, @Nm, 1) MATCHING (KODE_CABANG)",
-            k, body.GetValueOrDefault("namaCabang"));
+        string nm = GetBodyStr(body, "namaCabang", 100);
+        if (string.IsNullOrEmpty(nm)) nm = k;
+        string alamat = GetBodyStr(body, "alamat", 200);
+        int aktif = GetBodyInt(body, "aktif", 1) == 0 ? 0 : 1;
+        var userId = User.Identity?.Name ?? "API";
+
+        await _db.ExecuteInTransactionAsync(async (c, tx) =>
+        {
+            await c.ExecuteAsync("UPDATE OR INSERT INTO CABANG (KODE_CABANG, NAMA_CABANG, ALAMAT, AKTIF) VALUES (@K, @Nm, @Alamat, @Aktif) MATCHING (KODE_CABANG)",
+                new { K = k, Nm = nm, Alamat = alamat, Aktif = aktif }, tx);
+            await UserLogService.WriteAsync(c, tx, userId, k, $"Simpan Cabang : {k} ({nm})", "Update");
+        });
+        _catalog.Invalidate();
+        return Ok(ApiResponse<object>.Ok(new { Kode = k, Saved = true }));
     }
 
     [HttpDelete("branches/{kode}")]

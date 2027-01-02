@@ -88,8 +88,22 @@ public sealed class ReportsAdminController : ControllerBase
         Ok(ApiResponse<SalesByGroupResponseDto>.Ok(await _reports.GetSalesByGroupSummaryAsync(from, to, limit)));
 
     [HttpGet("reports/expiring")]
-    public async Task<IActionResult> GetExpiring([FromQuery] int days = 30) =>
-        Ok(ApiResponse<object>.Ok(await _reports.GetExpiringItemsAsync(days)));
+    public async Task<IActionResult> GetExpiring([FromQuery] int days = 30)
+    {
+        var catalog = HttpContext.RequestServices.GetRequiredService<MasterCatalogService>();
+        var items = (await _reports.GetExpiringItemsAsync(days)).ToList();
+        var imageMap = await catalog.GetItemImageMapAsync();
+        var enriched = items.Select(it =>
+        {
+            var dict = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in it.GetType().GetProperties())
+                dict[p.Name] = p.GetValue(it);
+            var kode = dict.TryGetValue("KODE_BARANG", out var kv) ? Convert.ToString(kv)?.Trim() ?? string.Empty : string.Empty;
+            dict["GAMBAR"] = !string.IsNullOrEmpty(kode) && imageMap.TryGetValue(kode, out var url) ? url : null;
+            return dict;
+        }).ToList();
+        return Ok(ApiResponse<object>.Ok(enriched));
+    }
 
     [HttpGet("reports/forecast")]
     public async Task<IActionResult> GetForecast([FromQuery] int lookbackDays = 30, [FromQuery] int leadTimeDays = 7) =>
@@ -218,9 +232,11 @@ public sealed class ReportsAdminController : ControllerBase
         string? subMode = null) => key switch
     {
         "posisi-stok" => _reports.GetCachedOrComputeAsync($"posisi-stok|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetPosisiStokReportAsync(divisi, kelompok)),
-        "profit-loss" => string.Equals(subMode, "monthly", StringComparison.OrdinalIgnoreCase)
-            ? _reports.GetProfitLossMonthlyReportAsync(from, to, divisi, kelompok)
-            : _reports.GetCachedOrComputeAsync($"profit-loss|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetProfitLossReportAsync(from, to, divisi, kelompok)),
+        "profit-loss" => string.Equals(subMode, "yearly", StringComparison.OrdinalIgnoreCase)
+            ? _reports.GetProfitLossYearlyReportAsync(from, to, divisi, kelompok)
+            : string.Equals(subMode, "monthly", StringComparison.OrdinalIgnoreCase)
+                ? _reports.GetProfitLossMonthlyReportAsync(from, to, divisi, kelompok)
+                : _reports.GetCachedOrComputeAsync($"profit-loss|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}|{divisi?.Trim()}|{kelompok?.Trim()}", refresh, () => _reports.GetProfitLossReportAsync(from, to, divisi, kelompok)),
         "sales-by-hour" => _reports.GetCachedOrComputeAsync($"sales-by-hour|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByHourReportAsync(from, to)),
         "sales-by-division" => _reports.GetCachedOrComputeAsync($"sales-by-division|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByDivisionReportAsync(from, to)),
         "sales-by-payment" => _reports.GetCachedOrComputeAsync($"sales-by-payment|{from:yyyy-MM-dd}|{to:yyyy-MM-dd}", refresh, () => _reports.GetSalesByPaymentReportAsync(from, to)),
@@ -255,6 +271,15 @@ public sealed class ReportsAdminController : ControllerBase
         [FromQuery] int page = 1, [FromQuery] int limit = 50,
         [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null) =>
         RespondReport(await _reports.GetProfitLossMonthlyReportAsync(from, to, divisi, kelompok), "profit-loss", page, limit, sortBy, sortDir, format, "laba_rugi_bulanan.csv");
+
+    [HttpGet("reports/analytics/profit-loss-yearly")]
+    [RequireMenu("MN0139")]
+    public async Task<IActionResult> GetAnalyticsProfitLossYearly(
+        [FromQuery] DateTime? from = null, [FromQuery] DateTime? to = null,
+        [FromQuery] string? divisi = null, [FromQuery] string? kelompok = null,
+        [FromQuery] int page = 1, [FromQuery] int limit = 50,
+        [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null, [FromQuery] string? format = null) =>
+        RespondReport(await _reports.GetProfitLossYearlyReportAsync(from, to, divisi, kelompok), "profit-loss", page, limit, sortBy, sortDir, format, "laba_rugi_tahunan.csv");
 
     [HttpGet("reports/analytics/sales-by-group")]
     [RequireMenu("MN0085")]
@@ -935,8 +960,20 @@ public sealed class ReportsAdminController : ControllerBase
                 await UserLogService.WriteAsync(conn, tx, userId, "SETING", $"Update Pengaturan Toko ({updatedCols} kolom DB)", "Update");
         });
 
+        // Pengaturan Katalog Produk Global & Google CSE dikelola tunggal di KasirApiService (Tray API / secrets.defaults.json)
+        foreach (var managedKey in new[] { "productApiBaseUrl", "productApiKey", "googleCseApiKey", "googleCseCx" })
+            normalized.Remove(managedKey);
+
         extStore.MergeUpdate(normalized);
         return Ok(ApiResponse<object>.Ok(new { Updated = true, UpdatedDbColumns = updatedCols, SettingIniSynced = extStore.SettingIniSynced }));
+    }
+
+    [HttpPost("admin/settings/test-product-api")]
+    [RequireMenu("MN0066")]
+    public async Task<IActionResult> TestProductApi([FromServices] ProductImageService productImages, CancellationToken ct)
+    {
+        var result = await productImages.TestProductApiAsync(ct);
+        return Ok(ApiResponse<ProductApiTestResult>.Ok(result));
     }
 
     [HttpGet("reports/salesman-commission")]
@@ -1275,7 +1312,7 @@ public sealed class ReportsAdminController : ControllerBase
     {
         string? gbak = KasirApiService.Core.Config.SettingIniReader.ResolveGbakPath(_db.Settings);
         if (string.IsNullOrEmpty(gbak))
-            return StatusCode(500, ApiResponse<object>.Fail("gbak.exe tidak ditemukan (pastikan Firebird terpasang atau atur ServerFirebird di Setting.ini)."));
+            return StatusCode(500, ApiResponse<object>.Fail("Utilitas backup database tidak ditemukan. Pastikan layanan database terpasang dengan benar di server."));
 
         string dir = ResolveBackupDirectory(forWrite: true);
         Directory.CreateDirectory(dir);
@@ -1293,7 +1330,7 @@ public sealed class ReportsAdminController : ControllerBase
         await proc.WaitForExitAsync();
 
         if (proc.ExitCode != 0)
-            return StatusCode(500, ApiResponse<object>.Fail($"gbak gagal ({proc.ExitCode}): {err}"));
+            return StatusCode(500, ApiResponse<object>.Fail("Proses backup gagal dilakukan."));
 
         return Ok(ApiResponse<object>.Ok(new { FileName = fileName, Bytes = new FileInfo(outPath).Length }));
     }
@@ -1443,9 +1480,10 @@ public sealed class ReportsAdminController : ControllerBase
         ("sales-by-card", "col1") => "NAMA_BANK",
         ("sales-by-card", "col2") => "JENIS_KARTU",
         ("sales-by-card", "col3") => "JML_TRANSAKSI",
-        ("sales-by-card", "col4") => "BIAYA_ADMIN",
-        ("sales-by-card", "col5") => "TOTAL_NILAI",
-        ("sales-by-card", "col6") => "PORSI_PERSEN",
+        ("sales-by-card", "col4") => "POKOK_BELANJA",
+        ("sales-by-card", "col5") => "BIAYA_ADMIN",
+        ("sales-by-card", "col6") => "TOTAL_NILAI",
+        ("sales-by-card", "col7") => "EST_MASUK_BANK",
 
         ("sales-by-product", "col1") => "KODE_BARANG",
         ("sales-by-product", "col2") => "NAMA_BARANG",

@@ -50,7 +50,10 @@ public sealed record SalesInvoicePdfModel(
     string? Paper = "a4",
     decimal PpnPersen = 0m,
     decimal PpnNominal = 0m,
-    decimal PembulatanNominal = 0m);
+    decimal PembulatanNominal = 0m,
+    decimal AdminKartuNilai = 0m,
+    decimal AdminKartuPersen = 0m,
+    string? NamaBank = null);
 
 public sealed class SalesInvoicePdfDocument(SalesInvoicePdfModel model) : IDocument
 {
@@ -218,13 +221,30 @@ public sealed class SalesInvoicePdfDocument(SalesInvoicePdfModel model) : IDocum
                         if (model.Potongan > 0) SumRow("Potongan", $"-{Money(model.Potongan)}");
                         if (model.PpnNominal > 0) SumRow($"PPN ({model.PpnPersen:0.##}%)", Money(model.PpnNominal));
                         if (model.BiayaLain > 0) SumRow("Biaya Lain", Money(model.BiayaLain));
-                        if (model.BiayaAdmin > 0) SumRow("Biaya Admin", Money(model.BiayaAdmin));
+                        if (model.BiayaAdmin > 0) SumRow("Biaya Admin Kredit", Money(model.BiayaAdmin));
+                        if (model.AdminKartuNilai > 0)
+                        {
+                            var bankParts = new List<string>(2);
+                            if (!string.IsNullOrWhiteSpace(model.NamaBank)) bankParts.Add(model.NamaBank.Trim());
+                            if (model.AdminKartuPersen > 0) bankParts.Add($"{model.AdminKartuPersen.ToString("0.##", Id)}%");
+                            var adminLabel = bankParts.Count > 0 ? $"Admin Bank ({string.Join(" ", bankParts)})" : "Admin Bank";
+                            SumRow(adminLabel, Money(model.AdminKartuNilai));
+                        }
+                        if (model.PembulatanNominal != 0)
+                            SumRow("Pembulatan", model.PembulatanNominal > 0 ? $"+{Money(model.PembulatanNominal)}" : $"-{Money(Math.Abs(model.PembulatanNominal))}");
                         tot.Item().PaddingVertical(2).LineHorizontal(0.8f).LineColor(Accent);
                         SumRow("GRAND TOTAL", $"Rp {Money(model.GrandTotal)}", bold: true);
                         if (model.Dibayar > 0) SumRow("Bayar Tunai", Money(model.Dibayar));
                         if (model.Voucher > 0) SumRow("Voucher", Money(model.Voucher));
                         if (model.Poin > 0) SumRow("Poin", Money(model.Poin));
-                        if (model.Kartu > 0) SumRow(string.IsNullOrWhiteSpace(model.JenisKartu) ? "Kartu/QRIS" : model.JenisKartu, Money(model.Kartu));
+                        if (model.Kartu > 0)
+                        {
+                            var jenis = string.IsNullOrWhiteSpace(model.JenisKartu) ? "Kartu" : model.JenisKartu.Trim();
+                            var payLabel = string.IsNullOrWhiteSpace(model.NamaBank)
+                                ? (string.IsNullOrWhiteSpace(model.JenisKartu) ? "Kartu/QRIS" : jenis)
+                                : $"{jenis} ({model.NamaBank.Trim()})";
+                            SumRow(payLabel, Money(model.Kartu));
+                        }
                         if (model.Kredit > 0) SumRow("Sisa Kredit", Money(model.Kredit));
                         else SumRow("Kembali", Money(model.Kembalian));
                     });
@@ -512,7 +532,9 @@ public sealed record CashierDepositPdfModel(
     decimal TotalPoin,
     string Catatan,
     IReadOnlyList<DepositDenomRow> TunaiRows,
-    IReadOnlyList<DepositDenomRow> KeluarRows);
+    IReadOnlyList<DepositDenomRow> KeluarRows,
+    decimal TotalAdminKartu = 0m,
+    decimal TotalQris = 0m);
 
 public sealed class CashierDepositPdfDocument(CashierDepositPdfModel model) : IDocument
 {
@@ -603,6 +625,10 @@ public sealed class CashierDepositPdfDocument(CashierDepositPdfModel model) : ID
                         right.Item().PaddingTop(10).PaddingBottom(4).Text("Pembayaran Non-Tunai").Bold().FontColor(Accent);
                         Kv("Kartu Kredit", $"Rp {Money(model.TotalKartuKredit)}");
                         Kv("Debet / QRIS", $"Rp {Money(model.TotalDebetQris)}");
+                        if (model.TotalQris > 0m)
+                            Kv("  └ Porsi QRIS", $"Rp {Money(model.TotalQris)}");
+                        if (model.TotalAdminKartu > 0m)
+                            Kv("  └ Termasuk Admin Bank", $"Rp {Money(model.TotalAdminKartu)}");
                         Kv("Penjualan Kredit", $"Rp {Money(model.TotalKredit)}");
                         Kv("Voucher", $"Rp {Money(model.TotalVoucher)}");
                         Kv("Penukaran Poin", $"Rp {Money(model.TotalPoin)}");

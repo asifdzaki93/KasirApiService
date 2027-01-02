@@ -10,5 +10,10 @@ public interface IExtendedSettingsProvider
     bool GetBool(string key, bool fallback = false);
     decimal GetDecimal(string key, decimal fallback = 0m);
     string GetString(string key, string fallback = "");
+    int GetInt(string key, int fallback = 0)
+    {
+        var raw = GetString(key, string.Empty);
+        return int.TryParse(raw.Trim(), out var v) ? v : fallback;
+    }
 }
 

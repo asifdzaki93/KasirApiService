@@ -557,23 +557,37 @@ public sealed class ReportPdfService
             {
                 var cols = new List<ReportPdfColumnDto>
                 {
-                    new("Bank / Kanal", 1.5f, PdfCellAlign.Left),
-                    new("Jenis", 58, PdfCellAlign.Center, true),
-                    new("Transaksi", 54, PdfCellAlign.Right, true),
-                    new("Biaya Admin", 72, PdfCellAlign.Right, true),
-                    new("Total Nilai", 1.1f, PdfCellAlign.Right),
-                    new("Porsi", 48, PdfCellAlign.Right, true)
+                    new("Bank / Kanal", 1.3f, PdfCellAlign.Left),
+                    new("Jenis", 46, PdfCellAlign.Center, true),
+                    new("Trx", 34, PdfCellAlign.Right, true),
+                    new("Pokok", 68, PdfCellAlign.Right, true),
+                    new("Admin", 56, PdfCellAlign.Right, true),
+                    new("Bruto", 70, PdfCellAlign.Right, true),
+                    new("Est. Bank", 70, PdfCellAlign.Right, true),
+                    new("Porsi", 42, PdfCellAlign.Right, true)
                 };
                 var rows = src.Select(r => (IReadOnlyList<string>)
                 [
                     Str(r, "NAMA_BANK"),
                     Str(r, "JENIS_KARTU"),
                     Num(Int(r, "JML_TRANSAKSI")),
+                    Rp(Dec(r, "POKOK_BELANJA")),
                     Rp(Dec(r, "BIAYA_ADMIN")),
                     Rp(Dec(r, "TOTAL_NILAI")),
+                    Rp(Dec(r, "EST_MASUK_BANK")),
                     Pct(Dec(r, "PORSI_PERSEN"))
                 ]).ToList();
-                return (cols, rows, ["TOTAL", "-", Num(src.Sum(r => Int(r, "JML_TRANSAKSI"))), Rp(src.Sum(r => Dec(r, "BIAYA_ADMIN"))), Rp(src.Sum(r => Dec(r, "TOTAL_NILAI"))), "100,0%"]);
+                return (cols, rows,
+                [
+                    "TOTAL",
+                    "-",
+                    Num(src.Sum(r => Int(r, "JML_TRANSAKSI"))),
+                    Rp(src.Sum(r => Dec(r, "POKOK_BELANJA"))),
+                    Rp(src.Sum(r => Dec(r, "BIAYA_ADMIN"))),
+                    Rp(src.Sum(r => Dec(r, "TOTAL_NILAI"))),
+                    Rp(src.Sum(r => Dec(r, "EST_MASUK_BANK"))),
+                    "100,0%"
+                ]);
             }
 
             case "sales-by-product":

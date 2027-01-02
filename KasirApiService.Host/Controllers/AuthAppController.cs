@@ -141,7 +141,9 @@ public sealed class AuthAppController : ControllerBase
 
     [HttpGet("app/settings")]
     [Authorize]
-    public async Task<IActionResult> GetSettings([FromServices] ExtendedSettingsStore extStore)
+    public async Task<IActionResult> GetSettings(
+        [FromServices] ExtendedSettingsStore extStore,
+        [FromServices] ProductImageService productImages)
     {
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync();
@@ -154,9 +156,30 @@ public sealed class AuthAppController : ControllerBase
         }
         foreach (var (k, v) in extStore.GetAll())
         {
-            if (!merged.ContainsKey(k))
-                merged[k] = v;
+            if (merged.ContainsKey(k)) continue;
+            if (string.Equals(k, "productApiKey", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(k, "googleCseApiKey", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(k, "productApiBaseUrl", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(k, "googleCseCx", StringComparison.OrdinalIgnoreCase))
+                continue;
+            merged[k] = v;
         }
+
+        // Status efektif read-only Katalog Produk Global & Google CSE (dikelola tunggal di KasirApiService)
+        var imgCfg = productImages.GetEffectiveConfig();
+        merged["productApiBaseUrl"] = imgCfg.BaseUrl;
+        merged["hasProductApiKey"] = imgCfg.HasProductApiKey ? "1" : "0";
+        merged["productApiKey"] = imgCfg.HasProductApiKey ? "••••••••" : string.Empty;
+        merged["hasGoogleCseApiKey"] = imgCfg.HasGoogleCseApiKey ? "1" : "0";
+        merged["googleCseApiKey"] = imgCfg.HasGoogleCseApiKey ? "••••••••" : string.Empty;
+        merged["googleCseCx"] = imgCfg.GoogleCseCx;
+        merged["productApiConfigSource"] = imgCfg.OverallSource;
+
+        // Default pembulatan biaya admin bank / QRIS (mengikuti pembulatan nota toko secara otomatis)
+        if (!merged.ContainsKey("bulatkanAdminBank")) merged["bulatkanAdminBank"] = "1";
+        if (!merged.ContainsKey("pembulatanAdminBank")) merged["pembulatanAdminBank"] = "0";
+        if (!merged.ContainsKey("modePembulatanAdminBank")) merged["modePembulatanAdminBank"] = "AUTO";
+
         merged["_settingIniSynced"] = extStore.SettingIniSynced ? "1" : "0";
         merged["_settingIniPath"] = extStore.SettingIniPath ?? string.Empty;
         return Ok(ApiResponse<object>.Ok(merged));

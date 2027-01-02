@@ -186,7 +186,7 @@ public sealed class AiController : ControllerBase
 
         var (cfg, sumopodKey, _) = _aiConfig.GetDecryptedForServer();
         if (!cfg.Enabled || string.IsNullOrWhiteSpace(sumopodKey))
-            return BadRequest(ApiResponse<object>.Fail("Fitur AI belum diaktifkan atau API Key Sumopod belum dikonfigurasi oleh Admin."));
+            return BadRequest(ApiResponse<object>.Fail("Fitur Asisten AI belum diaktifkan atau kunci API belum diatur oleh Admin."));
 
         var contentParts = new List<object>
         {

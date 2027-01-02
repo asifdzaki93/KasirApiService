@@ -789,35 +789,38 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         var uploadResp = await _fx.Client.PostAsync($"/api/master/items/{code}/image", form);
         uploadResp.EnsureSuccessStatusCode();
 
-        // GET /api/master/items?q=... must NOT fail with BLOB TRIM and must return string URL
+        // GET /api/master/items?q=... must NOT fail with BLOB TRIM and must return string URL with ?fallback=none&v=
         var listDoc = await (await _fx.Client.GetAsync($"/api/master/items?q={code}")).Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal($"/api/master/items/{code}/image", listDoc.GetProperty("data")[0].GetProperty("GAMBAR").GetString());
+        var listImgUrl = listDoc.GetProperty("data")[0].GetProperty("GAMBAR").GetString();
+        Assert.NotNull(listImgUrl);
+        Assert.StartsWith($"/api/master/items/{code}/image?fallback=none", listImgUrl);
 
         // GET /api/master/items/{kode} must return string URL (not raw base64 BLOB)
         var detailDoc = await (await _fx.Client.GetAsync($"/api/master/items/{code}")).Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal($"/api/master/items/{code}/image", detailDoc.GetProperty("data").GetProperty("item").GetProperty("GAMBAR").GetString());
+        var detailImgUrl = detailDoc.GetProperty("data").GetProperty("item").GetProperty("GAMBAR").GetString();
+        Assert.NotNull(detailImgUrl);
+        Assert.StartsWith($"/api/master/items/{code}/image?fallback=none", detailImgUrl);
 
-        // GET /api/master/items/{kode}/image must return exact binary PNG bytes and content type
+        // GET /api/master/items/{kode}/image must serve optimized JPEG from disk cache
         var imgResp = await _fx.Client.GetAsync($"/api/master/items/{code}/image");
         imgResp.EnsureSuccessStatusCode();
-        Assert.Equal("image/png", imgResp.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("image/jpeg", imgResp.Content.Headers.ContentType?.MediaType);
         var returnedBytes = await imgResp.Content.ReadAsByteArrayAsync();
-        Assert.Equal(pngBytes, returnedBytes);
+        Assert.True(returnedBytes.Length > 2 && returnedBytes[0] == 0xFF && returnedBytes[1] == 0xD8);
 
-        // Verify stored directly as binary BLOB in Firebird
+        // Verify Firebird BLOB stays NULL (custom uploads live on disk to prevent .FDB bloat)
         var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
         await using var conn = new FbConnection(fb.BuildConnectionString());
         await conn.OpenAsync();
-        var storedBlob = await conn.ExecuteScalarAsync<byte[]>(
+        var storedBlob = await conn.ExecuteScalarAsync<byte[]?>(
             "SELECT FIRST 1 GAMBAR FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = code });
-        Assert.Equal(pngBytes, storedBlob);
+        Assert.Null(storedBlob);
 
-        // DELETE /api/master/items/{kode}/image clears BLOB
+        // DELETE /api/master/items/{kode}/image removes custom file and returns 404 on next fetch
         var delImg = await _fx.Client.DeleteAsync($"/api/master/items/{code}/image");
         delImg.EnsureSuccessStatusCode();
-        var afterDel = await conn.ExecuteScalarAsync<byte[]?>(
-            "SELECT FIRST 1 GAMBAR FROM BARANG WHERE TRIM(KODE_BARANG) = @K", new { K = code });
-        Assert.Null(afterDel);
+        var afterDelResp = await _fx.Client.GetAsync($"/api/master/items/{code}/image");
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, afterDelResp.StatusCode);
     }
 
     [Fact]
@@ -1466,5 +1469,380 @@ public sealed class IntegrationTests : IClassFixture<TempFdbFixture>
         using var vDoc = JsonDocument.Parse(await v1.Content.ReadAsStringAsync());
         Assert.Equal(vrNext, vDoc.RootElement.GetProperty("data").GetProperty("kodeVoucher").GetString());
         Assert.NotEqual(vrNext, await GetNextAsync("/api/inventory/vouchers/next-code"));
+    }
+
+    [Fact]
+    public async Task Banks_AutoSeedsQris_AndPreservesCustomRate_AndReceiptPayloadIncludesNamaBank()
+    {
+        // Delete any existing QRIS row first to test auto-seed deterministically
+        var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
+        await using (var conn = new FbConnection(fb.BuildConnectionString()))
+        {
+            await conn.OpenAsync();
+            await conn.ExecuteAsync("DELETE FROM BANK WHERE UPPER(TRIM(KODE_BANK)) = 'QRIS' OR UPPER(TRIM(NAMA_BANK)) CONTAINING 'QRIS'");
+        }
+
+        // First GET auto-seeds QRIS with default BI MDR 0.7%
+        var bResp1 = await _fx.Client.GetAsync("/api/master/banks");
+        bResp1.EnsureSuccessStatusCode();
+        using var bDoc1 = JsonDocument.Parse(await bResp1.Content.ReadAsStringAsync());
+        var qris1 = bDoc1.RootElement.GetProperty("data").EnumerateArray()
+            .FirstOrDefault(x => string.Equals(x.GetProperty("KODE_BANK").GetString()?.Trim(), "QRIS", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(JsonValueKind.Object, qris1.ValueKind);
+        Assert.Equal(0.7m, qris1.GetProperty("BIAYA_ADMIN").GetDecimal());
+
+        // Customizing rate via POST /api/master/banks must NOT be overwritten by subsequent GET
+        var updResp = await _fx.Client.PostAsJsonAsync("/api/master/banks", new
+        {
+            kodeBank = "QRIS",
+            namaBank = "QRIS",
+            biayaAdmin = "0.5"
+        });
+        updResp.EnsureSuccessStatusCode();
+
+        var bResp2 = await _fx.Client.GetAsync("/api/master/banks");
+        bResp2.EnsureSuccessStatusCode();
+        using var bDoc2 = JsonDocument.Parse(await bResp2.Content.ReadAsStringAsync());
+        var qris2 = bDoc2.RootElement.GetProperty("data").EnumerateArray()
+            .First(x => string.Equals(x.GetProperty("KODE_BANK").GetString()?.Trim(), "QRIS", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(0.5m, qris2.GetProperty("BIAYA_ADMIN").GetDecimal());
+
+        // Verify receipt-payload includes namaBank and ADMIN_KARTU_PERSEN (clean up synthetic row afterwards)
+        try
+        {
+            await using (var conn = new FbConnection(fb.BuildConnectionString()))
+            {
+                await conn.OpenAsync();
+                await conn.ExecuteAsync("DELETE FROM TRANS_JUAL WHERE TRIM(NOTRANS) = 'TS_QRIS_RCPT'");
+                await conn.ExecuteAsync("""
+                    INSERT INTO TRANS_JUAL (
+                        NOTRANS, TGL_TRANS, JAM_TRANS, KODE_PELANGGAN, NAMA_PELANGGAN, KODE, CARA_BAYAR,
+                        TOTAL_TRANS, JML_BAYAR, NILAI_KARTU, KODE_BANK, JNS_KARTU, ADMIN_KARTU_PERSEN, ADMIN_KARTU_NILAI, DIBAYAR, TOTALHRGBELI
+                    ) VALUES (
+                        'TS_QRIS_RCPT', CURRENT_DATE, CURRENT_TIME, 'Tunai', 'Tunai', 'TS', 'Tunai',
+                        56392, 0, 56392, 'QRIS', 'Debet', 0.7, 392, 0, 40000
+                    )
+                    """);
+            }
+
+            var rcptResp = await _fx.Client.GetAsync("/api/pos/sales/TS_QRIS_RCPT/receipt-payload");
+            rcptResp.EnsureSuccessStatusCode();
+            using var rcptDoc = JsonDocument.Parse(await rcptResp.Content.ReadAsStringAsync());
+            var rcptData = rcptDoc.RootElement.GetProperty("data");
+            Assert.Equal("QRIS", rcptData.GetProperty("namaBank").GetString());
+            Assert.Equal(0.7m, rcptData.GetProperty("transaction").GetProperty("ADMIN_KARTU_PERSEN").GetDecimal());
+            Assert.Equal(392m, rcptData.GetProperty("transaction").GetProperty("ADMIN_KARTU_NILAI").GetDecimal());
+        }
+        finally
+        {
+            await using var conn = new FbConnection(fb.BuildConnectionString());
+            await conn.OpenAsync();
+            await conn.ExecuteAsync("DELETE FROM TRANS_JUAL WHERE TRIM(NOTRANS) = 'TS_QRIS_RCPT'");
+        }
+    }
+
+    [Fact]
+    public async Task References_RoundTrip_AllKasirExeFields_Safely()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        // Divisions: KODE_INDEX
+        (await _fx.Client.PostAsJsonAsync("/api/master/divisions", new { kodeDivisi = "T1", namaDivisi = "Div Test", kodeIndex = "IDX1" })).EnsureSuccessStatusCode();
+        var divs = (await _fx.Client.GetFromJsonAsync<JsonElement>("/api/master/divisions")).GetProperty("data").EnumerateArray().ToList();
+        var dRow = divs.First(x => x.GetProperty("KODE_DIVISI").GetString() == "T1");
+        Assert.Equal("IDX1", dRow.GetProperty("KODE_INDEX").GetString());
+
+        // Groups: KODE_DIVISI + KODE_INDEX + NAMA_DIVISI
+        (await _fx.Client.PostAsJsonAsync("/api/master/groups", new { kodeKelompok = "T99", namaKelompok = "Grp Test", kodeDivisi = "T1", kodeIndex = "G99" })).EnsureSuccessStatusCode();
+        var grps = (await _fx.Client.GetFromJsonAsync<JsonElement>("/api/master/groups")).GetProperty("data").EnumerateArray().ToList();
+        var gRow = grps.First(x => x.GetProperty("KODE_KELOMPOK").GetString() == "T99");
+        Assert.Equal("T1", gRow.GetProperty("KODE_DIVISI").GetString());
+        Assert.Equal("Div Test", gRow.GetProperty("NAMA_DIVISI").GetString());
+        Assert.Equal("G99", gRow.GetProperty("KODE_INDEX").GetString());
+
+        // Warehouses: KETERANGAN + GUDANG_JUAL (numeric/bool)
+        (await _fx.Client.PostAsJsonAsync("/api/master/warehouses", new { kodeGudang = "GDT1", namaGudang = "Gudang Test", keterangan = "Rak Belakang", gudangJual = 0 })).EnsureSuccessStatusCode();
+        var whs = (await _fx.Client.GetFromJsonAsync<JsonElement>("/api/master/warehouses")).GetProperty("data").EnumerateArray().ToList();
+        var wRow = whs.First(x => x.GetProperty("KODE_GUDANG").GetString() == "GDT1");
+        Assert.Equal("Rak Belakang", wRow.GetProperty("KETERANGAN").GetString());
+        Assert.Equal(0, wRow.GetProperty("GUDANG_JUAL").GetInt32());
+
+        // Racks: KETERANGAN
+        (await _fx.Client.PostAsJsonAsync("/api/master/racks", new { kodeRak = "RT1", namaRak = "Rak Test", keterangan = "Lorong 2" })).EnsureSuccessStatusCode();
+        var rks = (await _fx.Client.GetFromJsonAsync<JsonElement>("/api/master/racks")).GetProperty("data").EnumerateArray().ToList();
+        var rRow = rks.First(x => x.GetProperty("KODE_RAK").GetString() == "RT1");
+        Assert.Equal("Lorong 2", rRow.GetProperty("KETERANGAN").GetString());
+
+        // Banks: BIAYA_ADMIN accepted as JSON number
+        (await _fx.Client.PostAsJsonAsync("/api/master/banks", new { kodeBank = "TBNK", namaBank = "Bank Test", biayaAdmin = 1.75 })).EnsureSuccessStatusCode();
+        var bnks = (await _fx.Client.GetFromJsonAsync<JsonElement>("/api/master/banks")).GetProperty("data").EnumerateArray().ToList();
+        var bRow = bnks.First(x => x.GetProperty("KODE_BANK").GetString() == "TBNK");
+        Assert.Equal(1.75m, bRow.GetProperty("BIAYA_ADMIN").GetDecimal());
+
+        // Branches: ALAMAT + AKTIF
+        (await _fx.Client.PostAsJsonAsync("/api/master/branches", new { kodeCabang = "CBT1", namaCabang = "Cabang Test", alamat = "Jl. Merdeka 10", aktif = 0 })).EnsureSuccessStatusCode();
+        var brs = (await _fx.Client.GetFromJsonAsync<JsonElement>("/api/master/branches")).GetProperty("data").EnumerateArray().ToList();
+        var brRow = brs.First(x => x.GetProperty("KODE_CABANG").GetString() == "CBT1");
+        Assert.Equal("Jl. Merdeka 10", brRow.GetProperty("ALAMAT").GetString());
+        Assert.Equal(0, brRow.GetProperty("AKTIF").GetInt32());
+
+        // Services: KETERANGAN + BIAYA + AKTIF
+        (await _fx.Client.PostAsJsonAsync("/api/master/services", new { kodeService = "SVT1", namaService = "Jasa Test", keterangan = "Garansi 7 hari", biaya = 25000, aktif = 0 })).EnsureSuccessStatusCode();
+        var svs = (await _fx.Client.GetFromJsonAsync<JsonElement>("/api/master/services")).GetProperty("data").EnumerateArray().ToList();
+        var sRow = svs.First(x => x.GetProperty("KODE_SERVICE").GetString() == "SVT1");
+        Assert.Equal("Garansi 7 hari", sRow.GetProperty("KETERANGAN").GetString());
+        Assert.Equal(25000m, sRow.GetProperty("BIAYA").GetDecimal());
+        Assert.Equal(0, sRow.GetProperty("AKTIF").GetInt32());
+    }
+
+    [Fact]
+    public async Task Settings_AdminBankRounding_RoundTrips_WithoutAlteringDbSchema()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var save = await _fx.Client.PutAsJsonAsync("/api/admin/settings", new Dictionary<string, string?>
+        {
+            ["bulatkanAdminBank"] = "1",
+            ["pembulatanAdminBank"] = "500",
+            ["modePembulatanAdminBank"] = "TERDEKAT"
+        });
+        save.EnsureSuccessStatusCode();
+
+        var get = await _fx.Client.GetFromJsonAsync<JsonElement>("/api/app/settings");
+        var d = get.GetProperty("data");
+        Assert.Equal("1", d.GetProperty("bulatkanAdminBank").GetString());
+        Assert.Equal("500", d.GetProperty("pembulatanAdminBank").GetString());
+        Assert.Equal("TERDEKAT", d.GetProperty("modePembulatanAdminBank").GetString());
+    }
+
+    [Fact]
+    public async Task PosSales_SplitPayment_ComputesExactCashAndNonCashKpi_WithAdminAndQris()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
+        var testDate = new DateTime(2099, 1, 15);
+        const string no = "TS_SPLIT_KPI_1";
+        try
+        {
+            await using (var conn = new FbConnection(fb.BuildConnectionString()))
+            {
+                await conn.OpenAsync();
+                await conn.ExecuteAsync("DELETE FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @No", new { No = no });
+                await conn.ExecuteAsync("""
+                    UPDATE OR INSERT INTO BANK (KODE_BANK, NAMA_BANK, BIAYA_ADMIN)
+                    VALUES ('QRIS', 'QRIS', 0.7) MATCHING (KODE_BANK)
+                    """);
+                // Split payment: Total 100.300 = Tunai 50.000 + QRIS 50.300 (Pokok 50.000 + Admin 300).
+                // JML_BAYAR ditulis 100.300 seperti perilaku PosService untuk transaksi lunas!
+                await conn.ExecuteAsync("""
+                    INSERT INTO TRANS_JUAL (
+                        NOTRANS, TGL_TRANS, JAM_TRANS, KODE_PELANGGAN, NAMA_PELANGGAN, KODE, CARA_BAYAR,
+                        TOTAL_TRANS, TOTAL_KREDIT, JML_BAYAR, DIBAYAR, NILAI_KARTU, KODE_BANK, JNS_KARTU,
+                        ADMIN_KARTU_PERSEN, ADMIN_KARTU_NILAI, STATUS_TERBAYAR, TOTALHRGBELI
+                    ) VALUES (
+                        @No, @Tgl, CURRENT_TIME, 'Tunai', 'Tunai', 'TS', 'Tunai',
+                        100300, 0, 100300, 50000, 50300, 'QRIS', 'Debet',
+                        0.7, 300, 1, 70000
+                    )
+                    """, new { No = no, Tgl = testDate });
+            }
+
+            var salesResp = await _fx.Client.GetFromJsonAsync<JsonElement>("/api/pos/sales?from=2099-01-15&to=2099-01-15&limit=20");
+            var meta = salesResp.GetProperty("meta");
+            Assert.Equal(100300m, meta.GetProperty("totalPenjualan").GetDecimal());
+            Assert.Equal(50000m, meta.GetProperty("totalTunai").GetDecimal());
+            Assert.Equal(1, meta.GetProperty("countTunai").GetInt32());
+            Assert.Equal(50300m, meta.GetProperty("totalNonTunai").GetDecimal());
+            Assert.Equal(1, meta.GetProperty("countNonTunai").GetInt32());
+            Assert.Equal(50300m, meta.GetProperty("totalQris").GetDecimal());
+            Assert.Equal(1, meta.GetProperty("countQris").GetInt32());
+            Assert.Equal(300m, meta.GetProperty("totalAdminKartu").GetDecimal());
+            Assert.Equal(50000m, meta.GetProperty("totalPokokKartu").GetDecimal());
+            Assert.Equal(352m, meta.GetProperty("estMdrKartu").GetDecimal()); // 0.7% * 50300 = 352.1 -> 352
+            Assert.Equal(49948m, meta.GetProperty("estMasukBank").GetDecimal());
+
+            // Pastikan sales-by-payment tidak double-count JML_BAYAR ke Tunai
+            var payResp = await _fx.Client.GetFromJsonAsync<JsonElement>("/api/reports/sales-by-payment?from=2099-01-15&to=2099-01-15");
+            var payRows = payResp.GetProperty("data").EnumerateArray().ToList();
+            var tunaiRow = payRows.First(r => r.GetProperty("CARA_BAYAR").GetString() == "Tunai (Cash)");
+            var qrisRow = payRows.First(r => r.GetProperty("CARA_BAYAR").GetString() == "QRIS");
+            Assert.Equal(50000m, tunaiRow.GetProperty("TOTAL").GetDecimal());
+            Assert.Equal(50300m, qrisRow.GetProperty("TOTAL").GetDecimal());
+        }
+        finally
+        {
+            await using var conn = new FbConnection(fb.BuildConnectionString());
+            await conn.OpenAsync();
+            await conn.ExecuteAsync("DELETE FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @No", new { No = no });
+        }
+    }
+
+    [Fact]
+    public async Task ReportSalesByCard_ReturnsPokokAdminBrutoAndEstMasukBank()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
+        var testDate = new DateTime(2099, 1, 16);
+        const string no = "TS_CARD_RPT_1";
+        try
+        {
+            await using (var conn = new FbConnection(fb.BuildConnectionString()))
+            {
+                await conn.OpenAsync();
+                await conn.ExecuteAsync("DELETE FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @No", new { No = no });
+                await conn.ExecuteAsync("""
+                    UPDATE OR INSERT INTO BANK (KODE_BANK, NAMA_BANK, BIAYA_ADMIN)
+                    VALUES ('QRIS', 'QRIS', 0.7) MATCHING (KODE_BANK)
+                    """);
+                await conn.ExecuteAsync("""
+                    INSERT INTO TRANS_JUAL (
+                        NOTRANS, TGL_TRANS, JAM_TRANS, KODE_PELANGGAN, NAMA_PELANGGAN, KODE, CARA_BAYAR,
+                        TOTAL_TRANS, TOTAL_KREDIT, JML_BAYAR, DIBAYAR, NILAI_KARTU, KODE_BANK, JNS_KARTU,
+                        ADMIN_KARTU_PERSEN, ADMIN_KARTU_NILAI, STATUS_TERBAYAR, TOTALHRGBELI
+                    ) VALUES (
+                        @No, @Tgl, CURRENT_TIME, 'Tunai', 'Tunai', 'TS', 'Tunai',
+                        32300, 0, 32300, 0, 32300, 'QRIS', 'Debet',
+                        0.7, 300, 1, 20000
+                    )
+                    """, new { No = no, Tgl = testDate });
+            }
+
+            var resp = await _fx.Client.GetFromJsonAsync<JsonElement>("/api/reports/sales-by-card?from=2099-01-16&to=2099-01-16");
+            var rows = resp.GetProperty("data").EnumerateArray().ToList();
+            Assert.Single(rows);
+            var row = rows[0];
+            Assert.Equal("QRIS", row.GetProperty("JENIS_KARTU").GetString());
+            Assert.Equal(32000m, row.GetProperty("POKOK_BELANJA").GetDecimal());
+            Assert.Equal(300m, row.GetProperty("BIAYA_ADMIN").GetDecimal());
+            Assert.Equal(32300m, row.GetProperty("TOTAL_NILAI").GetDecimal());
+            Assert.Equal(226m, row.GetProperty("EST_MDR").GetDecimal()); // 0.7% * 32300 = 226.1 -> 226
+            Assert.Equal(32074m, row.GetProperty("EST_MASUK_BANK").GetDecimal());
+
+            var meta = resp.GetProperty("meta");
+            Assert.Equal("Total Bruto (Gesek/Scan)", meta.GetProperty("kpi1Title").GetString());
+            Assert.Equal("Komposisi QRIS vs EDC", meta.GetProperty("kpi2Title").GetString());
+            Assert.Equal("Admin Bank (Ditagih)", meta.GetProperty("kpi3Title").GetString());
+            Assert.Equal("Est. Masuk Rekening", meta.GetProperty("kpi4Title").GetString());
+        }
+        finally
+        {
+            await using var conn = new FbConnection(fb.BuildConnectionString());
+            await conn.OpenAsync();
+            await conn.ExecuteAsync("DELETE FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @No", new { No = no });
+        }
+    }
+
+    [Fact]
+    public async Task DepositSettleBank_PostsThreeEntriesAtomically_MatchesNetBankAndBlocksDuplicate()
+    {
+        var token = await LoginAsync("admin", "admin123");
+        _fx.Client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var fb = new FirebirdSettings { DatabaseLoc = _fx.TempDbPath };
+        const string shiftNo = "SK_SETTLE_T1";
+        const string saleNo = "TS_SETTLE_T1";
+        try
+        {
+            await using (var conn = new FbConnection(fb.BuildConnectionString()))
+            {
+                await conn.OpenAsync();
+                await conn.ExecuteAsync("DELETE FROM PETTY_CASH WHERE UPPER(TRIM(NOINVOICE)) = @No", new { No = shiftNo });
+                await conn.ExecuteAsync("DELETE FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @No", new { No = saleNo });
+                await conn.ExecuteAsync("DELETE FROM SETORAN_KASIR WHERE TRIM(NOTRANS) = @No", new { No = shiftNo });
+
+                await conn.ExecuteAsync("""
+                    INSERT INTO SETORAN_KASIR (NOTRANS, KODE_KARYAWAN, TGL_MASUK, TGL_KELUAR, JAM_MASUK, JAM_KELUAR, SALDO_AWAL, JML_SETOR, JML_TRANS_TUNAI, SELISIH, STATUS)
+                    VALUES (@No, 'admin', CURRENT_DATE, CURRENT_DATE, CURRENT_TIME, CURRENT_TIME, 100000, 100000, 0, 0, 0)
+                    """, new { No = shiftNo });
+
+                await conn.ExecuteAsync("""
+                    INSERT INTO TRANS_JUAL (
+                        NOTRANS, TGL_TRANS, JAM_TRANS, KODE_PELANGGAN, NAMA_PELANGGAN, KODE, CARA_BAYAR,
+                        TOTAL_TRANS, TOTAL_KREDIT, JML_BAYAR, DIBAYAR, NILAI_KARTU, KODE_BANK, JNS_KARTU,
+                        ADMIN_KARTU_PERSEN, ADMIN_KARTU_NILAI, STATUS_TERBAYAR, KODE_SETORAN, TOTALHRGBELI
+                    ) VALUES (
+                        @No, CURRENT_DATE, CURRENT_TIME, 'Tunai', 'Tunai', 'TS', 'Tunai',
+                        32300, 0, 32300, 0, 32300, 'QRIS', 'Debet',
+                        0.7, 300, 1, @Shift, 20000
+                    )
+                    """, new { No = saleNo, Shift = shiftNo });
+            }
+
+            // Receipt payload reports CardBreakdown & IsBankSettled = false
+            var payload = await _fx.Client.GetFromJsonAsync<JsonElement>($"/api/cash/deposits/{shiftNo}/receipt-payload");
+            var sum = payload.GetProperty("data").GetProperty("summary");
+            Assert.Equal(32300m, sum.GetProperty("totalQris").GetDecimal());
+            Assert.Equal(300m, sum.GetProperty("totalAdminKartu").GetDecimal());
+            Assert.False(sum.GetProperty("isBankSettled").GetBoolean());
+
+            // Post settlement atomically (MDR actual = 226)
+            var post = await _fx.Client.PostAsJsonAsync($"/api/cash/deposits/{shiftNo}/settle-bank", new
+            {
+                mdrBank = 226m,
+                bankGroup = "Bank",
+                catatan = "Test settlement QRIS"
+            });
+            post.EnsureSuccessStatusCode();
+            var postJson = await post.Content.ReadFromJsonAsync<JsonElement>();
+            var postData = postJson.GetProperty("data");
+            Assert.Equal(32300m, postData.GetProperty("bruto").GetDecimal());
+            Assert.Equal(32000m, postData.GetProperty("pokok").GetDecimal());
+            Assert.Equal(300m, postData.GetProperty("adminDitagih").GetDecimal());
+            Assert.Equal(226m, postData.GetProperty("mdrBank").GetDecimal());
+            Assert.Equal(32074m, postData.GetProperty("netoMasukBank").GetDecimal());
+            Assert.Equal(74m, postData.GetProperty("surplusAdmin").GetDecimal());
+            Assert.Equal(3, postData.GetProperty("entriesCreated").GetInt32());
+
+            // Verify 3 PETTY_CASH rows in DB
+            await using (var conn = new FbConnection(fb.BuildConnectionString()))
+            {
+                await conn.OpenAsync();
+                var entries = (await conn.QueryAsync<dynamic>("""
+                    SELECT TRIM(JENIS_BIAYA) AS JB, TRIM(COALESCE(JENISNERACA, '')) AS JN,
+                           COALESCE(KAS_MASUK, 0) AS MASUK, COALESCE(KAS_KELUAR, 0) AS KELUAR
+                    FROM PETTY_CASH
+                    WHERE UPPER(TRIM(NOINVOICE)) = @No
+                    ORDER BY TID
+                    """, new { No = shiftNo })).ToList();
+                Assert.Equal(3, entries.Count);
+                Assert.Equal("", Convert.ToString(entries[0].JN));
+                Assert.Equal(32000m, Convert.ToDecimal(entries[0].MASUK));
+                Assert.Equal("PENDAPATAN NON OPERASIONAL", Convert.ToString(entries[1].JN));
+                Assert.Equal(300m, Convert.ToDecimal(entries[1].MASUK));
+                Assert.Equal("BIAYA UMUM DAN ADMINISTRASI", Convert.ToString(entries[2].JN));
+                Assert.Equal(226m, Convert.ToDecimal(entries[2].KELUAR));
+            }
+
+            // Duplicate posting MUST return 409 Conflict
+            var dup = await _fx.Client.PostAsJsonAsync($"/api/cash/deposits/{shiftNo}/settle-bank", new
+            {
+                mdrBank = 226m,
+                bankGroup = "Bank"
+            });
+            Assert.Equal(HttpStatusCode.Conflict, dup.StatusCode);
+
+            // Receipt payload now reports IsBankSettled = true
+            var payloadAfter = await _fx.Client.GetFromJsonAsync<JsonElement>($"/api/cash/deposits/{shiftNo}/receipt-payload");
+            Assert.True(payloadAfter.GetProperty("data").GetProperty("summary").GetProperty("isBankSettled").GetBoolean());
+        }
+        finally
+        {
+            await using var conn = new FbConnection(fb.BuildConnectionString());
+            await conn.OpenAsync();
+            await conn.ExecuteAsync("DELETE FROM PETTY_CASH WHERE UPPER(TRIM(NOINVOICE)) = @No", new { No = shiftNo });
+            using (var tx = conn.BeginTransaction())
+            {
+                await KasirApiService.Core.Services.PettyCashLedgerHelper.RecalculateGroupBalanceAsync(conn, tx, "Bank");
+                tx.Commit();
+            }
+            await conn.ExecuteAsync("DELETE FROM TRANS_JUAL WHERE TRIM(NOTRANS) = @No", new { No = saleNo });
+            await conn.ExecuteAsync("DELETE FROM SETORAN_KASIR WHERE TRIM(NOTRANS) = @No", new { No = shiftNo });
+        }
     }
 }

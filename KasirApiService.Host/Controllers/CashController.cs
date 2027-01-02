@@ -377,6 +377,9 @@ public sealed class CashController : ControllerBase
                 COALESCE(SUM(NILAI_VOUCHER), 0) AS TOTAL_VOUCHER,
                 COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
                 COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', 'QRIS') OR UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
+                COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND (UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' OR UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'QRIS') THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_QRIS,
+                COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', '') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_EDC_DEBET,
+                COALESCE(SUM(COALESCE(ADMIN_KARTU_NILAI, 0)), 0) AS TOTAL_ADMIN_KARTU,
                 COALESCE(SUM(NILAI_POIN), 0) AS TOTAL_POIN
             FROM TRANS_JUAL
             WHERE UPPER(TRIM(KODE_SETORAN)) = UPPER(@No) AND COALESCE(TRIM(NOREF), '') = ''
@@ -388,20 +391,92 @@ public sealed class CashController : ControllerBase
             WHERE UPPER(TRIM(s.KODE_SETORAN)) = UPPER(@No) AND r.NOREF IS NOT NULL AND TRIM(r.NOREF) <> ''
             """, new { No = realNo });
 
+        var bankRates = new Dictionary<string, (string Nama, decimal Rate)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in await conn.QueryAsync<dynamic>("SELECT TRIM(KODE_BANK) AS KODE, TRIM(NAMA_BANK) AS NAMA, COALESCE(BIAYA_ADMIN, 0) AS BIAYA_ADMIN FROM BANK"))
+        {
+            string bk = Convert.ToString(b.KODE)?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(bk))
+                bankRates[bk] = (Convert.ToString(b.NAMA)?.Trim() ?? bk, Convert.ToDecimal(b.BIAYA_ADMIN));
+        }
+
+        var cardRaw = await conn.QueryAsync<dynamic>("""
+            SELECT
+                TRIM(COALESCE(KODE_BANK, '')) AS KODE_BANK,
+                TRIM(COALESCE(JNS_KARTU, '')) AS JNS_KARTU,
+                COUNT(*) AS JML_TX,
+                COALESCE(SUM(COALESCE(NILAI_KARTU, 0)), 0) AS TOTAL_NILAI,
+                COALESCE(SUM(COALESCE(ADMIN_KARTU_NILAI, 0)), 0) AS TOTAL_ADMIN,
+                COALESCE(AVG(NULLIF(ADMIN_KARTU_PERSEN, 0)), 0) AS AVG_ADMIN_PCT
+            FROM TRANS_JUAL
+            WHERE UPPER(TRIM(KODE_SETORAN)) = UPPER(@No)
+              AND COALESCE(TRIM(NOREF), '') = ''
+              AND COALESCE(NILAI_KARTU, 0) > 0
+            GROUP BY 1, 2
+            """, new { No = realNo });
+
+        var cardBreakdown = new List<object>();
+        decimal estMdrTotal = 0m;
+        foreach (var c in cardRaw)
+        {
+            string kb = Convert.ToString(c.KODE_BANK)?.Trim() ?? string.Empty;
+            string jk = Convert.ToString(c.JNS_KARTU)?.Trim() ?? string.Empty;
+            string jenis = string.Equals(kb, "QRIS", StringComparison.OrdinalIgnoreCase) || string.Equals(jk, "QRIS", StringComparison.OrdinalIgnoreCase)
+                ? "QRIS"
+                : (string.IsNullOrEmpty(jk) ? "Debet" : jk);
+            string namaBank = bankRates.TryGetValue(kb, out var br) && !string.IsNullOrWhiteSpace(br.Nama) ? br.Nama : (string.IsNullOrEmpty(kb) ? "Lainnya" : kb);
+            decimal rate = bankRates.TryGetValue(kb, out var br2) && br2.Rate > 0m ? br2.Rate : Convert.ToDecimal(c.AVG_ADMIN_PCT);
+            decimal totNilai = Convert.ToDecimal(c.TOTAL_NILAI);
+            decimal totAdmin = Convert.ToDecimal(c.TOTAL_ADMIN);
+            decimal estMdr = Math.Round(totNilai * rate / 100m, 0, MidpointRounding.AwayFromZero);
+            estMdrTotal += estMdr;
+
+            cardBreakdown.Add(new
+            {
+                KodeBank = string.IsNullOrEmpty(kb) ? "-" : kb,
+                NamaBank = namaBank,
+                JenisKartu = jenis,
+                JmlTransaksi = Convert.ToInt32(c.JML_TX),
+                TotalNilai = totNilai,
+                TotalAdmin = totAdmin,
+                TarifMdr = rate,
+                EstMdr = estMdr,
+                EstMasukBank = Math.Max(0m, totNilai - estMdr)
+            });
+        }
+
+        int settledCount = await conn.ExecuteScalarAsync<int>("""
+            SELECT COUNT(*)
+            FROM PETTY_CASH
+            WHERE UPPER(TRIM(KELOMPOK)) = 'BANK'
+              AND UPPER(TRIM(NOINVOICE)) = UPPER(@No)
+              AND UPPER(TRIM(COALESCE(JENIS_BIAYA, ''))) LIKE '%SETTLEMENT%'
+            """, new { No = realNo });
+
+        decimal totalKartuKredit = Convert.ToDecimal(agg.TOTAL_KARTU_KREDIT);
+        decimal totalDebet = Convert.ToDecimal(agg.TOTAL_DEBET);
+        decimal totalNonTunaiKartu = totalKartuKredit + totalDebet;
+
         return Ok(ApiResponse<object>.Ok(new
         {
             Store = store,
             Shift = shift,
             TunaiDenominations = tunaiRows,
             KeluarExpenses = keluarRows,
+            CardBreakdown = cardBreakdown,
             Summary = new
             {
                 TotalTrans = Convert.ToDecimal(agg.TOTAL_TRANS),
                 TotalRetur = totalRetur,
                 TotalKredit = Convert.ToDecimal(agg.TOTAL_KREDIT),
                 TotalVoucher = Convert.ToDecimal(agg.TOTAL_VOUCHER),
-                TotalKartuKredit = Convert.ToDecimal(agg.TOTAL_KARTU_KREDIT),
-                TotalDebet = Convert.ToDecimal(agg.TOTAL_DEBET),
+                TotalKartuKredit = totalKartuKredit,
+                TotalDebet = totalDebet,
+                TotalQris = Convert.ToDecimal(agg.TOTAL_QRIS),
+                TotalEdcDebet = Convert.ToDecimal(agg.TOTAL_EDC_DEBET),
+                TotalAdminKartu = Convert.ToDecimal(agg.TOTAL_ADMIN_KARTU),
+                EstMdrTotal = estMdrTotal,
+                EstMasukBank = Math.Max(0m, totalNonTunaiKartu - estMdrTotal),
+                IsBankSettled = settledCount > 0,
                 TotalPoin = Convert.ToDecimal(agg.TOTAL_POIN)
             }
         }));
@@ -451,6 +526,8 @@ public sealed class CashController : ControllerBase
                 COALESCE(SUM(NILAI_VOUCHER), 0) AS TOTAL_VOUCHER,
                 COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
                 COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', 'QRIS') OR UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
+                COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND (UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' OR UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'QRIS') THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_QRIS,
+                COALESCE(SUM(COALESCE(ADMIN_KARTU_NILAI, 0)), 0) AS TOTAL_ADMIN_KARTU,
                 COALESCE(SUM(NILAI_POIN), 0) AS TOTAL_POIN
             FROM TRANS_JUAL
             WHERE UPPER(TRIM(KODE_SETORAN)) = UPPER(@No) AND COALESCE(TRIM(NOREF), '') = ''
@@ -468,6 +545,8 @@ public sealed class CashController : ControllerBase
         decimal totalVoucher = Convert.ToDecimal(agg.TOTAL_VOUCHER);
         decimal totalKK = Convert.ToDecimal(agg.TOTAL_KARTU_KREDIT);
         decimal totalDebet = Convert.ToDecimal(agg.TOTAL_DEBET);
+        decimal totalQris = Convert.ToDecimal(agg.TOTAL_QRIS);
+        decimal totalAdminKartu = Convert.ToDecimal(agg.TOTAL_ADMIN_KARTU);
         decimal totalPoin = Convert.ToDecimal(agg.TOTAL_POIN);
         decimal totalTunaiFisik = tunai.Sum(x => x.Subtotal);
         decimal totalPengeluaran = keluar.Sum(x => x.Subtotal);
@@ -489,7 +568,8 @@ public sealed class CashController : ControllerBase
             saldoAwal, totalTrans, totalRetur, totalTunaiFisik, totalPengeluaran, expectedDrawer, selisih,
             totalKredit, totalVoucher, totalKK, totalDebet, totalPoin,
             Convert.ToString(shift.CATATAN)?.Trim() ?? "",
-            tunai, keluar);
+            tunai, keluar,
+            totalAdminKartu, totalQris);
 
         QuestPDF.Settings.License = LicenseType.Community;
         var bytes = new CashierDepositPdfDocument(model).GeneratePdf();
@@ -578,6 +658,9 @@ public sealed class CashController : ControllerBase
                   COALESCE(SUM(NILAI_VOUCHER), 0) AS TOTAL_VOUCHER,
                   COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
                   COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', 'QRIS') OR UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
+                  COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND (UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' OR UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'QRIS') THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_QRIS,
+                  COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', '') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_EDC_DEBET,
+                  COALESCE(SUM(COALESCE(ADMIN_KARTU_NILAI, 0)), 0) AS TOTAL_ADMIN_KARTU,
                   COALESCE(SUM(NILAI_POIN), 0) AS TOTAL_POIN
               FROM TRANS_JUAL
               WHERE TGL_TRANS >= @Tgl
@@ -594,6 +677,9 @@ public sealed class CashController : ControllerBase
                   COALESCE(SUM(NILAI_VOUCHER), 0) AS TOTAL_VOUCHER,
                   COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('KARTU KREDIT', 'KREDIT') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_KARTU_KREDIT,
                   COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', 'QRIS') OR UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_DEBET,
+                  COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND (UPPER(TRIM(COALESCE(KODE_BANK, ''))) = 'QRIS' OR UPPER(TRIM(COALESCE(JNS_KARTU, ''))) = 'QRIS') THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_QRIS,
+                  COALESCE(SUM(CASE WHEN COALESCE(NILAI_KARTU, 0) > 0 AND UPPER(TRIM(COALESCE(JNS_KARTU, ''))) IN ('DEBET', '') AND UPPER(TRIM(COALESCE(KODE_BANK, ''))) <> 'QRIS' THEN NILAI_KARTU ELSE 0 END), 0) AS TOTAL_EDC_DEBET,
+                  COALESCE(SUM(COALESCE(ADMIN_KARTU_NILAI, 0)), 0) AS TOTAL_ADMIN_KARTU,
                   COALESCE(SUM(NILAI_POIN), 0) AS TOTAL_POIN
               FROM TRANS_JUAL
               WHERE UPPER(TRIM(COALESCE(KODE_SETORAN, ''))) = UPPER(@No)
@@ -646,6 +732,9 @@ public sealed class CashController : ControllerBase
             TotalVoucher = totalVoucher,
             TotalKartuKredit = totalKK,
             TotalDebet = totalDebet,
+            TotalQris = Convert.ToDecimal(agg.TOTAL_QRIS),
+            TotalEdcDebet = Convert.ToDecimal(agg.TOTAL_EDC_DEBET),
+            TotalAdminKartu = Convert.ToDecimal(agg.TOTAL_ADMIN_KARTU),
             TotalPoin = totalPoin,
             TotalKeluar = totalKeluar,
             ExpectedTunai = expectedTunai,
@@ -735,5 +824,130 @@ public sealed class CashController : ControllerBase
         });
 
         return Ok(ApiResponse<object>.Ok(new { Notrans = notrans, JmlSetor = effectiveSetor, TargetLaci = targetLaci, Selisih = selisih, Status = 0 }));
+    }
+
+    /// <summary>
+    /// Posting settlement non-tunai (QRIS/EDC/Kartu) dari shift setoran ke Buku Bank (PETTY_CASH)
+    /// secara atomik memakai Metode Bruto + Beban MDR (tanpa double-counting omzet barang di Laba Bersih):
+    /// 1) Masuk: Pokok Belanja (JENISNERACA kosong)
+    /// 2) Masuk: Admin Bank Ditagih (JENISNERACA = PENDAPATAN NON OPERASIONAL)
+    /// 3) Keluar: Beban MDR Bank Aktual (JENISNERACA = BIAYA UMUM DAN ADMINISTRASI)
+    /// </summary>
+    [HttpPost("deposits/{notrans}/settle-bank")]
+    [RequireMenu("MN0021")]
+    public async Task<IActionResult> SettleDepositBank(string notrans, [FromBody] SettleDepositBankRequest req)
+    {
+        string no = notrans.Trim();
+        string bankGroup = string.IsNullOrWhiteSpace(req.BankGroup) ? "Bank" : req.BankGroup.Trim();
+        var kdKar = User.FindFirstValue("kode_karyawan") ?? "admin";
+        var nmKar = User.FindFirstValue(ClaimTypes.Name) ?? "admin";
+
+        try
+        {
+            var result = await _db.ExecuteInTransactionAsync(async (conn, tx) =>
+            {
+                var shift = await conn.QueryFirstOrDefaultAsync<dynamic>(
+                    "SELECT FIRST 1 NOTRANS, TGL_KELUAR, TGL_MASUK FROM SETORAN_KASIR WHERE UPPER(TRIM(NOTRANS)) = UPPER(@No)",
+                    new { No = no }, tx)
+                    ?? throw new KeyNotFoundException($"Setoran kasir '{no}' tidak ditemukan.");
+
+                string realNo = Convert.ToString(shift.NOTRANS)?.Trim() ?? no;
+
+                int alreadySettled = await conn.ExecuteScalarAsync<int>("""
+                    SELECT COUNT(*)
+                    FROM PETTY_CASH
+                    WHERE UPPER(TRIM(KELOMPOK)) = UPPER(@Kel)
+                      AND UPPER(TRIM(NOINVOICE)) = UPPER(@No)
+                      AND UPPER(TRIM(COALESCE(JENIS_BIAYA, ''))) LIKE '%SETTLEMENT%'
+                    """, new { Kel = bankGroup, No = realNo }, tx);
+
+                if (alreadySettled > 0)
+                    throw new InvalidOperationException($"Settlement non-tunai untuk shift '{realNo}' sudah pernah diposting ke Buku {bankGroup}.");
+
+                var agg = await conn.QueryFirstAsync<dynamic>("""
+                    SELECT
+                        COALESCE(SUM(COALESCE(NILAI_KARTU, 0)), 0) AS TOTAL_KARTU,
+                        COALESCE(SUM(COALESCE(ADMIN_KARTU_NILAI, 0)), 0) AS TOTAL_ADMIN_KARTU
+                    FROM TRANS_JUAL
+                    WHERE UPPER(TRIM(KODE_SETORAN)) = UPPER(@No)
+                      AND COALESCE(TRIM(NOREF), '') = ''
+                    """, new { No = realNo }, tx);
+
+                decimal bruto = req.TotalBruto is > 0m ? req.TotalBruto.Value : Convert.ToDecimal(agg.TOTAL_KARTU);
+                decimal adminDitagih = req.TotalAdminDitagih is >= 0m ? req.TotalAdminDitagih.Value : Convert.ToDecimal(agg.TOTAL_ADMIN_KARTU);
+                decimal mdrBank = req.MdrBank;
+
+                if (bruto <= 0m)
+                    throw new ArgumentException("Tidak ada nilai transaksi non-tunai (kartu/QRIS) yang dapat diposting untuk shift ini.");
+                if (adminDitagih < 0m || adminDitagih > bruto)
+                    throw new ArgumentException("Admin bank ditagih harus berada di antara 0 dan total bruto non-tunai.");
+                if (mdrBank < 0m || mdrBank >= bruto)
+                    throw new ArgumentException("Potongan MDR bank harus >= 0 dan lebih kecil dari total bruto non-tunai.");
+
+                decimal pokok = bruto - adminDitagih;
+                DateTime tgl = req.TglSettlement?.Date ?? DateTime.Today;
+                string extraNote = string.IsNullOrWhiteSpace(req.Catatan) ? string.Empty : $" ({req.Catatan.Trim()})";
+                int entriesCreated = 0;
+
+                if (pokok > 0m)
+                {
+                    await PettyCashLedgerHelper.InsertEntryAsync(
+                        conn, tx, bankGroup, "Masuk", pokok,
+                        $"Settlement Non-Tunai Shift {realNo} (Pokok Belanja){extraNote}",
+                        kdKar, nmKar, tgl,
+                        noInvoice: realNo,
+                        jenisBiaya: "Settlement Non-Tunai",
+                        jenisNeraca: "");
+                    entriesCreated++;
+                }
+
+                if (adminDitagih > 0m)
+                {
+                    await PettyCashLedgerHelper.InsertEntryAsync(
+                        conn, tx, bankGroup, "Masuk", adminDitagih,
+                        $"Pendapatan Admin Bank Shift {realNo}{extraNote}",
+                        kdKar, nmKar, tgl,
+                        noInvoice: realNo,
+                        jenisBiaya: "Pendapatan Admin Bank",
+                        jenisNeraca: "PENDAPATAN NON OPERASIONAL");
+                    entriesCreated++;
+                }
+
+                if (mdrBank > 0m)
+                {
+                    await PettyCashLedgerHelper.InsertEntryAsync(
+                        conn, tx, bankGroup, "Keluar", mdrBank,
+                        $"Beban MDR / Admin Bank Shift {realNo}{extraNote}",
+                        kdKar, nmKar, tgl,
+                        noInvoice: realNo,
+                        jenisBiaya: "Biaya Admin / MDR Bank",
+                        jenisNeraca: "BIAYA UMUM DAN ADMINISTRASI");
+                    entriesCreated++;
+                }
+
+                await UserLogService.WriteAsync(conn, tx, kdKar, realNo,
+                    $"Posting Settlement Non-Tunai {realNo} ke Buku {bankGroup} · Bruto Rp {bruto:N0} · Admin Rp {adminDitagih:N0} · MDR Rp {mdrBank:N0} · Neto Rp {bruto - mdrBank:N0}",
+                    "INSERT");
+
+                return new
+                {
+                    Notrans = realNo,
+                    Kelompok = bankGroup,
+                    Bruto = bruto,
+                    Pokok = pokok,
+                    AdminDitagih = adminDitagih,
+                    MdrBank = mdrBank,
+                    NetoMasukBank = bruto - mdrBank,
+                    SurplusAdmin = adminDitagih - mdrBank,
+                    EntriesCreated = entriesCreated
+                };
+            });
+
+            MasterCatalogService.InvalidateGlobal();
+            return Ok(ApiResponse<object>.Ok(result));
+        }
+        catch (KeyNotFoundException ex) { return NotFound(ApiResponse<object>.Fail(ex.Message)); }
+        catch (InvalidOperationException ex) { return Conflict(ApiResponse<object>.Fail(ex.Message)); }
+        catch (ArgumentException ex) { return BadRequest(ApiResponse<object>.Fail(ex.Message)); }
     }
 }

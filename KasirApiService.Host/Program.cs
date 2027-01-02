@@ -42,8 +42,12 @@ public partial class Program
         // Jika Windows Service sudah berjalan, buka sebagai Tray Monitor agar tidak bentrok port 5050
         if (!isService && !isHeadless && Environment.UserInteractive && IsWindowsServiceRunning("KasirApiService"))
         {
+            var monExt = new ExtendedSettingsStore(customPath: null, settingIniPath: null, syncWithSettingIni: false);
+            var monDefaults = new EmbeddedProductImageDefaultsProvider();
+            var monHttp = new SimpleHttpClientFactory();
+            var monImg = new ProductImageService(monHttp, monExt, defaultsProvider: monDefaults, secretUnprotector: ExtendedSettingsStore.UnprotectSecret);
             ApplicationConfiguration.Initialize();
-            Application.Run(new TrayApplicationContext(apiSettings.Port));
+            Application.Run(new TrayApplicationContext(apiSettings.Port, extStore: monExt, productImages: monImg));
             return;
         }
         // Dual-stack bind (IPv4 LAN Android + 127.0.0.1 + IPv6 [::1]) agar http://localhost tidak kena jeda 2 detik
@@ -68,6 +72,12 @@ public partial class Program
             return ovStore.ResolveEffectiveSettings(cfg);
         });
         builder.Services.AddSingleton<IFirebirdDbFactory, FirebirdDbFactory>();
+        builder.Services.AddSingleton<IProductImageDefaultsProvider, EmbeddedProductImageDefaultsProvider>();
+        builder.Services.AddSingleton<ProductImageService>(sp => new ProductImageService(
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<IExtendedSettingsProvider>(),
+            defaultsProvider: sp.GetRequiredService<IProductImageDefaultsProvider>(),
+            secretUnprotector: ExtendedSettingsStore.UnprotectSecret));
         builder.Services.AddSingleton<MasterCatalogService>();
         builder.Services.AddSingleton<JwtAuthService>();
         builder.Services.AddSingleton<CloudflareTunnelService>();
@@ -201,8 +211,10 @@ public partial class Program
             var dbOverrideStore = app.Services.GetRequiredService<DbOverrideStore>();
             var updater = app.Services.GetRequiredService<ApiSelfUpdaterService>();
             var tunnel = app.Services.GetRequiredService<CloudflareTunnelService>();
+            var extStore = app.Services.GetRequiredService<ExtendedSettingsStore>();
+            var productImages = app.Services.GetRequiredService<ProductImageService>();
             ApplicationConfiguration.Initialize();
-            Application.Run(new TrayApplicationContext(apiSettings.Port, dbFactory, () => app.StopAsync(), () => updater.CheckAndApplyIfAvailableAsync(), tunnel, isServiceMonitor: false, dbOverrideStore: dbOverrideStore, config: app.Configuration));
+            Application.Run(new TrayApplicationContext(apiSettings.Port, dbFactory, () => app.StopAsync(), () => updater.CheckAndApplyIfAvailableAsync(), tunnel, isServiceMonitor: false, dbOverrideStore: dbOverrideStore, config: app.Configuration, extStore: extStore, productImages: productImages));
         }
         else
         {
@@ -222,5 +234,10 @@ public partial class Program
         {
             return false;
         }
+    }
+
+    private sealed class SimpleHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new();
     }
 }

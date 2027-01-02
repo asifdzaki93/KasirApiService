@@ -33,6 +33,7 @@ public sealed class ItemPriceQuote
     public string? KodeBarangBonus { get; set; }
     public string? NamaBarangBonus { get; set; }
     public decimal BonusHarga { get; set; }
+    public string? ImageUrl { get; set; }
     public List<ItemWholesaleTierQuoteDto> WholesaleTiers { get; set; } = [];
 }
 

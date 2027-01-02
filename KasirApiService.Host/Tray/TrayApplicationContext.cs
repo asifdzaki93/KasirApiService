@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text.Json;
 using KasirApiService.Core.Config;
 using KasirApiService.Core.Data;
+using KasirApiService.Core.Services;
 using KasirApiService.Host.Services;
 using QRCoder;
 
@@ -19,6 +20,8 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly CloudflareTunnelService? _tunnel;
     private readonly DbOverrideStore? _dbOverrideStore;
     private readonly IConfiguration? _config;
+    private readonly ExtendedSettingsStore? _extStore;
+    private readonly ProductImageService? _productImages;
     private readonly bool _isServiceMonitor;
     private readonly System.Windows.Forms.Timer? _monitorTimer;
     private readonly HttpClient? _monitorHttp;
@@ -32,9 +35,10 @@ public sealed class TrayApplicationContext : ApplicationContext
     private StatusQrForm? _statusForm;
     private TunnelSettingsForm? _tunnelForm;
     private DatabaseConfigForm? _dbConfigForm;
+    private ProductImageConfigForm? _productImageForm;
 
-    public TrayApplicationContext(int port)
-        : this(port, null, null, null, null, isServiceMonitor: true)
+    public TrayApplicationContext(int port, ExtendedSettingsStore? extStore = null, ProductImageService? productImages = null)
+        : this(port, null, null, null, null, isServiceMonitor: true, extStore: extStore, productImages: productImages)
     {
     }
 
@@ -46,7 +50,9 @@ public sealed class TrayApplicationContext : ApplicationContext
         CloudflareTunnelService? tunnel = null,
         bool isServiceMonitor = false,
         DbOverrideStore? dbOverrideStore = null,
-        IConfiguration? config = null)
+        IConfiguration? config = null,
+        ExtendedSettingsStore? extStore = null,
+        ProductImageService? productImages = null)
     {
         _port = port;
         _db = db;
@@ -55,6 +61,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         _tunnel = tunnel;
         _dbOverrideStore = dbOverrideStore;
         _config = config;
+        _extStore = extStore;
+        _productImages = productImages;
         _isServiceMonitor = isServiceMonitor;
         _uiCtx = SynchronizationContext.Current;
 
@@ -87,6 +95,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             menu.Items.Add(_toggleTunnelItem);
             menu.Items.Add("Pengaturan Tunnel Cloudflare...", null, (_, _) => ShowTunnelSettings());
             menu.Items.Add("Pengaturan Database & Setting.ini...", null, (_, _) => ShowDatabaseConfig());
+            menu.Items.Add("Pengaturan Katalog Produk & Gambar...", null, (_, _) => ShowProductImageConfig());
             menu.Items.Add("Restart Tunnel", null, async (_, _) =>
             {
                 if (_tunnel is null) return;
@@ -103,6 +112,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         else
         {
             menu.Items.Add("Pengaturan Database & Setting.ini...", null, (_, _) => ShowDatabaseConfig());
+            menu.Items.Add("Pengaturan Katalog Produk & Gambar...", null, (_, _) => ShowProductImageConfig());
             menu.Items.Add("Restart Windows Service", null, (_, _) => RunElevatedCmd("sc.exe stop KasirApiService & timeout /t 2 /nobreak >nul & sc.exe start KasirApiService"));
             menu.Items.Add("Uninstall Windows Service", null, (_, _) =>
             {
@@ -274,6 +284,16 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         _dbConfigForm.Show();
         _dbConfigForm.BringToFront();
+    }
+
+    private void ShowProductImageConfig()
+    {
+        if (_extStore is null || _productImages is null) return;
+        if (_productImageForm is null || _productImageForm.IsDisposed)
+            _productImageForm = new ProductImageConfigForm(_extStore, _productImages);
+
+        _productImageForm.Show();
+        _productImageForm.BringToFront();
     }
 
     private static void OpenUrl(string url)
@@ -994,5 +1014,148 @@ public sealed class DatabaseConfigForm : Form
         btnClose.Click += (_, _) => Close();
 
         Controls.AddRange([lblIni, txtIni, btnBrowseIni, lblDb, txtDb, btnBrowseDb, lblHost, txtHost, lblPort, numPort, chkSyncIni, lblInfo, _lblStatus, btnAuto, btnTest, btnSave, btnClose]);
+    }
+}
+
+internal sealed class ProductImageConfigForm : Form
+{
+    private readonly ExtendedSettingsStore _extStore;
+    private readonly ProductImageService _productImages;
+
+    public ProductImageConfigForm(ExtendedSettingsStore extStore, ProductImageService productImages)
+    {
+        _extStore = extStore;
+        _productImages = productImages;
+
+        Text = "Pengaturan Katalog Produk & Gambar (Terpusat)";
+        Size = new Size(560, 390);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+
+        var lblHeader = new Label
+        {
+            Location = new Point(16, 12),
+            Size = new Size(512, 38),
+            Font = new Font(Font, FontStyle.Bold),
+            ForeColor = Color.FromArgb(15, 108, 189)
+        };
+
+        var lblNote = new Label
+        {
+            Location = new Point(16, 52),
+            Size = new Size(512, 28),
+            ForeColor = Color.DimGray,
+            Text = "Kosongkan kolom untuk otomatis memakai default bawaan (tersemat di KasirApiService.exe). Override API Key disimpan terenkripsi DPAPI LocalMachine."
+        };
+
+        var lblUrl = new Label { Text = "Product API Base URL:", Location = new Point(16, 92), AutoSize = true };
+        var txtUrl = new TextBox { Location = new Point(176, 89), Width = 352, PlaceholderText = ProductImageDefaultConstants.DefaultProductApiBaseUrl };
+
+        var lblKey = new Label { Text = "Product API Key:", Location = new Point(16, 128), AutoSize = true };
+        var txtKey = new TextBox { Location = new Point(176, 125), Width = 280, UseSystemPasswordChar = true, PlaceholderText = "(Kosong = pakai default bawaan)" };
+        var chkShowKey = new CheckBox { Text = "Lihat", Location = new Point(464, 127), AutoSize = true };
+        chkShowKey.CheckedChanged += (_, _) => txtKey.UseSystemPasswordChar = !chkShowKey.Checked;
+
+        var lblCseKey = new Label { Text = "Google CSE API Key:", Location = new Point(16, 164), AutoSize = true };
+        var txtCseKey = new TextBox { Location = new Point(176, 161), Width = 280, UseSystemPasswordChar = true, PlaceholderText = "(Opsional — AIza...)" };
+        var chkShowCse = new CheckBox { Text = "Lihat", Location = new Point(464, 163), AutoSize = true };
+        chkShowCse.CheckedChanged += (_, _) => txtCseKey.UseSystemPasswordChar = !chkShowCse.Checked;
+
+        var lblCx = new Label { Text = "Google CSE ID (CX):", Location = new Point(16, 200), AutoSize = true };
+        var txtCx = new TextBox { Location = new Point(176, 197), Width = 352, PlaceholderText = ProductImageDefaultConstants.DefaultGoogleCseCx };
+
+        var lblInfo = new Label
+        {
+            Location = new Point(16, 232),
+            Size = new Size(512, 34),
+            ForeColor = Color.DimGray
+        };
+
+        var lblStatus = new Label
+        {
+            Location = new Point(16, 268),
+            Size = new Size(512, 32),
+            ForeColor = Color.DimGray,
+            Text = "Siap."
+        };
+
+        void RefreshUi()
+        {
+            var eff = _productImages.GetEffectiveConfig();
+            lblHeader.Text = $"Sumber Aktif: {eff.OverallSource}  |  Katalog Global: {(eff.HasProductApiKey ? "Aktif" : "Belum Ada Key")}  |  Google CSE: {(!eff.HasGoogleCseApiKey ? (eff.HasGoogleCseCx ? "Aktif (Widget CX)" : "Nonaktif") : "Aktif (API Key)")}";
+            lblInfo.Text = $"URL Efektif: {eff.BaseUrl}\nCX Efektif: {eff.GoogleCseCx} ({eff.GoogleCseCxSource})  ·  Ukuran Cache: Full 512px Q78 / Thumb 128px Q72";
+
+            txtUrl.Text = _extStore.GetString("productApiBaseUrl", string.Empty);
+            txtCx.Text = _extStore.GetString("googleCseCx", string.Empty);
+            txtKey.Text = ExtendedSettingsStore.UnprotectSecret(_extStore.GetString("productApiKey", string.Empty));
+            txtCseKey.Text = ExtendedSettingsStore.UnprotectSecret(_extStore.GetString("googleCseApiKey", string.Empty));
+        }
+
+        RefreshUi();
+
+        var btnReset = new Button { Text = "Reset ke Default", Location = new Point(16, 308), Width = 128 };
+        var btnTest = new Button { Text = "Tes Koneksi", Location = new Point(152, 308), Width = 110 };
+        var btnSave = new Button { Text = "Simpan", Location = new Point(352, 308), Width = 96 };
+        var btnClose = new Button { Text = "Tutup", Location = new Point(456, 308), Width = 72 };
+
+        btnReset.Click += (_, _) =>
+        {
+            _extStore.RemoveKeys(["productApiBaseUrl", "productApiKey", "googleCseApiKey", "googleCseCx"]);
+            RefreshUi();
+            lblStatus.ForeColor = Color.DarkGreen;
+            lblStatus.Text = "Override lokal dihapus — kembali memakai default bawaan.";
+        };
+
+        btnTest.Click += async (_, _) =>
+        {
+            btnTest.Enabled = false;
+            lblStatus.ForeColor = Color.DimGray;
+            lblStatus.Text = "Menguji koneksi ke pos-product-api...";
+            var res = await _productImages.TestProductApiAsync();
+            lblStatus.ForeColor = res.AuthOk ? Color.DarkGreen : Color.DarkRed;
+            lblStatus.Text = res.Message;
+            btnTest.Enabled = true;
+        };
+
+        btnSave.Click += (_, _) =>
+        {
+            var updates = new Dictionary<string, string?>();
+            var removals = new List<string>();
+
+            void ApplyField(string key, string value, bool isSecret)
+            {
+                var trimmed = value.Trim();
+                if (string.IsNullOrEmpty(trimmed))
+                    removals.Add(key);
+                else
+                    updates[key] = isSecret ? ExtendedSettingsStore.ProtectSecret(trimmed) : trimmed;
+            }
+
+            ApplyField("productApiBaseUrl", txtUrl.Text, false);
+            ApplyField("productApiKey", txtKey.Text, true);
+            ApplyField("googleCseApiKey", txtCseKey.Text, true);
+            ApplyField("googleCseCx", txtCx.Text, false);
+
+            if (removals.Count > 0) _extStore.RemoveKeys(removals);
+            if (updates.Count > 0) _extStore.MergeUpdate(updates);
+
+            RefreshUi();
+            lblStatus.ForeColor = Color.DarkGreen;
+            lblStatus.Text = "Pengaturan disimpan & langsung aktif (termasuk pada Windows Service).";
+        };
+
+        btnClose.Click += (_, _) => Close();
+
+        Controls.AddRange([
+            lblHeader, lblNote,
+            lblUrl, txtUrl,
+            lblKey, txtKey, chkShowKey,
+            lblCseKey, txtCseKey, chkShowCse,
+            lblCx, txtCx,
+            lblInfo, lblStatus,
+            btnReset, btnTest, btnSave, btnClose
+        ]);
     }
 }

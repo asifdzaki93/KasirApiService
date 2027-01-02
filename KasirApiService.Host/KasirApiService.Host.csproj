@@ -9,12 +9,15 @@
     <RootNamespace>KasirApiService.Host</RootNamespace>
     <OutputType>WinExe</OutputType>
     <ApplicationIcon>Assets\Icon.ico</ApplicationIcon>
-    <Version>1.4.0</Version>
+    <Version>1.5.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="Assets\Icon.ico" />
     <EmbeddedResource Include="Skills\**\*.json" />
+    <EmbeddedResource Include="secrets.defaults.json"
+                      Condition="Exists('secrets.defaults.json')"
+                      LogicalName="KasirApiService.Host.secrets.defaults.json" />
     <Content Update="Skills\**\*.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
@@ -33,6 +36,7 @@
   </ItemGroup>
 
 </Project>
+
 
 
 
